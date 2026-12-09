@@ -13,11 +13,10 @@ import com.selffeed.android.data.ArticleStateSyncWorker
 import com.selffeed.android.data.OfflineContentSyncWorker
 import com.selffeed.android.data.RssRepository
 import com.selffeed.android.data.OpmlExportStore
-import com.selffeed.android.data.local.LocalStore
 import com.selffeed.android.di.AppModule
 import com.selffeed.android.di.ApplicationCoroutineScope
-import com.selffeed.android.network.NetworkMonitor
 import com.selffeed.android.ui.AppShortcuts
+import dagger.Lazy
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
@@ -26,41 +25,35 @@ import kotlinx.coroutines.launch
 @HiltAndroidApp
 class SelfFeedApplication : Application(), SingletonImageLoader.Factory, WorkConfiguration.Provider {
     @Inject
-    lateinit var repository: RssRepository
+    lateinit var repository: Lazy<RssRepository>
 
     @Inject
-    lateinit var networkMonitor: NetworkMonitor
+    lateinit var imageLoader: Lazy<ImageLoader>
 
     @Inject
-    lateinit var localStore: LocalStore
-
-    @Inject
-    lateinit var imageLoader: ImageLoader
-
-    @Inject
-    lateinit var workerFactory: HiltWorkerFactory
+    lateinit var workerFactory: Lazy<HiltWorkerFactory>
 
     @Inject
     @ApplicationCoroutineScope
     lateinit var applicationScope: CoroutineScope
 
     @Inject
-    lateinit var opmlExports: OpmlExportStore
+    lateinit var opmlExports: Lazy<OpmlExportStore>
 
     override val workManagerConfiguration: WorkConfiguration
         get() = WorkConfiguration.Builder()
-            .setWorkerFactory(workerFactory)
+            .setWorkerFactory(workerFactory.get())
             .build()
 
     override fun onCreate() {
         super.onCreate()
-        // Keep binder IPC (ShortcutManager) and WorkManager initialization off
-        // the cold-start main thread so MainActivity can render immediately.
+        // Keep Hilt graph construction, binder IPC (ShortcutManager), and WorkManager
+        // initialization off the cold-start main thread so MainActivity renders immediately.
         applicationScope.launch {
             AppShortcuts.publish(this@SelfFeedApplication)
-            opmlExports.reapStaleExports()
+            opmlExports.get().reapStaleExports()
             FeedSyncWorker.schedule(this@SelfFeedApplication)
-            repository.withAuthenticatedAccount {
+            repository.get().withAuthenticatedAccount {
                 FeedSyncWorker.ensureScheduled(this@SelfFeedApplication)
                 ArticleStateSyncWorker.ensureScheduled(this@SelfFeedApplication)
                 ArticleStateSyncWorker.ensureScheduled(this@SelfFeedApplication, downloadSaved = true)
@@ -77,7 +70,7 @@ class SelfFeedApplication : Application(), SingletonImageLoader.Factory, WorkCon
      */
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         return if (::imageLoader.isInitialized) {
-            imageLoader
+            imageLoader.get()
         } else {
             AppModule.createImageLoader(context)
         }
@@ -87,11 +80,11 @@ class SelfFeedApplication : Application(), SingletonImageLoader.Factory, WorkCon
         super.onTrimMemory(level)
         // Android 14+ (API 34+) only dispatches TRIM_MEMORY_UI_HIDDEN and
         // TRIM_MEMORY_BACKGROUND; TRIM_MEMORY_RUNNING_* levels are deprecated.
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            repository.trimMemoryCaches()
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && ::repository.isInitialized) {
+            repository.get().trimMemoryCaches()
         }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && ::imageLoader.isInitialized) {
-            imageLoader.memoryCache?.clear()
+            imageLoader.get().memoryCache?.clear()
         }
     }
 

@@ -19,15 +19,36 @@ internal data class ReaderHtmlInput(
 
 internal data class PreparedReaderHtml(val input: ReaderHtmlInput, val document: String)
 
+private data class ReaderTextCacheKey(
+    val html: String?,
+    val text: String?,
+    val fallback: String?,
+    val baseUrl: String?,
+)
+
 /** Prepares immutable render input without retaining an Activity or renderer. */
 internal class ReaderContentPreparer(
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
+    private val htmlCacheLock = Any()
+    private val htmlCache = object : LinkedHashMap<ReaderHtmlInput, PreparedReaderHtml>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ReaderHtmlInput, PreparedReaderHtml>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+    private val textCacheLock = Any()
+    private val textCache = object : LinkedHashMap<ReaderTextCacheKey, List<ReaderTextBlock>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ReaderTextCacheKey, List<ReaderTextBlock>>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+
     suspend fun html(input: ReaderHtmlInput): PreparedReaderHtml = withContext(dispatcher) {
         currentCoroutineContext().ensureActive()
+        synchronized(htmlCacheLock) { htmlCache[input] }?.let { return@withContext it }
         val document = buildReaderHtmlDocument(input.html, input.colors, input.appearance, input.textScale)
         currentCoroutineContext().ensureActive()
-        PreparedReaderHtml(input, document)
+        PreparedReaderHtml(input, document).also { prepared ->
+            synchronized(htmlCacheLock) { htmlCache[input] = prepared }
+        }
     }
 
     suspend fun text(
@@ -37,9 +58,16 @@ internal class ReaderContentPreparer(
         baseUrl: String? = null,
     ): List<ReaderTextBlock> = withContext(dispatcher) {
         currentCoroutineContext().ensureActive()
+        val key = ReaderTextCacheKey(html, text, fallback, baseUrl)
+        synchronized(textCacheLock) { textCache[key] }?.let { return@withContext it }
         val blocks = readerTextBlocks(html, text, fallback, baseUrl)
         currentCoroutineContext().ensureActive()
+        synchronized(textCacheLock) { textCache[key] = blocks }
         blocks
+    }
+
+    private companion object {
+        const val MAX_CACHE_ENTRIES = 16
     }
 }
 

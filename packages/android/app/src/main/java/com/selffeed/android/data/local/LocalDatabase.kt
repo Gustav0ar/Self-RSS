@@ -26,6 +26,13 @@ data class SavedArticleContentRow(val id: String, val payloadJson: String?)
 
 data class ArticleSearchBodyRow(val articleId: String, val contentText: String)
 
+data class ArticleSearchMetaRow(
+    val articleId: String,
+    val title: String,
+    val excerpt: String,
+    val contentText: String,
+)
+
 object LocalTables {
     const val CATEGORIES = "categories"
     const val FEEDS = "feeds"
@@ -354,6 +361,9 @@ interface LocalStoreDao {
     @Query("SELECT * FROM articles WHERE id = :articleId LIMIT 1")
     suspend fun readArticle(articleId: String): ArticleEntity?
 
+    @Query("SELECT * FROM articles WHERE id IN (:articleIds)")
+    suspend fun readArticlesByIds(articleIds: List<String>): List<ArticleEntity>
+
     @Query("SELECT articles.id, article_details.payloadJson FROM articles LEFT JOIN article_details ON article_details.id = articles.id WHERE articles.isSaved = 1")
     suspend fun readSavedArticleContent(): List<SavedArticleContentRow>
 
@@ -389,8 +399,14 @@ interface LocalStoreDao {
     @Query("UPDATE articles SET isSaved = :saved WHERE id = :articleId AND isSaved != :saved")
     suspend fun updateArticleSavedState(articleId: String, saved: Boolean)
 
+    @Query("UPDATE articles SET isSaved = :saved WHERE id IN (:articleIds) AND isSaved != :saved")
+    suspend fun updateArticlesSavedState(articleIds: List<String>, saved: Boolean)
+
     @Query("UPDATE articles SET isRead = :read WHERE id = :articleId AND isRead != :read")
     suspend fun updateArticleReadState(articleId: String, read: Boolean)
+
+    @Query("UPDATE articles SET isRead = :read WHERE id IN (:articleIds) AND isRead != :read")
+    suspend fun updateArticlesReadState(articleIds: List<String>, read: Boolean)
 
     @Query(
         """
@@ -415,6 +431,9 @@ interface LocalStoreDao {
 
     @Query("SELECT articleId, contentText FROM article_search_fts WHERE articleId IN (:articleIds)")
     suspend fun readArticleSearchBodies(articleIds: List<String>): List<ArticleSearchBodyRow>
+
+    @Query("SELECT articleId, title, excerpt, contentText FROM article_search_fts WHERE articleId IN (:articleIds)")
+    suspend fun readArticleSearchMeta(articleIds: List<String>): List<ArticleSearchMetaRow>
 
     @Query("DELETE FROM article_search_fts WHERE articleId IN (:articleIds)")
     suspend fun deleteArticleSearchFtsByIds(articleIds: List<String>)
@@ -510,8 +529,14 @@ interface LocalStoreDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPendingReadStateMutation(mutation: PendingReadStateMutationEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPendingReadStateMutations(mutations: List<PendingReadStateMutationEntity>)
+
     @Query("SELECT * FROM pending_read_state_mutations ORDER BY updatedAt ASC")
     suspend fun readPendingReadStateMutations(): List<PendingReadStateMutationEntity>
+
+    @Query("SELECT * FROM pending_read_state_mutations WHERE articleId IN (:articleIds)")
+    suspend fun readPendingReadStateMutationsByIds(articleIds: List<String>): List<PendingReadStateMutationEntity>
 
     @Query("SELECT * FROM pending_read_state_mutations ORDER BY updatedAt ASC LIMIT 1")
     suspend fun firstPendingReadStateMutation(): PendingReadStateMutationEntity?
@@ -525,8 +550,14 @@ interface LocalStoreDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPendingSavedStateMutation(mutation: PendingSavedStateMutationEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPendingSavedStateMutations(mutations: List<PendingSavedStateMutationEntity>)
+
     @Query("SELECT * FROM pending_saved_state_mutations ORDER BY updatedAt ASC")
     suspend fun readPendingSavedStateMutations(): List<PendingSavedStateMutationEntity>
+
+    @Query("SELECT * FROM pending_saved_state_mutations WHERE articleId IN (:articleIds)")
+    suspend fun readPendingSavedStateMutationsByIds(articleIds: List<String>): List<PendingSavedStateMutationEntity>
 
     @Query("SELECT * FROM pending_saved_state_mutations ORDER BY updatedAt ASC LIMIT 1")
     suspend fun firstPendingSavedStateMutation(): PendingSavedStateMutationEntity?
@@ -662,8 +693,14 @@ interface LocalStoreDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertArticleDetail(detail: ArticleDetailEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertArticleDetails(details: List<ArticleDetailEntity>)
+
     @Query("SELECT * FROM article_details WHERE id = :articleId LIMIT 1")
     suspend fun readArticleDetail(articleId: String): ArticleDetailEntity?
+
+    @Query("SELECT * FROM article_details WHERE id IN (:articleIds)")
+    suspend fun readArticleDetailsByIds(articleIds: List<String>): List<ArticleDetailEntity>
 
     @Query("SELECT writtenAt FROM article_details WHERE id = :articleId")
     suspend fun articleDetailWrittenAt(articleId: String): Long?
@@ -707,7 +744,7 @@ interface LocalStoreDao {
           AND isSaved = 0
         """,
     )
-    suspend fun pruneOrphanArticles()
+    suspend fun pruneOrphanArticles(): Int
 
     @Query("DELETE FROM categories")
     suspend fun clearCategories()

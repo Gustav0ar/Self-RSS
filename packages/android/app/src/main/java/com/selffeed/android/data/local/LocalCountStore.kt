@@ -73,6 +73,98 @@ internal class LocalCountStore(private val dao: LocalStoreDao, private val json:
         if (changed.isNotEmpty()) dao.upsertCategories(changed)
     }
 
+    /** Batch-capture read scopes using a single feeds + categories load. */
+    suspend fun captureReadScopes(feedIds: Collection<String?>): Map<String?, String> {
+        val distinctFeedIds = feedIds.toSet()
+        val current = state()
+        val includeStats = current.totalRead != null && current.totalUnread != null
+        val feedsById = dao.readFeeds().associateBy { it.id }
+        val categoryAncestors = buildCategoryAncestorMap(dao.readCategories())
+        return distinctFeedIds.associateWith { feedId ->
+            val feed = feedId?.let(feedsById::get)
+            val categoryIds = feed?.categoryId?.let(categoryAncestors::get).orEmpty()
+            json.encodeToString(
+                ReadCountScope.serializer(),
+                ReadCountScope(feed?.id, categoryIds, includeStats),
+            )
+        }
+    }
+
+    /** Apply a batch of local read transitions in one count-state update and one category tree write. */
+    suspend fun recordBatchedLocalReadChanges(changes: List<Triple<String?, Boolean?, Boolean?>>) {
+        if (changes.isEmpty()) return
+        val current = state()
+        var statsDelta = 0
+        val feedDeltas = mutableMapOf<String, Int>()
+        val categoryDeltas = mutableMapOf<String, Int>()
+        val scopeCache = mutableMapOf<String, ReadCountScope?>()
+
+        for ((scopeJson, before, after) in changes) {
+            val delta = if (before == null || after == null || before == after) 0 else if (after) -1 else 1
+            if (delta == 0 || scopeJson == null) continue
+            val scope = scopeCache.getOrPut(scopeJson) {
+                runCatching { json.decodeFromString(ReadCountScope.serializer(), scopeJson) }.getOrNull()
+            } ?: continue
+            if (scope.includeStats) statsDelta += delta
+            scope.feedId?.let { feedId -> feedDeltas[feedId] = (feedDeltas[feedId] ?: 0) + delta }
+            scope.categoryIds.forEach { categoryId ->
+                categoryDeltas[categoryId] = (categoryDeltas[categoryId] ?: 0) + delta
+            }
+        }
+
+        dao.upsertCountState(current.copy(
+            readEpoch = current.readEpoch + changes.size,
+            totalRead = current.totalRead?.let { it - statsDelta },
+            totalUnread = current.totalUnread?.let { it + statsDelta },
+        ))
+
+        feedDeltas.forEach { (feedId, delta) ->
+            if (delta != 0) dao.applyFeedUnreadDelta(feedId, delta)
+        }
+
+        if (categoryDeltas.values.any { it != 0 }) {
+            fun adjust(category: CategoryWithCounts): CategoryWithCounts {
+                val catDelta = categoryDeltas[category.id] ?: 0
+                val children = category.children
+                val adjustedChildren = children?.map(::adjust)
+                return if (catDelta == 0 && adjustedChildren == children) {
+                    category
+                } else {
+                    category.copy(
+                        unreadCount = category.unreadCount + catDelta,
+                        children = adjustedChildren,
+                    )
+                }
+            }
+            val changed = dao.readCategories().mapNotNull { category ->
+                val catDelta = categoryDeltas[category.id] ?: 0
+                val children = category.childrenJson?.let { runCatching { json.decodeFromString(childrenSerializer, it) }.getOrNull() }
+                val adjusted = children?.map(::adjust)
+                if (catDelta == 0 && adjusted == children) null else category.copy(
+                    unreadCount = category.unreadCount + catDelta,
+                    childrenJson = adjusted?.let { json.encodeToString(childrenSerializer, it) } ?: category.childrenJson,
+                )
+            }
+            if (changed.isNotEmpty()) dao.upsertCategories(changed)
+        }
+    }
+
+    private fun buildCategoryAncestorMap(roots: List<CategoryEntity>): Map<String, Set<String>> {
+        val ancestorsByCategory = mutableMapOf<String, Set<String>>()
+        fun visit(category: CategoryWithCounts, ancestors: Set<String>) {
+            val path = ancestors + category.id
+            ancestorsByCategory[category.id] = path
+            category.children?.forEach { visit(it, path) }
+        }
+        roots.forEach { root ->
+            val rootPath = setOf(root.id)
+            ancestorsByCategory[root.id] = rootPath
+            root.childrenJson?.let { runCatching { json.decodeFromString(childrenSerializer, it) }.getOrNull() }
+                ?.forEach { visit(it, rootPath) }
+        }
+        return ancestorsByCategory
+    }
+
     /** A deleted feed no longer contributes to any count baseline, even if delivery later fails. */
     suspend fun forgetFeedScope(feedId: String) {
         val retired = json.encodeToString(ReadCountScope.serializer(), ReadCountScope(null, emptySet(), false))

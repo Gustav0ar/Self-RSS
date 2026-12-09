@@ -245,31 +245,46 @@ private fun ReaderBlockText(
 }
 
 private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTextBlock> {
-    val mediaFreeHtml = html
-        .replace(READER_HTML_COMMENT_REGEX, "")
-        .replace(READER_MEDIA_CONTAINER_REGEX, READER_PARAGRAPH_BREAK_MARKER)
-        .replace(READER_MEDIA_TAG_REGEX, READER_PARAGRAPH_BREAK_MARKER)
-        .replace(READER_NON_TEXT_CONTAINER_REGEX, READER_PARAGRAPH_BREAK_MARKER)
+    val baseUri = baseUrl?.takeIf(String::isNotBlank)?.let { runCatching { URI(it) }.getOrNull() }
+    var mediaFreeHtml = html
+    if (mediaFreeHtml.contains("<!--")) {
+        mediaFreeHtml = READER_HTML_COMMENT_REGEX.replace(mediaFreeHtml, "")
+    }
+    if (READER_MEDIA_OR_NON_TEXT_HINT_REGEX.containsMatchIn(mediaFreeHtml)) {
+        mediaFreeHtml = READER_MEDIA_CONTAINER_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
+        mediaFreeHtml = READER_MEDIA_TAG_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
+        mediaFreeHtml = READER_NON_TEXT_CONTAINER_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
+    }
 
-    val structuredHtml = mediaFreeHtml
-        .replace(READER_HEADING_OPEN_TAG_REGEX, "$READER_PARAGRAPH_BREAK_MARKER$READER_HEADING_MARKER")
-        .replace(READER_HEADING_CLOSE_TAG_REGEX, READER_PARAGRAPH_BREAK_MARKER)
-        .replace(READER_LIST_ITEM_OPEN_TAG_REGEX, "$READER_LINE_BREAK_MARKER$READER_BULLET_MARKER")
-        .replace(READER_LIST_ITEM_CLOSE_TAG_REGEX, READER_LINE_BREAK_MARKER)
-        .replace(READER_LINE_BREAK_TAG_REGEX, READER_LINE_BREAK_MARKER)
-        .replace(READER_BLOCK_TAG_REGEX, READER_PARAGRAPH_BREAK_MARKER)
-        // Preserve headings/bullets that wrap inner <p> or <div> elements (e.g. <li><p>...</p></li>).
-        .replace(READER_LEADING_BULLET_BREAK_REGEX, READER_BULLET_MARKER)
-        .replace(READER_LEADING_HEADING_BREAK_REGEX, READER_HEADING_MARKER)
+    // Single pass converts headings, list items, line breaks, and block wrappers to structural markers.
+    val markedHtml = READER_STRUCTURAL_TAG_REGEX.replace(mediaFreeHtml) { match ->
+        val isClosing = match.groupValues[1].isNotEmpty()
+        when (match.groupValues[2].lowercase()) {
+            "h1", "h2", "h3", "h4", "h5", "h6" ->
+                if (isClosing) READER_PARAGRAPH_BREAK_MARKER else "$READER_PARAGRAPH_BREAK_MARKER$READER_HEADING_MARKER"
+            "li" ->
+                if (isClosing) READER_LINE_BREAK_MARKER else "$READER_LINE_BREAK_MARKER$READER_BULLET_MARKER"
+            "br" -> READER_LINE_BREAK_MARKER
+            else -> READER_PARAGRAPH_BREAK_MARKER
+        }
+    }
+    val structuredHtml = if (markedHtml.contains(READER_BULLET_MARKER) || markedHtml.contains(READER_HEADING_MARKER)) {
+        markedHtml
+            // Preserve headings/bullets that wrap inner <p> or <div> elements (e.g. <li><p>...</p></li>).
+            .replace(READER_LEADING_BULLET_BREAK_REGEX, READER_BULLET_MARKER)
+            .replace(READER_LEADING_HEADING_BREAK_REGEX, READER_HEADING_MARKER)
+    } else {
+        markedHtml
+    }
 
     val blocks = mutableListOf<ReaderTextBlock>()
     val paragraphFragments = mutableListOf<String>()
 
     fun flushParagraph() {
         if (paragraphFragments.isEmpty()) return
-        val combined = paragraphFragments.joinToString(" ")
+        val combined = if (paragraphFragments.size == 1) paragraphFragments[0] else paragraphFragments.joinToString(" ")
         paragraphFragments.clear()
-        val (plainText, inlineHtml) = extractInlineBlock(combined, baseUrl) ?: return
+        val (plainText, inlineHtml) = extractInlineBlock(combined, baseUri) ?: return
         if (inlineHtml != null) {
             blocks += ReaderTextBlock.Paragraph(plainText, inlineHtml)
         } else {
@@ -288,7 +303,7 @@ private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTe
                 trimmed.isEmpty() -> Unit
                 trimmed.startsWith(READER_HEADING_MARKER) -> {
                     flushParagraph()
-                    extractInlineBlock(trimmed.removePrefix(READER_HEADING_MARKER), baseUrl)
+                    extractInlineBlock(trimmed.removePrefix(READER_HEADING_MARKER), baseUri)
                         ?.let { (plainText, inlineHtml) ->
                             blocks += ReaderTextBlock.Heading(plainText, inlineHtml)
                         }
@@ -296,7 +311,7 @@ private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTe
 
                 trimmed.startsWith(READER_BULLET_MARKER) -> {
                     flushParagraph()
-                    extractInlineBlock(trimmed.removePrefix(READER_BULLET_MARKER), baseUrl)
+                    extractInlineBlock(trimmed.removePrefix(READER_BULLET_MARKER), baseUri)
                         ?.let { (plainText, inlineHtml) ->
                             blocks += ReaderTextBlock.Bullet(plainText, inlineHtml)
                         }
@@ -312,14 +327,20 @@ private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTe
     return blocks
 }
 
-private fun extractInlineBlock(rawHtml: String, baseUrl: String?): Pair<String, String?>? {
-    val sanitized = sanitizeReaderInlineHtml(rawHtml, baseUrl)
-    val plainText = HtmlCompat.fromHtml(sanitized, HtmlCompat.FROM_HTML_MODE_LEGACY)
-        .toString()
-        .replace('\uFFFC'.toString(), "")
-        .normalizeReaderText()
+private fun extractInlineBlock(rawHtml: String, baseUri: URI?): Pair<String, String?>? {
+    val sanitized = sanitizeReaderInlineHtml(rawHtml, baseUri)
+    if (sanitized.isEmpty()) return null
+    val hasInlineTags = sanitized.contains('<') && READER_INLINE_TAG_PRESENT_REGEX.containsMatchIn(sanitized)
+    val plainText = if (!hasInlineTags && !sanitized.contains('&') && !sanitized.contains('<')) {
+        sanitized.replace('\uFFFC'.toString(), "").normalizeReaderText()
+    } else {
+        HtmlCompat.fromHtml(sanitized, HtmlCompat.FROM_HTML_MODE_LEGACY)
+            .toString()
+            .replace('\uFFFC'.toString(), "")
+            .normalizeReaderText()
+    }
     if (plainText.isBlank()) return null
-    val inlineHtml = sanitized.takeIf { READER_INLINE_TAG_PRESENT_REGEX.containsMatchIn(it) }
+    val inlineHtml = if (hasInlineTags) sanitized else null
     return plainText to inlineHtml
 }
 
@@ -328,7 +349,8 @@ private fun extractInlineBlock(rawHtml: String, baseUrl: String?): Pair<String, 
  * [AnnotatedString.fromHtml] renders crisp links, emphasis, and inline code
  * without leaking publisher styles, scripts, or unsafe URI schemes.
  */
-private fun sanitizeReaderInlineHtml(rawHtml: String, baseUrl: String?): String {
+private fun sanitizeReaderInlineHtml(rawHtml: String, baseUri: URI?): String {
+    if (!rawHtml.contains('<')) return rawHtml.normalizeReaderText()
     val result = StringBuilder(rawHtml.length)
     var lastIndex = 0
     val openAnchorStack = ArrayDeque<Boolean>()
@@ -343,7 +365,7 @@ private fun sanitizeReaderInlineHtml(rawHtml: String, baseUrl: String?): String 
 
         when (tagName) {
             "a" -> if (!isClosing) {
-                val safeHref = extractHrefAttribute(attributes)?.let { resolveSafeHttpUrl(it, baseUrl) }
+                val safeHref = extractHrefAttribute(attributes)?.let { resolveSafeHttpUrl(it, baseUri) }
                 if (safeHref != null) {
                     openAnchorStack.addLast(true)
                     result.append("<a href=\"").append(escapeHtmlAttribute(safeHref)).append("\">")
@@ -373,18 +395,22 @@ private fun sanitizeReaderInlineHtml(rawHtml: String, baseUrl: String?): String 
 private fun extractHrefAttribute(attributes: String): String? {
     val match = READER_HREF_ATTRIBUTE_REGEX.find(attributes) ?: return null
     val raw = match.groupValues[1].ifEmpty { match.groupValues[2] }.ifEmpty { match.groupValues[3] }
-    return HtmlCompat.fromHtml(raw, HtmlCompat.FROM_HTML_MODE_LEGACY).toString().trim()
-        .takeIf(String::isNotBlank)
+    val decoded = if (raw.contains('&')) {
+        HtmlCompat.fromHtml(raw, HtmlCompat.FROM_HTML_MODE_LEGACY).toString()
+    } else {
+        raw
+    }
+    return decoded.trim().takeIf(String::isNotBlank)
 }
 
-private fun resolveSafeHttpUrl(href: String, baseUrl: String?): String? {
+private fun resolveSafeHttpUrl(href: String, baseUri: URI?): String? {
     val resolved = if (
         href.startsWith("http://", ignoreCase = true) ||
         href.startsWith("https://", ignoreCase = true)
     ) {
         href
-    } else if (!baseUrl.isNullOrBlank()) {
-        runCatching { URI(baseUrl).resolve(href).toString() }.getOrNull()
+    } else if (baseUri != null) {
+        runCatching { baseUri.resolve(href).toString() }.getOrNull()
     } else {
         null
     } ?: return null
@@ -423,8 +449,29 @@ private fun parsePlainTextBlocks(source: String): List<ReaderTextBlock> {
     return blocks
 }
 
-private fun String.normalizeReaderText(): String =
-    replace(Regex("\\s+"), " ").trim()
+private fun String.normalizeReaderText(): String {
+    if (isEmpty()) return this
+    var start = 0
+    var end = length
+    while (start < end && this[start].isWhitespace()) start += 1
+    while (end > start && this[end - 1].isWhitespace()) end -= 1
+    if (start == end) return ""
+    val sb = StringBuilder(end - start)
+    var prevSpace = false
+    for (i in start until end) {
+        val ch = this[i]
+        if (ch.isWhitespace()) {
+            if (!prevSpace) {
+                sb.append(' ')
+                prevSpace = true
+            }
+        } else {
+            sb.append(ch)
+            prevSpace = false
+        }
+    }
+    return sb.toString()
+}
 
 private fun splitLongReaderParagraph(paragraph: String): List<String> {
     if (paragraph.length <= READER_IDEAL_PARAGRAPH_LENGTH) return listOf(paragraph)
@@ -469,6 +516,11 @@ private val READER_LEADING_HEADING_BREAK_REGEX = Regex(
     """${Regex.escape(READER_HEADING_MARKER)}(?:\s*(?:${Regex.escape(READER_PARAGRAPH_BREAK_MARKER)}|${Regex.escape(READER_LINE_BREAK_MARKER)}))+""",
 )
 
+private val READER_MEDIA_OR_NON_TEXT_HINT_REGEX = Regex(
+    """<\s*/?\s*(?:figure|picture|video|audio|iframe|object|embed|svg|canvas|img|source|track|script|style|template|noscript)\b""",
+    RegexOption.IGNORE_CASE,
+)
+
 private val READER_MEDIA_CONTAINER_REGEX = Regex(
     """<\s*(figure|picture|video|audio|iframe|object|embed|svg|canvas)\b[^>]*>.*?<\s*/\s*\1\s*>""",
     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
@@ -484,33 +536,8 @@ private val READER_NON_TEXT_CONTAINER_REGEX = Regex(
     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
 )
 
-private val READER_HEADING_OPEN_TAG_REGEX = Regex(
-    """<\s*h[1-6]\b[^>]*>""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_HEADING_CLOSE_TAG_REGEX = Regex(
-    """<\s*/\s*h[1-6]\s*>""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_LIST_ITEM_OPEN_TAG_REGEX = Regex(
-    """<\s*li\b[^>]*>""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_LIST_ITEM_CLOSE_TAG_REGEX = Regex(
-    """<\s*/\s*li\s*>""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_LINE_BREAK_TAG_REGEX = Regex(
-    """<\s*br\s*/?\s*>""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_BLOCK_TAG_REGEX = Regex(
-    """<\s*/?\s*(?:address|article|aside|blockquote|caption|dd|div|dl|dt|footer|header|hr|main|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)\b[^>]*>""",
+private val READER_STRUCTURAL_TAG_REGEX = Regex(
+    """<\s*(/?)\s*(h[1-6]|li|br|address|article|aside|blockquote|caption|dd|div|dl|dt|footer|header|hr|main|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)\b[^>]*>""",
     RegexOption.IGNORE_CASE,
 )
 

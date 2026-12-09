@@ -491,7 +491,7 @@ private class SessionBoundClientCache(
     }
 }
 
-private fun androidDeviceName(): String {
+private val cachedDeviceName: String by lazy {
     val manufacturer = Build.MANUFACTURER.orEmpty().replaceFirstChar { it.titlecase() }
     val model = Build.MODEL.orEmpty()
     val name = listOf(manufacturer, model)
@@ -499,11 +499,16 @@ private fun androidDeviceName(): String {
         .distinct()
         .joinToString(" ")
         .trim()
-    return if (name.isBlank()) "Android app" else "Android app on $name"
+    if (name.isBlank()) "Android app" else "Android app on $name"
 }
 
-private fun androidUserAgent(): String =
+private val cachedUserAgent: String by lazy {
     "SelfFeed Android/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.RELEASE}; ${Build.MODEL})"
+}
+
+private fun androidDeviceName(): String = cachedDeviceName
+
+private fun androidUserAgent(): String = cachedUserAgent
 
 /**
  * Tolerates the API's mixed boolean encodings (`true`/`false`, `1`/`0`,

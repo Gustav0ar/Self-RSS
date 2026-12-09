@@ -3,10 +3,37 @@ package com.selffeed.android.network
 import com.selffeed.android.BuildConfig
 import okhttp3.HttpUrl
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 
 private const val REQUIRED_API_SEGMENT = "api"
 private const val REQUIRED_API_VERSION_SEGMENT = "v1"
 private val REQUIRED_API_PATH = listOf(REQUIRED_API_SEGMENT, REQUIRED_API_VERSION_SEGMENT)
+private const val MAX_URL_CACHE_ENTRIES = 64
+
+private data class ParsedApiBase(
+    val url: HttpUrl,
+    val nonBlankSegments: List<String>,
+)
+
+private val apiBaseCache = ConcurrentHashMap<String, ParsedApiBase>()
+private val configuredBaseCache = ConcurrentHashMap<String, ConfiguredApiBaseUrl>()
+
+private fun cachedParsedApiBase(rawBaseUrl: String): ParsedApiBase {
+    apiBaseCache[rawBaseUrl]?.let { return it }
+    val url = computeApiBaseUrlToHttpUrl(rawBaseUrl)
+    val parsed = ParsedApiBase(url = url, nonBlankSegments = url.pathSegments.filter(String::isNotBlank))
+    if (apiBaseCache.size >= MAX_URL_CACHE_ENTRIES) apiBaseCache.clear()
+    apiBaseCache[rawBaseUrl] = parsed
+    return parsed
+}
+
+private fun cachedConfiguredBase(rawBaseUrl: String): ConfiguredApiBaseUrl {
+    configuredBaseCache[rawBaseUrl]?.let { return it }
+    val parsed = parseConfiguredApiBaseUrl(rawBaseUrl)
+    if (configuredBaseCache.size >= MAX_URL_CACHE_ENTRIES) configuredBaseCache.clear()
+    configuredBaseCache[rawBaseUrl] = parsed
+    return parsed
+}
 
 fun normalizeApiBaseUrl(rawBaseUrl: String): String = apiBaseUrlFromServerHost(rawBaseUrl)
 
@@ -44,10 +71,6 @@ fun apiBaseUrlFromServerHost(
     return base.toString().trimEnd('/') + "/"
 }
 
-private fun fullApiBaseUrlToHttpUrl(rawBaseUrl: String): HttpUrl {
-    return parseConfiguredApiBaseUrl(rawBaseUrl).url
-}
-
 private fun parseConfiguredApiBaseUrl(rawBaseUrl: String): ConfiguredApiBaseUrl {
     val trimmed = rawBaseUrl.trim()
     if (trimmed.isBlank()) throw invalidApiBaseUrl()
@@ -70,7 +93,7 @@ private fun parseConfiguredApiBaseUrl(rawBaseUrl: String): ConfiguredApiBaseUrl 
 }
 
 fun apiEndpointUrl(baseUrl: String, endpointPath: String): HttpUrl {
-    val base = apiBaseUrlToHttpUrl(baseUrl)
+    val base = cachedParsedApiBase(baseUrl).url
     val builder = base.newBuilder()
     endpointPath.pathSegments().forEach { builder.addPathSegment(it) }
     return builder.build()
@@ -81,25 +104,47 @@ fun rewriteApiRequestUrl(
     configuredBaseUrl: String,
     defaultBaseUrl: String = BuildConfig.API_BASE_URL,
 ): HttpUrl {
-    val targetBase = apiBaseUrlToHttpUrl(configuredBaseUrl)
-    val defaultBase = fullApiBaseUrlToHttpUrl(defaultBaseUrl)
-    val originalSegments = original.pathSegments.filter { it.isNotBlank() }
-    val defaultBaseSegments = defaultBase.pathSegments.filter { it.isNotBlank() }
-    val targetBaseSegments = targetBase.pathSegments.filter { it.isNotBlank() }
+    val targetBase = cachedParsedApiBase(configuredBaseUrl)
+    val defaultBase = cachedConfiguredBase(defaultBaseUrl)
+    val originalSegments = original.pathSegments
+    val targetBaseSegments = targetBase.nonBlankSegments
+    val defaultBaseSegments = defaultBase.pathSegments
 
-    val relativeSegments = when {
-        originalSegments.startsWithSegments(defaultBaseSegments) -> originalSegments.drop(defaultBaseSegments.size)
-        originalSegments.startsWithSegments(targetBaseSegments) -> originalSegments.drop(targetBaseSegments.size)
-        else -> originalSegments
+    // Fast path: already targeting the configured origin and base prefix.
+    if (original.scheme == targetBase.url.scheme &&
+        original.host == targetBase.url.host &&
+        original.port == targetBase.url.port &&
+        startsWithNonBlankSegments(originalSegments, targetBaseSegments)
+    ) {
+        return original
     }
 
-    val builder = targetBase.newBuilder()
+    val filteredOriginal = originalSegments.filter(String::isNotBlank)
+    val relativeSegments = when {
+        filteredOriginal.startsWithSegments(defaultBaseSegments) -> filteredOriginal.drop(defaultBaseSegments.size)
+        filteredOriginal.startsWithSegments(targetBaseSegments) -> filteredOriginal.drop(targetBaseSegments.size)
+        else -> filteredOriginal
+    }
+
+    val builder = targetBase.url.newBuilder()
         .encodedQuery(original.encodedQuery)
     relativeSegments.forEach { builder.addPathSegment(it) }
     return builder.build()
 }
 
-private fun apiBaseUrlToHttpUrl(rawBaseUrl: String): HttpUrl {
+private fun startsWithNonBlankSegments(segments: List<String>, prefix: List<String>): Boolean {
+    if (prefix.isEmpty()) return true
+    var prefixIdx = 0
+    for (seg in segments) {
+        if (seg.isEmpty()) continue
+        if (seg != prefix[prefixIdx]) return false
+        prefixIdx += 1
+        if (prefixIdx == prefix.size) return true
+    }
+    return false
+}
+
+private fun computeApiBaseUrlToHttpUrl(rawBaseUrl: String): HttpUrl {
     val normalized = normalizeApiBaseUrl(rawBaseUrl)
     val uri = URI(normalized)
     return buildHttpUrl(

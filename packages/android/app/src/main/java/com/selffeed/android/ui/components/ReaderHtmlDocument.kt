@@ -42,613 +42,662 @@ internal fun buildReaderHtmlDocument(
 ): String {
     val safeHtml = sanitizeReaderHtml(html)
     val textSizePx = (appearance.boundedTextSizeSp * textScale).toInt().coerceIn(12, 32)
-    return """
-        <html>
-        <head>
-            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
-            <style>
-                :root {
-                    color-scheme: light dark;
-                    --reader-background: ${colors.background};
-                    --reader-text: ${colors.text};
-                    --reader-surface: ${colors.surface};
-                    --reader-muted-text: ${colors.mutedText};
-                    --reader-link: ${colors.link};
-                }
-                html, body {
-                    background: var(--reader-background) !important;
-                    color: var(--reader-text) !important;
-                    margin: 0;
-                    padding: 0;
-                    overflow-x: auto;
-                    overflow-y: hidden;
-                    word-wrap: break-word;
-                }
-                body {
-                    font-family: ${appearance.font.cssFontFamily};
-                    font-size: ${textSizePx}px;
-                    line-height: 1.62;
-                }
-                #content-container {
-                    background: transparent;
-                    color: var(--reader-text);
-                    display: flow-root;
-                    min-height: 100px;
-                }
-                #content-container * {
-                    box-sizing: border-box;
-                    max-width: 100%;
-                    min-width: 0;
-                }
-                a {
-                    color: var(--reader-link);
-                    overflow-wrap: anywhere;
-                }
-                p, li, blockquote, figcaption, table, pre {
-                    color: inherit;
-                }
-                blockquote, aside, section, article, details, table, pre {
-                    border-color: color-mix(in srgb, var(--reader-muted-text) 36%, transparent);
-                }
-                /*
-                 * Publishers frequently ship TL;DR cards with a hard-coded
-                 * white background. Keep the summary visually separate from
-                 * the article while making it part of the active reader theme.
-                 */
-                .reader-summary-block {
-                    background: var(--reader-surface) !important;
-                    color: var(--reader-text) !important;
-                    border: 1px solid color-mix(in srgb, var(--reader-muted-text) 42%, transparent);
-                    border-left: 3px solid var(--reader-link);
-                    border-radius: 12px;
-                    margin: 16px 0;
-                    padding: 16px;
-                }
-                .reader-summary-block,
-                .reader-summary-block p,
-                .reader-summary-block li,
-                .reader-summary-block h1,
-                .reader-summary-block h2,
-                .reader-summary-block h3,
-                .reader-summary-block h4,
-                .reader-summary-block h5,
-                .reader-summary-block h6 {
-                    color: var(--reader-text) !important;
-                    -webkit-text-fill-color: var(--reader-text) !important;
-                }
-                .reader-summary-block a {
-                    color: var(--reader-link) !important;
-                    -webkit-text-fill-color: var(--reader-link) !important;
-                }
-                .reader-summary-block * {
-                    background-color: transparent !important;
-                }
-                table {
-                    border-collapse: collapse;
-                    margin: 12px 0;
-                    width: 100%;
-                    table-layout: fixed;
-                    max-width: 100%;
-                }
-                th, td {
-                    padding: 8px 12px;
-                    white-space: normal;
-                    word-break: normal;
-                    overflow-wrap: break-word;
-                    border: 1px solid color-mix(in srgb, var(--reader-muted-text) 28%, transparent);
-                }
-                th {
-                    background: color-mix(in srgb, var(--reader-surface) 60%, transparent);
-                    font-weight: 600;
-                    text-align: left;
-                }
-                pre, code {
-                    background: color-mix(in srgb, var(--reader-surface) 82%, transparent);
-                    color: inherit;
-                    white-space: pre-wrap;
-                    overflow-wrap: anywhere;
-                }
-                mark {
-                    background: #FDE68A;
-                    color: #111827;
-                    border-radius: 4px;
-                    padding: 0 0.2em;
-                }
-                img, video {
-                    max-width: 100% !important;
-                    width: auto !important;
-                    height: auto !important;
-                    border-radius: 12px;
-                    display: block;
-                    margin: 12px 0;
-                }
-                iframe {
-                    max-width: 100% !important;
-                    width: 100% !important;
-                    height: 500px;
-                    border-radius: 12px;
-                    display: block;
-                    margin: 12px 0;
-                    border: none;
-                }
-                .embedded-media--x {
-                    height: 600px;
-                }
-                .embedded-media--youtube,
-                .embedded-media--vimeo,
-                .embedded-media--streamable,
-                .embedded-media--videopress {
-                    aspect-ratio: 16 / 9;
-                    height: auto;
-                }
-                .table-scroll {
-                    overflow-x: auto;
-                    -webkit-overflow-scrolling: touch;
-                }
-            </style>
-        </head>
-        <body>
-            <div id="content-container">$safeHtml</div>
-            <script>
-                const readerColors = {
-                    background: '${colors.background}',
-                    text: '${colors.text}',
-                    textOnLightBackground: '${colors.textOnLightBackground}',
-                    textOnDarkBackground: '${colors.textOnDarkBackground}',
-                    linkOnLightBackground: '${colors.linkOnLightBackground}',
-                    linkOnDarkBackground: '${colors.linkOnDarkBackground}'
-                };
-                const minimumReadableContrast = 4.5;
+    return buildString(safeHtml.length + READER_DOC_TEMPLATE_OVERHEAD) {
+        append(READER_DOC_HEAD_OPEN)
+        append(colors.background)
+        append(";\n        --reader-text: ")
+        append(colors.text)
+        append(";\n        --reader-surface: ")
+        append(colors.surface)
+        append(";\n        --reader-muted-text: ")
+        append(colors.mutedText)
+        append(";\n        --reader-link: ")
+        append(colors.link)
+        append(READER_DOC_AFTER_ROOT_VARS)
+        append(appearance.font.cssFontFamily)
+        append(";\n        font-size: ")
+        append(textSizePx)
+        append(READER_DOC_BEFORE_BODY_HTML)
+        append(safeHtml)
+        append(READER_DOC_AFTER_BODY_HTML)
+        append(colors.background)
+        append("',\n        text: '")
+        append(colors.text)
+        append("',\n        textOnLightBackground: '")
+        append(colors.textOnLightBackground)
+        append("',\n        textOnDarkBackground: '")
+        append(colors.textOnDarkBackground)
+        append("',\n        linkOnLightBackground: '")
+        append(colors.linkOnLightBackground)
+        append("',\n        linkOnDarkBackground: '")
+        append(colors.linkOnDarkBackground)
+        append(READER_DOC_SCRIPT_BODY_AND_CLOSE)
+    }
+}
 
-                function parseCssColor(value) {
-                    if (!value || value === 'transparent') {
-                        return null;
-                    }
+private const val READER_DOC_TEMPLATE_OVERHEAD = 15_360
 
-                    const hex = value.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})${'$'}/i);
-                    if (hex) {
-                        const raw = hex[1].length === 3
-                            ? hex[1].split('').map(part => part + part).join('')
-                            : hex[1];
-                        return {
-                            r: Number.parseInt(raw.slice(0, 2), 16),
-                            g: Number.parseInt(raw.slice(2, 4), 16),
-                            b: Number.parseInt(raw.slice(4, 6), 16),
-                            a: 1
-                        };
-                    }
+private val READER_DOC_HEAD_OPEN = """
+    <html>
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
+        <style>
+            :root {
+                color-scheme: light dark;
+                --reader-background: 
+""".trimIndent()
 
-                    const parts = value.match(/[\d.]+/g);
-                    if (!parts || parts.length < 3) {
-                        return null;
-                    }
+private val READER_DOC_AFTER_ROOT_VARS = """;
+            }
+            html, body {
+                background: var(--reader-background) !important;
+                color: var(--reader-text) !important;
+                margin: 0;
+                padding: 0;
+                overflow-x: auto;
+                overflow-y: hidden;
+                word-wrap: break-word;
+            }
+            body {
+                font-family: """.trimIndent()
 
+private val READER_DOC_BEFORE_BODY_HTML = """px;
+                line-height: 1.62;
+            }
+            #content-container {
+                background: transparent;
+                color: var(--reader-text);
+                display: flow-root;
+                min-height: 100px;
+            }
+            #content-container * {
+                box-sizing: border-box;
+                max-width: 100%;
+                min-width: 0;
+            }
+            a {
+                color: var(--reader-link);
+                overflow-wrap: anywhere;
+            }
+            p, li, blockquote, figcaption, table, pre {
+                color: inherit;
+            }
+            blockquote, aside, section, article, details, table, pre {
+                border-color: color-mix(in srgb, var(--reader-muted-text) 36%, transparent);
+            }
+            /*
+             * Publishers frequently ship TL;DR cards with a hard-coded
+             * white background. Keep the summary visually separate from
+             * the article while making it part of the active reader theme.
+             */
+            .reader-summary-block {
+                background: var(--reader-surface) !important;
+                color: var(--reader-text) !important;
+                border: 1px solid color-mix(in srgb, var(--reader-muted-text) 42%, transparent);
+                border-left: 3px solid var(--reader-link);
+                border-radius: 12px;
+                margin: 16px 0;
+                padding: 16px;
+            }
+            .reader-summary-block,
+            .reader-summary-block p,
+            .reader-summary-block li,
+            .reader-summary-block h1,
+            .reader-summary-block h2,
+            .reader-summary-block h3,
+            .reader-summary-block h4,
+            .reader-summary-block h5,
+            .reader-summary-block h6 {
+                color: var(--reader-text) !important;
+                -webkit-text-fill-color: var(--reader-text) !important;
+            }
+            .reader-summary-block a {
+                color: var(--reader-link) !important;
+                -webkit-text-fill-color: var(--reader-link) !important;
+            }
+            .reader-summary-block * {
+                background-color: transparent !important;
+            }
+            table {
+                border-collapse: collapse;
+                margin: 12px 0;
+                width: 100%;
+                table-layout: fixed;
+                max-width: 100%;
+            }
+            th, td {
+                padding: 8px 12px;
+                white-space: normal;
+                word-break: normal;
+                overflow-wrap: break-word;
+                border: 1px solid color-mix(in srgb, var(--reader-muted-text) 28%, transparent);
+            }
+            th {
+                background: color-mix(in srgb, var(--reader-surface) 60%, transparent);
+                font-weight: 600;
+                text-align: left;
+            }
+            pre, code {
+                background: color-mix(in srgb, var(--reader-surface) 82%, transparent);
+                color: inherit;
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+            }
+            mark {
+                background: #FDE68A;
+                color: #111827;
+                border-radius: 4px;
+                padding: 0 0.2em;
+            }
+            img, video {
+                max-width: 100% !important;
+                width: auto !important;
+                height: auto !important;
+                border-radius: 12px;
+                display: block;
+                margin: 12px 0;
+            }
+            iframe {
+                max-width: 100% !important;
+                width: 100% !important;
+                height: 500px;
+                border-radius: 12px;
+                display: block;
+                margin: 12px 0;
+                border: none;
+            }
+            .embedded-media--x {
+                height: 600px;
+            }
+            .embedded-media--youtube,
+            .embedded-media--vimeo,
+            .embedded-media--streamable,
+            .embedded-media--videopress {
+                aspect-ratio: 16 / 9;
+                height: auto;
+            }
+            .table-scroll {
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="content-container">""".trimIndent()
+
+private val READER_DOC_AFTER_BODY_HTML = """</div>
+        <script>
+            const readerColors = {
+                background: '""".trimIndent()
+
+private val READER_DOC_SCRIPT_BODY_AND_CLOSE = """'
+            };
+            const minimumReadableContrast = 4.5;
+            let domNeedsNormalization = true;
+
+            function parseCssColor(value) {
+                if (!value || value === 'transparent') {
+                    return null;
+                }
+
+                const hex = value.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})${'$'}/i);
+                if (hex) {
+                    const raw = hex[1].length === 3
+                        ? hex[1].split('').map(part => part + part).join('')
+                        : hex[1];
                     return {
-                        r: Number.parseFloat(parts[0]),
-                        g: Number.parseFloat(parts[1]),
-                        b: Number.parseFloat(parts[2]),
-                        a: parts.length >= 4 ? Math.min(1, Number.parseFloat(parts[3])) : 1
-                    };
-                }
-
-                function blend(foreground, background) {
-                    const alpha = foreground.a == null ? 1 : foreground.a;
-                    return {
-                        r: foreground.r * alpha + background.r * (1 - alpha),
-                        g: foreground.g * alpha + background.g * (1 - alpha),
-                        b: foreground.b * alpha + background.b * (1 - alpha),
+                        r: Number.parseInt(raw.slice(0, 2), 16),
+                        g: Number.parseInt(raw.slice(2, 4), 16),
+                        b: Number.parseInt(raw.slice(4, 6), 16),
                         a: 1
                     };
                 }
 
-                function channelLuminance(value) {
-                    const normalized = value / 255;
-                    return normalized <= 0.03928
-                        ? normalized / 12.92
-                        : Math.pow((normalized + 0.055) / 1.055, 2.4);
+                const parts = value.match(/[\d.]+/g);
+                if (!parts || parts.length < 3) {
+                    return null;
                 }
 
-                function luminance(color) {
-                    return 0.2126 * channelLuminance(color.r) +
-                        0.7152 * channelLuminance(color.g) +
-                        0.0722 * channelLuminance(color.b);
+                return {
+                    r: Number.parseFloat(parts[0]),
+                    g: Number.parseFloat(parts[1]),
+                    b: Number.parseFloat(parts[2]),
+                    a: parts.length >= 4 ? Math.min(1, Number.parseFloat(parts[3])) : 1
+                };
+            }
+
+            function blend(foreground, background) {
+                const alpha = foreground.a == null ? 1 : foreground.a;
+                return {
+                    r: foreground.r * alpha + background.r * (1 - alpha),
+                    g: foreground.g * alpha + background.g * (1 - alpha),
+                    b: foreground.b * alpha + background.b * (1 - alpha),
+                    a: 1
+                };
+            }
+
+            function channelLuminance(value) {
+                const normalized = value / 255;
+                return normalized <= 0.03928
+                    ? normalized / 12.92
+                    : Math.pow((normalized + 0.055) / 1.055, 2.4);
+            }
+
+            function luminance(color) {
+                return 0.2126 * channelLuminance(color.r) +
+                    0.7152 * channelLuminance(color.g) +
+                    0.0722 * channelLuminance(color.b);
+            }
+
+            function contrastRatio(foreground, background) {
+                const opaqueForeground = blend(foreground, background);
+                const lighter = Math.max(luminance(opaqueForeground), luminance(background));
+                const darker = Math.min(luminance(opaqueForeground), luminance(background));
+                return (lighter + 0.05) / (darker + 0.05);
+            }
+
+            function effectiveBackground(element) {
+                const pageBackground = parseCssColor(readerColors.background) || { r: 255, g: 255, b: 255, a: 1 };
+                const chain = [];
+                let current = element;
+
+                while (current && current.nodeType === Node.ELEMENT_NODE) {
+                    chain.unshift(current);
+                    current = current.parentElement;
                 }
 
-                function contrastRatio(foreground, background) {
-                    const opaqueForeground = blend(foreground, background);
-                    const lighter = Math.max(luminance(opaqueForeground), luminance(background));
-                    const darker = Math.min(luminance(opaqueForeground), luminance(background));
-                    return (lighter + 0.05) / (darker + 0.05);
+                return chain.reduce((background, node) => {
+                    const color = parseCssColor(window.getComputedStyle(node).backgroundColor);
+                    return color && color.a > 0 ? blend(color, background) : background;
+                }, pageBackground);
+            }
+
+            function hasReadableText(element) {
+                const tagName = element.tagName;
+                if (['SCRIPT', 'STYLE', 'TEMPLATE', 'IMG', 'PICTURE', 'SOURCE', 'VIDEO', 'AUDIO', 'IFRAME', 'BR', 'HR'].includes(tagName)) {
+                    return false;
                 }
 
-                function effectiveBackground(element) {
-                    const pageBackground = parseCssColor(readerColors.background) || { r: 255, g: 255, b: 255, a: 1 };
-                    const chain = [];
-                    let current = element;
-
-                    while (current && current.nodeType === Node.ELEMENT_NODE) {
-                        chain.unshift(current);
-                        current = current.parentElement;
+                for (let node = element.firstChild; node; node = node.nextSibling) {
+                    if (node.nodeType === Node.TEXT_NODE && node.textContent.trim().length > 0) {
+                        return true;
                     }
-
-                    return chain.reduce((background, node) => {
-                        const color = parseCssColor(window.getComputedStyle(node).backgroundColor);
-                        return color && color.a > 0 ? blend(color, background) : background;
-                    }, pageBackground);
                 }
+                return false;
+            }
 
-                function hasReadableText(element) {
-                    const tagName = element.tagName;
-                    if (['SCRIPT', 'STYLE', 'TEMPLATE', 'IMG', 'PICTURE', 'SOURCE', 'VIDEO', 'AUDIO', 'IFRAME', 'BR', 'HR'].includes(tagName)) {
-                        return false;
-                    }
+            function readableColorFor(background, element) {
+                const isLightBackground = luminance(background) > 0.48;
+                const isLink = element.closest('a') !== null;
 
-                    return Array.from(element.childNodes).some(node =>
-                        node.nodeType === Node.TEXT_NODE && node.textContent.trim().length > 0
-                    );
-                }
-
-                function readableColorFor(background, element) {
-                    const isLightBackground = luminance(background) > 0.48;
-                    const isLink = element.closest('a') !== null;
-
-                    if (isLink) {
-                        return isLightBackground
-                            ? readerColors.linkOnLightBackground
-                            : readerColors.linkOnDarkBackground;
-                    }
-
+                if (isLink) {
                     return isLightBackground
-                        ? readerColors.textOnLightBackground
-                        : readerColors.textOnDarkBackground;
+                        ? readerColors.linkOnLightBackground
+                        : readerColors.linkOnDarkBackground;
                 }
 
-                function summaryBlockFor(heading, container) {
-                    let candidate = heading.parentElement;
-                    while (candidate && candidate !== container) {
-                        const background = parseCssColor(window.getComputedStyle(candidate).backgroundColor);
-                        if (background && background.a > 0) {
-                            return candidate;
-                        }
-                        candidate = candidate.parentElement;
+                return isLightBackground
+                    ? readerColors.textOnLightBackground
+                    : readerColors.textOnDarkBackground;
+            }
+
+            function summaryBlockFor(heading, container) {
+                let candidate = heading.parentElement;
+                while (candidate && candidate !== container) {
+                    const background = parseCssColor(window.getComputedStyle(candidate).backgroundColor);
+                    if (background && background.a > 0) {
+                        return candidate;
                     }
-
-                    return heading.parentElement === container ? null : heading.parentElement;
+                    candidate = candidate.parentElement;
                 }
 
-                function markReaderSummaryBlocks(container) {
-                    const summaryLabel = /^(?:tl\s*;?\s*dr|summary|key\s+takeaways?)\b/i;
-                    const summaryClass = /(?:tldr|tl-dr|summary|key[-_ ]?takeaways?)/i;
-                    const headings = container.querySelectorAll('h1, h2, h3, h4, h5, h6');
+                return heading.parentElement === container ? null : heading.parentElement;
+            }
 
-                    headings.forEach(heading => {
-                        const label = (heading.textContent || '').trim().replace(/\s+/g, ' ');
-                        if (!summaryLabel.test(label)) {
-                            return;
-                        }
+            function markReaderSummaryBlocks(container) {
+                const summaryLabel = /^(?:tl\s*;?\s*dr|summary|key\s+takeaways?)\b/i;
+                const summaryClass = /(?:tldr|tl-dr|summary|key[-_ ]?takeaways?)/i;
+                const headings = container.querySelectorAll('h1, h2, h3, h4, h5, h6');
 
-                        summaryBlockFor(heading, container)?.classList.add('reader-summary-block');
-                    });
-
-                    container.querySelectorAll('aside, section, div, blockquote').forEach(element => {
-                        const descriptor = [
-                            element.id,
-                            element.className,
-                            element.getAttribute('data-component'),
-                            element.getAttribute('data-testid')
-                        ].filter(Boolean).join(' ');
-                        if (summaryClass.test(descriptor)) {
-                            element.classList.add('reader-summary-block');
-                        }
-                    });
-                }
-
-                function normalizeReadableColors() {
-                    const container = document.getElementById('content-container');
-                    if (!container) {
+                headings.forEach(heading => {
+                    const label = (heading.textContent || '').trim().replace(/\s+/g, ' ');
+                    if (!summaryLabel.test(label)) {
                         return;
                     }
 
-                    markReaderSummaryBlocks(container);
-                    const candidates = [container, ...container.querySelectorAll('*')];
-                    candidates.forEach(element => {
-                        if (!hasReadableText(element)) {
-                            return;
-                        }
+                    summaryBlockFor(heading, container)?.classList.add('reader-summary-block');
+                });
 
-                        const style = window.getComputedStyle(element);
-                        if (style.display === 'none' || style.visibility === 'hidden') {
-                            return;
-                        }
+                container.querySelectorAll('aside, section, div, blockquote').forEach(element => {
+                    const descriptor = [
+                        element.id,
+                        element.className,
+                        element.getAttribute('data-component'),
+                        element.getAttribute('data-testid')
+                    ].filter(Boolean).join(' ');
+                    if (summaryClass.test(descriptor)) {
+                        element.classList.add('reader-summary-block');
+                    }
+                });
+            }
 
-                        const background = effectiveBackground(element);
-                        const foreground = parseCssColor(style.color) || parseCssColor(readerColors.text);
-                        if (!foreground) {
-                            return;
-                        }
-
-                        if (contrastRatio(foreground, background) < minimumReadableContrast) {
-                            const readableColor = readableColorFor(background, element);
-                            element.style.setProperty('color', readableColor, 'important');
-                            element.style.setProperty('-webkit-text-fill-color', readableColor, 'important');
-                        }
-                    });
+            function normalizeReadableColors() {
+                const container = document.getElementById('content-container');
+                if (!container) {
+                    return;
                 }
 
-                function prepareEmbeds() {
-                    document.querySelectorAll('iframe').forEach(iframe => {
-                        iframe.setAttribute('allowfullscreen', '');
-                        iframe.setAttribute(
-                            'allow',
-                            'accelerometer; clipboard-write; encrypted-media; fullscreen; gyroscope; picture-in-picture; web-share'
-                        );
-                        iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-                    });
-                }
+                markReaderSummaryBlocks(container);
+                const candidates = [container, ...container.querySelectorAll('[style], [bgcolor], [color], mark, .reader-summary-block, .reader-summary-block *')];
+                candidates.forEach(element => {
+                    if (!hasReadableText(element)) {
+                        return;
+                    }
 
-                function wrapTables() {
-                    document.querySelectorAll('table').forEach(table => {
-                        if (table.parentElement && table.parentElement.classList.contains('table-scroll')) {
-                            return;
-                        }
-                        const wrapper = document.createElement('div');
-                        wrapper.className = 'table-scroll';
-                        table.parentNode.insertBefore(wrapper, table);
-                        wrapper.appendChild(table);
-                    });
-                }
+                    const style = window.getComputedStyle(element);
+                    if (style.display === 'none' || style.visibility === 'hidden') {
+                        return;
+                    }
 
-                function measureContentHeight() {
+                    const background = effectiveBackground(element);
+                    const foreground = parseCssColor(style.color) || parseCssColor(readerColors.text);
+                    if (!foreground) {
+                        return;
+                    }
+
+                    if (contrastRatio(foreground, background) < minimumReadableContrast) {
+                        const readableColor = readableColorFor(background, element);
+                        element.style.setProperty('color', readableColor, 'important');
+                        element.style.setProperty('-webkit-text-fill-color', readableColor, 'important');
+                    }
+                });
+            }
+
+            function prepareEmbeds() {
+                document.querySelectorAll('iframe').forEach(iframe => {
+                    iframe.setAttribute('allowfullscreen', '');
+                    iframe.setAttribute(
+                        'allow',
+                        'accelerometer; clipboard-write; encrypted-media; fullscreen; gyroscope; picture-in-picture; web-share'
+                    );
+                    iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+                });
+            }
+
+            function wrapTables() {
+                document.querySelectorAll('table').forEach(table => {
+                    if (table.parentElement && table.parentElement.classList.contains('table-scroll')) {
+                        return;
+                    }
+                    const wrapper = document.createElement('div');
+                    wrapper.className = 'table-scroll';
+                    table.parentNode.insertBefore(wrapper, table);
+                    wrapper.appendChild(table);
+                });
+            }
+
+            function measureContentHeight() {
+                if (domNeedsNormalization) {
+                    domNeedsNormalization = false;
                     prepareEmbeds();
                     wrapTables();
                     normalizeReadableColors();
+                }
 
-                    const container = document.getElementById('content-container');
-                    if (!container) {
-                        return 0;
-                    }
+                const container = document.getElementById('content-container');
+                if (!container) {
+                    return 0;
+                }
 
-                    const containerRect = container.getBoundingClientRect();
-                    let bottom = containerRect.bottom;
-
-                    container.querySelectorAll('*').forEach(element => {
-                        const style = window.getComputedStyle(element);
-                        if (style.display === 'none') {
-                            return;
-                        }
-
-                        const rect = element.getBoundingClientRect();
+                const containerRect = container.getBoundingClientRect();
+                let bottom = containerRect.bottom;
+                const lastChild = container.lastElementChild;
+                if (lastChild) {
+                    const style = window.getComputedStyle(lastChild);
+                    if (style.display !== 'none') {
+                        const rect = lastChild.getBoundingClientRect();
                         const marginBottom = Number.parseFloat(style.marginBottom) || 0;
                         bottom = Math.max(bottom, rect.bottom + marginBottom);
-                    });
-
-                    return Math.ceil(Math.max(container.scrollHeight, bottom - containerRect.top));
-                }
-
-                function postHeight() {
-                    const height = measureContentHeight();
-                    if (height > 50 && window.Android && typeof window.Android.updateHeight === 'function') {
-                        window.Android.updateHeight(height);
                     }
                 }
 
-                let pendingHeightUpdate = null;
+                return Math.ceil(Math.max(container.scrollHeight, bottom - containerRect.top));
+            }
 
-                function scheduleReaderUpdate() {
-                    // Images can report several intermediate intrinsic sizes.
-                    // Wait for layout to settle instead of resizing the native
-                    // WebView for every frame, which otherwise flashes its
-                    // compositor surface while an article is opening.
+            function postHeight() {
+                const height = measureContentHeight();
+                if (height > 50 && window.Android && typeof window.Android.updateHeight === 'function') {
+                    window.Android.updateHeight(height);
+                }
+            }
+
+            let pendingHeightUpdate = null;
+
+            function scheduleReaderUpdate() {
+                // Images can report several intermediate intrinsic sizes.
+                // Wait for layout to settle instead of resizing the native
+                // WebView for every frame, which otherwise flashes its
+                // compositor surface while an article is opening.
+                if (pendingHeightUpdate !== null) {
+                    clearTimeout(pendingHeightUpdate);
+                }
+                pendingHeightUpdate = setTimeout(() => {
+                    pendingHeightUpdate = null;
+                    postHeight();
+                }, 120);
+            }
+
+            // Named handlers so they can be removed during cleanup
+            function handleLoad() { postHeight(); }
+            function handleResize() { postHeight(); }
+            function handleDomContentLoaded() { postHeight(); }
+
+            window.addEventListener('load', handleLoad);
+            window.addEventListener('resize', handleResize);
+            document.addEventListener('DOMContentLoaded', handleDomContentLoaded);
+
+            const resizeObserver = new ResizeObserver(scheduleReaderUpdate);
+            resizeObserver.observe(document.body);
+            const contentContainer = document.getElementById('content-container');
+            if (contentContainer) {
+                resizeObserver.observe(contentContainer);
+            }
+
+            const mutationObserver = new MutationObserver(() => {
+                domNeedsNormalization = true;
+                if (!readerActive) pauseReaderMedia();
+                scheduleReaderUpdate();
+            });
+            if (contentContainer) {
+                mutationObserver.observe(contentContainer, {
+                    attributes: true,
+                    attributeFilter: ['class', 'style', 'bgcolor', 'color'],
+                    childList: true,
+                    subtree: true
+                });
+            }
+
+            let lastH = 0;
+            let fallbackChecks = 0;
+            const fallbackTimer = setInterval(() => {
+                fallbackChecks += 1;
+                const h = measureContentHeight();
+                if (h !== lastH) {
+                    lastH = h;
+                    postHeight();
+                }
+                if (fallbackChecks >= 10) {
+                    clearInterval(fallbackTimer);
+                }
+            }, 250);
+
+            let readerActive = false;
+            const suspendedFrames = new Map();
+            function pauseReaderMedia() {
+                suspendedFrames.forEach((_, frame) => {
+                    if (!frame.isConnected) suspendedFrames.delete(frame);
+                });
+                document.querySelectorAll('audio, video').forEach(media => {
+                    media.autoplay = false;
+                    media.removeAttribute('autoplay');
+                    media.pause();
+                });
+                // Cross-origin DOM access is unavailable. Unloading the
+                // frame stops every provider, even one without a pause API.
+                document.querySelectorAll('iframe').forEach(frame => {
+                    const src = frame.getAttribute('src');
+                    if (src && src !== 'about:blank') {
+                        suspendedFrames.set(frame, src);
+                        frame.src = 'about:blank';
+                    }
+                });
+            }
+            function setReaderActive(active) {
+                readerActive = active === true;
+                if (!readerActive) {
+                    pauseReaderMedia();
+                } else {
+                    suspendedFrames.forEach((src, frame) => {
+                        if (!frame.isConnected) return;
+                        const url = new URL(src, document.baseURI);
+                        url.searchParams.set('autoplay', '0');
+                        frame.src = url.href;
+                    });
+                    suspendedFrames.clear();
+                }
+            }
+            function guardPlayback(event) {
+                if (!readerActive && event.target && typeof event.target.pause === 'function') event.target.pause();
+            }
+            document.addEventListener('play', guardPlayback, true);
+            pauseReaderMedia();
+
+            // The view owns this lifetime; disposal removes every listener.
+            window.SelfFeedApp = {
+                setActive: setReaderActive,
+                cleanup: function() {
+                    setReaderActive(false);
+                    suspendedFrames.clear();
+                    document.removeEventListener('play', guardPlayback, true);
+                    window.removeEventListener('message', handleEmbedMessage);
+                    window.removeEventListener('load', handleLoad);
+                    window.removeEventListener('resize', handleResize);
+                    document.removeEventListener('DOMContentLoaded', handleDomContentLoaded);
+                    const container = document.getElementById('content-container');
+                    if (container) {
+                        container.removeEventListener('click', handleImageTap);
+                    }
                     if (pendingHeightUpdate !== null) {
                         clearTimeout(pendingHeightUpdate);
-                    }
-                    pendingHeightUpdate = setTimeout(() => {
                         pendingHeightUpdate = null;
-                        postHeight();
-                    }, 120);
+                    }
+                    if (resizeObserver) resizeObserver.disconnect();
+                    if (mutationObserver) mutationObserver.disconnect();
+                    if (fallbackTimer) clearInterval(fallbackTimer);
+                }
+            };
+
+            function parseMessageData(data) {
+                if (typeof data !== 'string') {
+                    return data;
+                }
+                try {
+                    return JSON.parse(data);
+                } catch (_) {
+                    return data;
+                }
+            }
+
+            function applyTwitterResize(data, source) {
+                const payload = data && data['twttr.embed'];
+                if (!payload || payload.method !== 'twttr.private.resize') {
+                    return false;
                 }
 
-                // Named handlers so they can be removed during cleanup
-                function handleLoad() { postHeight(); }
-                function handleResize() { postHeight(); }
-                function handleDomContentLoaded() { postHeight(); }
-
-                window.addEventListener('load', handleLoad);
-                window.addEventListener('resize', handleResize);
-                document.addEventListener('DOMContentLoaded', handleDomContentLoaded);
-
-                const resizeObserver = new ResizeObserver(scheduleReaderUpdate);
-                resizeObserver.observe(document.body);
-                const contentContainer = document.getElementById('content-container');
-                if (contentContainer) {
-                    resizeObserver.observe(contentContainer);
+                const params = payload.params && payload.params[0];
+                const height = params && params.height;
+                if (typeof height !== 'number' || height <= 0) {
+                    return false;
                 }
 
-                const mutationObserver = new MutationObserver(() => {
-                    if (!readerActive) pauseReaderMedia();
-                    scheduleReaderUpdate();
+                const tweetId = params.data && params.data.tweet_id;
+                const iframes = Array.from(document.querySelectorAll('iframe'));
+                const twitterIframes = iframes.filter(iframe => iframe.src.includes('platform.twitter.com'));
+                twitterIframes.forEach(iframe => {
+                    const iframeTweetId = (iframe.src.match(/[?&]id=(\d+)/) || [])[1];
+                    const matchesTweetId = tweetId && iframeTweetId && String(tweetId) === String(iframeTweetId);
+                    if (matchesTweetId || iframe.contentWindow === source || twitterIframes.length === 1) {
+                        iframe.style.setProperty('height', height + 'px', 'important');
+                        const parent = iframe.parentElement;
+                        if (parent) {
+                            parent.style.height = 'auto';
+                        }
+                    }
                 });
-                if (contentContainer) {
-                    mutationObserver.observe(contentContainer, {
-                        attributes: true,
-                        attributeFilter: ['class', 'style', 'bgcolor', 'color'],
-                        childList: true,
-                        subtree: true
-                    });
+                return true;
+            }
+
+            function handleEmbedMessage(e) {
+                const data = parseMessageData(e.data);
+                if (applyTwitterResize(data, e.source)) {
+                    postHeight();
+                    return;
                 }
 
-                let lastH = 0;
-                let fallbackChecks = 0;
-                const fallbackTimer = setInterval(() => {
-                    fallbackChecks += 1;
-                    const h = measureContentHeight();
-                    if (h !== lastH) {
-                        lastH = h;
-                        postHeight();
-                    }
-                    if (fallbackChecks >= 10) {
-                        clearInterval(fallbackTimer);
-                    }
-                }, 250);
-
-                let readerActive = false;
-                const suspendedFrames = new Map();
-                function pauseReaderMedia() {
-                    suspendedFrames.forEach((_, frame) => {
-                        if (!frame.isConnected) suspendedFrames.delete(frame);
-                    });
-                    document.querySelectorAll('audio, video').forEach(media => {
-                        media.autoplay = false;
-                        media.removeAttribute('autoplay');
-                        media.pause();
-                    });
-                    // Cross-origin DOM access is unavailable. Unloading the
-                    // frame stops every provider, even one without a pause API.
-                    document.querySelectorAll('iframe').forEach(frame => {
-                        const src = frame.getAttribute('src');
-                        if (src && src !== 'about:blank') {
-                            suspendedFrames.set(frame, src);
-                            frame.src = 'about:blank';
-                        }
-                    });
-                }
-                function setReaderActive(active) {
-                    readerActive = active === true;
-                    if (!readerActive) {
-                        pauseReaderMedia();
-                    } else {
-                        suspendedFrames.forEach((src, frame) => {
-                            if (!frame.isConnected) return;
-                            const url = new URL(src, document.baseURI);
-                            url.searchParams.set('autoplay', '0');
-                            frame.src = url.href;
-                        });
-                        suspendedFrames.clear();
-                    }
-                }
-                function guardPlayback(event) {
-                    if (!readerActive && event.target && typeof event.target.pause === 'function') event.target.pause();
-                }
-                document.addEventListener('play', guardPlayback, true);
-                pauseReaderMedia();
-
-                // The view owns this lifetime; disposal removes every listener.
-                window.SelfFeedApp = {
-                    setActive: setReaderActive,
-                    cleanup: function() {
-                        setReaderActive(false);
-                        suspendedFrames.clear();
-                        document.removeEventListener('play', guardPlayback, true);
-                        window.removeEventListener('message', handleEmbedMessage);
-                        window.removeEventListener('load', handleLoad);
-                        window.removeEventListener('resize', handleResize);
-                        document.removeEventListener('DOMContentLoaded', handleDomContentLoaded);
-                        const container = document.getElementById('content-container');
-                        if (container) {
-                            container.removeEventListener('click', handleImageTap);
-                        }
-                        if (pendingHeightUpdate !== null) {
-                            clearTimeout(pendingHeightUpdate);
-                            pendingHeightUpdate = null;
-                        }
-                        if (resizeObserver) resizeObserver.disconnect();
-                        if (mutationObserver) mutationObserver.disconnect();
-                        if (fallbackTimer) clearInterval(fallbackTimer);
-                    }
-                };
-
-                function parseMessageData(data) {
-                    if (typeof data !== 'string') {
-                        return data;
-                    }
-                    try {
-                        return JSON.parse(data);
-                    } catch (_) {
-                        return data;
-                    }
-                }
-
-                function applyTwitterResize(data, source) {
-                    const payload = data && data['twttr.embed'];
-                    if (!payload || payload.method !== 'twttr.private.resize') {
-                        return false;
-                    }
-
-                    const params = payload.params && payload.params[0];
-                    const height = params && params.height;
-                    if (typeof height !== 'number' || height <= 0) {
-                        return false;
-                    }
-
-                    const tweetId = params.data && params.data.tweet_id;
-                    const iframes = Array.from(document.querySelectorAll('iframe'));
-                    const twitterIframes = iframes.filter(iframe => iframe.src.includes('platform.twitter.com'));
-                    twitterIframes.forEach(iframe => {
-                        const iframeTweetId = (iframe.src.match(/[?&]id=(\d+)/) || [])[1];
-                        const matchesTweetId = tweetId && iframeTweetId && String(tweetId) === String(iframeTweetId);
-                        if (matchesTweetId || iframe.contentWindow === source || twitterIframes.length === 1) {
+                if (data && (data.height || data.type === 'setHeight')) {
+                    const height = data.height || data.value;
+                    document.querySelectorAll('iframe').forEach(iframe => {
+                        if (iframe.contentWindow === e.source) {
                             iframe.style.setProperty('height', height + 'px', 'important');
-                            const parent = iframe.parentElement;
-                            if (parent) {
-                                parent.style.height = 'auto';
-                            }
+                            postHeight();
                         }
                     });
-                    return true;
                 }
+            }
+            window.addEventListener('message', handleEmbedMessage);
 
-                function handleEmbedMessage(e) {
-                    const data = parseMessageData(e.data);
-                    if (applyTwitterResize(data, e.source)) {
-                        postHeight();
-                        return;
-                    }
-
-                    if (data && (data.height || data.type === 'setHeight')) {
-                        const height = data.height || data.value;
-                        document.querySelectorAll('iframe').forEach(iframe => {
-                            if (iframe.contentWindow === e.source) {
-                                iframe.style.setProperty('height', height + 'px', 'important');
-                                postHeight();
-                            }
-                        });
-                    }
+            function handleImageTap(e) {
+                const target = e.target;
+                if (!target || target.tagName !== 'IMG') return;
+                if (target.closest('a[href]')) return;
+                const width = target.naturalWidth || target.clientWidth || 0;
+                const height = target.naturalHeight || target.clientHeight || 0;
+                if (width < 48 || height < 48) return;
+                const src = target.currentSrc || target.getAttribute('src') || '';
+                if (!/^https?:\/\//i.test(src)) return;
+                if (window.Android && typeof window.Android.openImage === 'function') {
+                    window.Android.openImage(src);
                 }
-                window.addEventListener('message', handleEmbedMessage);
+            }
+            if (contentContainer) {
+                contentContainer.addEventListener('click', handleImageTap);
+            }
 
-                function handleImageTap(e) {
-                    const target = e.target;
-                    if (!target || target.tagName !== 'IMG') return;
-                    if (target.closest('a[href]')) return;
-                    const width = target.naturalWidth || target.clientWidth || 0;
-                    const height = target.naturalHeight || target.clientHeight || 0;
-                    if (width < 48 || height < 48) return;
-                    const src = target.currentSrc || target.getAttribute('src') || '';
-                    if (!/^https?:\/\//i.test(src)) return;
-                    if (window.Android && typeof window.Android.openImage === 'function') {
-                        window.Android.openImage(src);
-                    }
-                }
-                if (contentContainer) {
-                    contentContainer.addEventListener('click', handleImageTap);
-                }
-
-                postHeight();
-            </script>
-        </body>
-        </html>
-    """.trimIndent()
-}
+            postHeight();
+        </script>
+    </body>
+    </html>
+""".trimIndent()
 
 internal fun sanitizeReaderHtml(html: String): String {
     if (!html.contains('<')) return html
 
-    return html
-        .replace(UNSAFE_BLOCK_TAG_REGEX, "")
-        .replace(UNSAFE_VOID_TAG_REGEX, "")
-        .replace(UNSAFE_EVENT_ATTRIBUTE_REGEX, "")
-        .replace(UNSAFE_URL_ATTRIBUTE_REGEX, "")
-        .replace(IFRAME_TAG_REGEX) { match ->
+    var result = html
+    if (UNSAFE_TAG_HINT_REGEX.containsMatchIn(result)) {
+        result = UNSAFE_BLOCK_TAG_REGEX.replace(result, "")
+        result = UNSAFE_VOID_TAG_REGEX.replace(result, "")
+    }
+    if (UNSAFE_EVENT_HINT_REGEX.containsMatchIn(result)) {
+        result = UNSAFE_EVENT_ATTRIBUTE_REGEX.replace(result, "")
+    }
+    if (result.contains("javascript:", ignoreCase = true) ||
+        result.contains("vbscript:", ignoreCase = true) ||
+        result.contains("data:text/html", ignoreCase = true)
+    ) {
+        result = UNSAFE_URL_ATTRIBUTE_REGEX.replace(result, "")
+    }
+    if (result.contains("<iframe", ignoreCase = true)) {
+        result = IFRAME_TAG_REGEX.replace(result) { match ->
             val src = SRC_ATTRIBUTE_REGEX.find(match.value)
                 ?.groups
                 ?.get(2)
@@ -656,6 +705,8 @@ internal fun sanitizeReaderHtml(html: String): String {
                 ?.trim()
             if (isTrustedEmbedUrl(src)) match.value else ""
         }
+    }
+    return result
 }
 
 internal const val DefaultReaderDocumentBaseUrl = "https://self-feed.local/"
@@ -675,6 +726,16 @@ internal fun readerDocumentBaseUrl(vararg candidates: String?): String {
 
 private fun Color.toCssHex(): String =
     String.format(Locale.US, "#%06X", 0xFFFFFF and toArgb())
+
+private val UNSAFE_TAG_HINT_REGEX = Regex(
+    """<\s*(?:script|style|template|object|embed|applet|form|input|button|textarea|select)\b""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val UNSAFE_EVENT_HINT_REGEX = Regex(
+    """\son[a-zA-Z]+\s*=""",
+    RegexOption.IGNORE_CASE,
+)
 
 private val UNSAFE_BLOCK_TAG_REGEX = Regex(
     """<\s*(script|style|template|object|embed|applet|form|textarea|select)\b[^>]*>.*?<\s*/\s*\1\s*>""",

@@ -47,6 +47,7 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.size.Scale
 import com.selffeed.android.R
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CancellationException
@@ -171,6 +172,7 @@ class RssRepository @Inject constructor(
     private val analyticsSessionLock = Any()
     private val categoryCacheMutex = Mutex()
     private val libraryMetadataRevision = AtomicLong()
+    private val libraryCacheKeyVersions = ConcurrentHashMap<String, Long>()
     private val completedArticleIds = mutableSetOf<String>()
     private var appOpenRecordedOn: String? = null
     private val account = AccountSessionBoundary(sessionStore, localStore, ::clearSessionMemory)
@@ -385,14 +387,37 @@ class RssRepository @Inject constructor(
 
     override suspend fun categories() = safeReadCall { session ->
         categoryCacheMutex.withLock {
-            runtime.getCached<List<CategoryWithCounts>>("categories")?.let {
+            runtime.getCached<List<CategoryWithCounts>>("categories")?.let { cached ->
                 runtime.recordCacheHit()
-                return@safeReadCall account.commit(session) { offlineReadStore.readCategories() }
+                val version = localStore.librarySnapshotVersion()
+                if (offlineReadStore === localStore &&
+                    libraryCacheKeyVersions["categories"] == version &&
+                    sessionStore.isCurrentSession(session)
+                ) {
+                    return@safeReadCall cached
+                }
+                return@safeReadCall account.commit(session) {
+                    val currentVersion = localStore.librarySnapshotVersion()
+                    offlineReadStore.readCategories().also { fresh ->
+                        if (offlineReadStore === localStore) {
+                            runtime.putCached("categories", CATEGORIES_TTL_MS, fresh)
+                            libraryCacheKeyVersions["categories"] = currentVersion
+                        }
+                    }
+                }
             }
 
-            val cachedCategories = account.commit(session) { offlineReadStore.readCategories() }
+            val (cachedCategories, snapshotVersion) = account.commit(session) {
+                val version = localStore.librarySnapshotVersion()
+                offlineReadStore.readCategories() to version
+            }
             if (cachedCategories.isNotEmpty()) {
-                account.commit(session) { runtime.putCached("categories", CATEGORIES_TTL_MS, cachedCategories) }
+                account.commit(session) {
+                    runtime.putCached("categories", CATEGORIES_TTL_MS, cachedCategories)
+                    if (offlineReadStore === localStore) {
+                        libraryCacheKeyVersions["categories"] = snapshotVersion
+                    }
+                }
                 refreshCategoriesInBackground(session)
                 return@safeReadCall cachedCategories
             }
@@ -419,7 +444,9 @@ class RssRepository @Inject constructor(
                 account.commit(session) {
                     if (revision != libraryMetadataRevision.get()) null else {
                         localStore.writeRemoteCategories(categories, ticket).also {
+                            val version = localStore.librarySnapshotVersion()
                             runtime.putCached("categories", CATEGORIES_TTL_MS, it)
+                            libraryCacheKeyVersions["categories"] = version
                         }
                     }
                 }
@@ -464,16 +491,39 @@ class RssRepository @Inject constructor(
 
     override suspend fun feeds(categoryId: String?) = safeReadCall { session ->
         val key = "feeds:${categoryId.orEmpty()}"
-        runtime.getCached<List<FeedWithCounts>>(key)?.let {
+        runtime.getCached<List<FeedWithCounts>>(key)?.let { cached ->
             runtime.recordCacheHit()
-            return@safeReadCall filterCachedFeeds(account.commit(session) { offlineReadStore.readFeeds() }, categoryId, session)
+            val version = localStore.librarySnapshotVersion()
+            if (offlineReadStore === localStore &&
+                libraryCacheKeyVersions[key] == version &&
+                sessionStore.isCurrentSession(session)
+            ) {
+                return@safeReadCall cached
+            }
+            val currentVersion = localStore.librarySnapshotVersion()
+            val fresh = filterCachedFeeds(account.commit(session) { offlineReadStore.readFeeds() }, categoryId, session)
+            if (offlineReadStore === localStore) {
+                account.commit(session) {
+                    runtime.putCached(key, FEEDS_TTL_MS, fresh)
+                    libraryCacheKeyVersions[key] = currentVersion
+                }
+            }
+            return@safeReadCall fresh
         }
 
-        val cachedFeeds = account.commit(session) { offlineReadStore.readFeeds() }
+        val (cachedFeeds, snapshotVersion) = account.commit(session) {
+            val version = localStore.librarySnapshotVersion()
+            offlineReadStore.readFeeds() to version
+        }
         if (cachedFeeds.isNotEmpty()) {
             val filtered = filterCachedFeeds(cachedFeeds, categoryId, session)
             if (filtered.isNotEmpty()) {
-                account.commit(session) { runtime.putCached(key, FEEDS_TTL_MS, filtered) }
+                account.commit(session) {
+                    runtime.putCached(key, FEEDS_TTL_MS, filtered)
+                    if (offlineReadStore === localStore) {
+                        libraryCacheKeyVersions[key] = snapshotVersion
+                    }
+                }
                 refreshFeedsInBackground(categoryId, session)
                 return@safeReadCall filtered
             }
@@ -725,20 +775,29 @@ class RssRepository @Inject constructor(
         }
 
         // Return durable content immediately. Revalidate only stale bodies.
-        val cachedDetail = articleStateProjectionMutex.withLock {
+        val cachedEntry: Pair<ArticleDetail, Boolean>? = articleStateProjectionMutex.withLock {
             account.commit(session) {
-                offlineReadStore.readArticleDetail(articleId)?.let { cached ->
-                    localStore.applyPendingArticleState(cached).also { projected ->
-                        runtime.putCached("article:$articleId", ARTICLE_DETAIL_TTL_MS, projected)
+                if (offlineReadStore === localStore) {
+                    localStore.readArticleDetailWithFreshness(articleId, ARTICLE_DETAIL_TTL_MS)?.let { found ->
+                        runtime.putCached("article:$articleId", ARTICLE_DETAIL_TTL_MS, found.detail)
+                        val isFresh = found.isFresh && synchronized(articleLoadsLock) { articleId !in staleArticleDetails }
+                        found.detail to isFresh
+                    }
+                } else {
+                    offlineReadStore.readArticleDetail(articleId)?.let { cached ->
+                        localStore.applyPendingArticleState(cached).also { projected ->
+                            runtime.putCached("article:$articleId", ARTICLE_DETAIL_TTL_MS, projected)
+                        }
+                    }?.let { projected ->
+                        val isFresh = localStore.isArticleDetailFresh(articleId, ARTICLE_DETAIL_TTL_MS) &&
+                            synchronized(articleLoadsLock) { articleId !in staleArticleDetails }
+                        projected to isFresh
                     }
                 }
             }
         }
-        if (cachedDetail != null) {
-            val fresh = account.commit(session) {
-                localStore.isArticleDetailFresh(articleId, ARTICLE_DETAIL_TTL_MS) &&
-                    synchronized(articleLoadsLock) { articleId !in staleArticleDetails }
-            }
+        if (cachedEntry != null) {
+            val (cachedDetail, fresh) = cachedEntry
             if (!fresh && networkMonitor.online.value) {
                 // An obsolete placeholder is not usable offline content. Wait for its
                 // replacement so the caller receives the body, not another skeleton.
@@ -1263,7 +1322,10 @@ class RssRepository @Inject constructor(
      * Drops in-memory caches (e.g. on [android.content.ComponentCallbacks2]
      * trim memory) to free up heap when the system is under pressure.
      */
-    override fun trimMemoryCaches() = runtime.trimMemoryCaches()
+    override fun trimMemoryCaches() {
+        libraryCacheKeyVersions.clear()
+        runtime.trimMemoryCaches()
+    }
 
     private suspend fun <T> safeReadCall(
         expected: ApiSession? = sessionStore.loadedSession(),
@@ -1398,6 +1460,28 @@ class RssRepository @Inject constructor(
     }
 
     /** Called inside an account commit, after Room has reconciled the server response. */
+    private fun applyProjectedStateToCachedDetail(item: ArticleListItem) {
+        val key = "article:${item.id}"
+        runtime.getCached<ArticleDetail>(key)?.let { cached ->
+            if (cached.isRead != item.isRead ||
+                cached.isSaved != item.isSaved ||
+                cached.readRevision != item.readRevision ||
+                cached.savedRevision != item.savedRevision
+            ) {
+                runtime.putCached(
+                    key,
+                    ARTICLE_DETAIL_TTL_MS,
+                    cached.copy(
+                        isRead = item.isRead,
+                        isSaved = item.isSaved,
+                        readRevision = item.readRevision,
+                        savedRevision = item.savedRevision,
+                    ),
+                )
+            }
+        }
+    }
+
     private suspend fun projectCachedArticleState(articleId: String) {
         val key = "article:$articleId"
         runtime.getCached<ArticleDetail>(key)?.let { cached ->
@@ -1442,6 +1526,7 @@ class RssRepository @Inject constructor(
             appOpenRecordedOn = null
         }
         runtime.clearCache()
+        libraryCacheKeyVersions.clear()
         lastOfflineSyncCompletedAtMs.set(0L)
         synchronized(articleLoadsLock) {
             articleLoads.values.forEach { it.result.cancel() }
@@ -1600,7 +1685,7 @@ class RssRepository @Inject constructor(
                     },
                 ) { remotePage ->
                     val effective = localStore.upsertOfflineArticles(remotePage.data)
-                    effective.forEach { projectCachedArticleState(it.id) }
+                    effective.forEach(::applyProjectedStateToCachedDetail)
                     remotePage
                 }
                 pulledArticles += payload.data
@@ -1629,7 +1714,7 @@ class RssRepository @Inject constructor(
                         },
                     ) { remotePage ->
                         val effective = localStore.upsertOfflineArticles(remotePage.data)
-                        effective.forEach { projectCachedArticleState(it.id) }
+                        effective.forEach(::applyProjectedStateToCachedDetail)
                         remotePage
                     }
                 }.onSuccess { pulledArticles += it.data }
@@ -1652,6 +1737,7 @@ class RssRepository @Inject constructor(
 
             if (missingIds.isNotEmpty()) {
                 val semaphore = Semaphore(detailConcurrency)
+                val rawFetched = java.util.Collections.synchronizedList(mutableListOf<ArticleDetail>())
                 coroutineScope {
                     missingIds.map { articleId ->
                         async {
@@ -1660,7 +1746,9 @@ class RssRepository @Inject constructor(
                                 currentCoroutineContext().ensureActive()
                                 if (hitTransientFailure.get() || !networkMonitor.online.value) return@withPermit
                                 try {
-                                    fetchedDetails += fetchAndStoreArticle(articleId, session)
+                                    rawFetched += withRetry(session) {
+                                        articleRemote.article(articleId, session = session)
+                                    }
                                 } catch (error: CancellationException) {
                                     throw error
                                 } catch (error: HttpException) {
@@ -1676,12 +1764,29 @@ class RssRepository @Inject constructor(
                         }
                     }.awaitAll()
                 }
+                if (rawFetched.isNotEmpty()) {
+                    val persisted = account.commit(session) {
+                        localStore.writeArticleDetails(rawFetched.toList()).also { storedList ->
+                            synchronized(articleLoadsLock) {
+                                storedList.forEach { staleArticleDetails.remove(it.id) }
+                            }
+                            storedList.forEach { stored ->
+                                runtime.putCached("article:${stored.id}", ARTICLE_DETAIL_TTL_MS, stored)
+                            }
+                        }
+                    }
+                    fetchedDetails += persisted
+                }
             }
 
             // 4. Stream inline article media and hero images to OfflineMediaCache (zero bitmap decode).
             if (networkMonitor.online.value) {
-                val recentCached = account.commit(session) {
-                    localStore.recentArticleDetailsForMediaCache(recentDetailsForMedia)
+                val recentCached = if (fetchedDetails.size >= recentDetailsForMedia) {
+                    emptyList()
+                } else {
+                    account.commit(session) {
+                        localStore.recentArticleDetailsForMediaCache(recentDetailsForMedia)
+                    }
                 }
                 val detailsForMedia = (fetchedDetails.toList() + recentCached).distinctBy { it.id }
                 val mediaUrls = detailsForMedia.flatMap { detail ->
@@ -1870,7 +1975,10 @@ class RssRepository @Inject constructor(
             val accepted = account.commit(session) {
                 if (revision != libraryMetadataRevision.get()) null else {
                     localStore.writeRemoteFeeds(feeds, ticket, merge = categoryId != null).also {
-                        runtime.putCached("feeds:${categoryId.orEmpty()}", FEEDS_TTL_MS, it)
+                        val key = "feeds:${categoryId.orEmpty()}"
+                        val version = localStore.librarySnapshotVersion()
+                        runtime.putCached(key, FEEDS_TTL_MS, it)
+                        libraryCacheKeyVersions[key] = version
                     }
                 }
             }

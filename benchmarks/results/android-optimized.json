@@ -1,0 +1,189 @@
+{
+	"suite": "android",
+	"label": "optimized",
+	"gitSha": "d0affbb8",
+	"timestamp": "2026-12-09T18:27:30.100Z",
+	"environment": {
+		"javaHome": "/home/gustavo/.local/share/mise/installs/java/17.0.2"
+	},
+	"metrics": [
+		{
+			"name": "android.db.writeArticleRemotePage50",
+			"unit": "ms",
+			"median": 11.839,
+			"p95": 14.021,
+			"mean": 11.717,
+			"min": 8.905,
+			"max": 14.021,
+			"samples": 6,
+			"meta": {
+				"sqliteQueries": 452
+			}
+		},
+		{
+			"name": "android.db.upsertOfflineArticles150",
+			"unit": "ms",
+			"median": 3.469,
+			"p95": 6.16,
+			"mean": 4.001,
+			"min": 3.214,
+			"max": 6.16,
+			"samples": 5,
+			"meta": {
+				"sqliteQueries": 164
+			}
+		},
+		{
+			"name": "android.db.queueCachedArticlesRead100",
+			"unit": "ms",
+			"median": 13.007,
+			"p95": 16.389,
+			"mean": 13.117,
+			"min": 10.054,
+			"max": 16.389,
+			"samples": 5,
+			"meta": {
+				"sqliteQueries": 422
+			}
+		},
+		{
+			"name": "android.db.offlineTextObservationStorm",
+			"unit": "ms",
+			"median": 50.113,
+			"p95": 55.496,
+			"mean": 51.18,
+			"min": 49.59,
+			"max": 55.496,
+			"samples": 5,
+			"meta": {
+				"sqliteQueries": 232
+			}
+		},
+		{
+			"name": "android.db.reconcileArticleStates100",
+			"unit": "ms",
+			"median": 1.232,
+			"p95": 1.316,
+			"mean": 1.233,
+			"min": 1.153,
+			"max": 1.316,
+			"samples": 8,
+			"meta": {
+				"sqliteQueries": 125
+			}
+		},
+		{
+			"name": "android.db.ftsSearch400",
+			"unit": "ms",
+			"median": 0.563,
+			"p95": 1.009,
+			"mean": 0.658,
+			"min": 0.524,
+			"max": 1.009,
+			"samples": 15
+		},
+		{
+			"name": "android.reader.buildHtmlDocument176KB",
+			"unit": "ms",
+			"median": 2.389,
+			"p95": 3.13,
+			"mean": 2.523,
+			"min": 2.285,
+			"max": 3.13,
+			"samples": 12
+		},
+		{
+			"name": "android.reader.preparerRevisit4x3",
+			"unit": "ms",
+			"median": 0.131,
+			"p95": 0.142,
+			"mean": 0.131,
+			"min": 0.118,
+			"max": 0.142,
+			"samples": 6
+		},
+		{
+			"name": "android.reader.parseTextBlocks176KB",
+			"unit": "ms",
+			"median": 3.948,
+			"p95": 7.738,
+			"mean": 4.546,
+			"min": 3.556,
+			"max": 7.738,
+			"samples": 10
+		},
+		{
+			"name": "android.reader.estimateReadingMinutes176KBx20",
+			"unit": "ms",
+			"median": 3.111,
+			"p95": 3.175,
+			"mean": 3.117,
+			"min": 3.094,
+			"max": 3.175,
+			"samples": 12
+		},
+		{
+			"name": "android.repo.warmCacheReads30x3",
+			"unit": "ms",
+			"median": 27.229,
+			"p95": 40.709,
+			"mean": 27.992,
+			"min": 21.999,
+			"max": 40.709,
+			"samples": 8,
+			"meta": {
+				"sqliteQueries": 330
+			}
+		},
+		{
+			"name": "android.repo.concurrentUiReadDuringSync",
+			"unit": "ms",
+			"median": 16.425,
+			"p95": 21.523,
+			"mean": 16.791,
+			"min": 14.276,
+			"max": 21.523,
+			"samples": 6
+		},
+		{
+			"name": "android.network.jsonDecode100ListAnd20Details",
+			"unit": "ms",
+			"median": 0.9,
+			"p95": 1.243,
+			"mean": 0.924,
+			"min": 0.727,
+			"max": 1.243,
+			"samples": 15
+		},
+		{
+			"name": "android.network.rewriteApiUrl3000",
+			"unit": "ms",
+			"median": 3.053,
+			"p95": 4.398,
+			"mean": 3.146,
+			"min": 2.391,
+			"max": 4.398,
+			"samples": 15
+		},
+		{
+			"name": "android.media.extractUrlsAndCacheLookup",
+			"unit": "ms",
+			"median": 3.674,
+			"p95": 4.859,
+			"mean": 3.785,
+			"min": 3.574,
+			"max": 4.859,
+			"samples": 15
+		},
+		{
+			"name": "android.ui.feedLifecyclePresentation100x20",
+			"unit": "ms",
+			"median": 0.103,
+			"p95": 0.228,
+			"mean": 0.146,
+			"min": 0.098,
+			"max": 0.228,
+			"samples": 15
+		}
+	]
+}

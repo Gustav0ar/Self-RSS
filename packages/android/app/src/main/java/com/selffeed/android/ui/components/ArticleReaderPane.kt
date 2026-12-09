@@ -16,6 +16,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.ScrollScope
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.DragInteraction
@@ -485,7 +488,9 @@ private fun ArticleDetailView(
     }
     var fullscreenMedia by remember { mutableStateOf<ReaderFullscreenMedia?>(null) }
     var zoomedImageUrl by remember(article.id) { mutableStateOf<String?>(null) }
-    val documentBaseUrl = readerDocumentBaseUrl(article.canonicalUrl, article.feedSiteUrl)
+    val documentBaseUrl = remember(article.canonicalUrl, article.feedSiteUrl) {
+        readerDocumentBaseUrl(article.canonicalUrl, article.feedSiteUrl)
+    }
     val readingMinutes = remember(article.id, retainedContent.html, retainedContent.text) {
         estimateReadingMinutes(retainedContent.html, retainedContent.text)
     }
@@ -512,11 +517,26 @@ private fun ArticleDetailView(
     val textScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
 
     val progressAccent = MaterialTheme.colorScheme.primary
+    val defaultFlingBehavior = ScrollableDefaults.flingBehavior()
+    val latestBodyLaidOut by rememberUpdatedState(bodyLaidOut)
+    val latestBodyKind by rememberUpdatedState(bodyKind)
+    val readerFlingBehavior = remember(defaultFlingBehavior, scrollState) {
+        object : FlingBehavior {
+            override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
+                // Prevent a gesture released while the body is still preparing or unscrollable
+                // from carrying residual fling momentum into the newly laid-out article.
+                if ((!latestBodyLaidOut && latestBodyKind != ReaderBodyKind.Error) || scrollState.maxValue <= 0) {
+                    return initialVelocity
+                }
+                return with(defaultFlingBehavior) { performFling(initialVelocity) }
+            }
+        }
+    }
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(scrollState)
+                .verticalScroll(scrollState, flingBehavior = readerFlingBehavior)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
@@ -529,7 +549,9 @@ private fun ArticleDetailView(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                val publishedLabel = article.publishedAt?.let(::formatPublishedAt)
+                val publishedLabel = remember(article.publishedAt) {
+                    article.publishedAt?.let(::formatPublishedAt)
+                }
                 val readingTimeLabel = readingMinutes?.let {
                     stringResource(R.string.reader_reading_time_minutes, it)
                 }
@@ -1057,21 +1079,57 @@ private fun ZoomableImageOverlay(
     }
 }
 
-/** Estimates reading time in whole minutes at 220 words per minute. */
+/** Estimates reading time in whole minutes at 220 words per minute using a zero-allocation scan. */
 internal fun estimateReadingMinutes(html: String?, text: String?): Int? {
-    val source = text?.takeIf(String::isNotBlank)
-        ?: html?.takeIf(String::isNotBlank)?.replace(READING_TIME_HTML_TAG_REGEX, " ")
-        ?: return null
-    val words = READING_TIME_WORD_REGEX.findAll(source).count()
+    val plain = text?.takeIf(String::isNotBlank)
+    val words = if (plain != null) {
+        countWords(plain, stripHtml = false)
+    } else {
+        val rawHtml = html?.takeIf(String::isNotBlank) ?: return null
+        countWords(rawHtml, stripHtml = true)
+    }
     if (words < MIN_WORDS_FOR_READING_TIME) return null
     return ((words + WORDS_PER_MINUTE - 1) / WORDS_PER_MINUTE).coerceAtLeast(1)
+}
+
+private fun countWords(source: String, stripHtml: Boolean): Int {
+    var words = 0
+    var inWord = false
+    var inTag = false
+    var i = 0
+    val len = source.length
+    while (i < len) {
+        val ch = source[i]
+        if (stripHtml) {
+            if (ch == '<') {
+                inTag = true
+                inWord = false
+                i += 1
+                continue
+            }
+            if (inTag) {
+                if (ch == '>') inTag = false
+                i += 1
+                continue
+            }
+        }
+        val isWordChar = Character.isLetterOrDigit(ch)
+        if (isWordChar) {
+            if (!inWord) {
+                inWord = true
+                words += 1
+            }
+        } else {
+            inWord = false
+        }
+        i += 1
+    }
+    return words
 }
 
 private const val TRIM_MEMORY_PRESSURE_FLOOR = 10 // ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
 private const val WORDS_PER_MINUTE = 220
 private const val MIN_WORDS_FOR_READING_TIME = 40
-private val READING_TIME_HTML_TAG_REGEX = Regex("<[^>]+>")
-private val READING_TIME_WORD_REGEX = Regex("[\\p{L}\\p{N}]+")
 
 private fun View.detachFromParent() {
     (parent as? ViewGroup)?.removeView(this)

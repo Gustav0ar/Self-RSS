@@ -80,20 +80,33 @@ class OfflineMediaCache(
 
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val recentFailures = ConcurrentHashMap<String, Long>()
+    private val urlToKeyCache = ConcurrentHashMap<String, String>()
     private val backgroundPrefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val backgroundPrefetchSemaphore = Semaphore(BACKGROUND_PREFETCH_CONCURRENCY)
     private val writesSincePrune = AtomicInteger(0)
     private val pruneLock = Any()
 
-    init {
-        rootDir.mkdirs()
-    }
-
     /** Fast existence check without reading file payloads. */
     fun contains(url: String): Boolean {
-        val normalized = normalizeCacheableUrl(url) ?: return false
-        val key = cacheKey(normalized)
+        val key = keyForRawUrl(url) ?: return false
         return dataFile(key).isFile && metaFile(key).isFile
+    }
+
+    private fun keyForRawUrl(url: String): String? {
+        urlToKeyCache[url]?.let { return it }
+        val normalized = normalizeCacheableUrl(url) ?: return null
+        val key = cacheKey(normalized)
+        if (urlToKeyCache.size >= MAX_KEY_CACHE_ENTRIES) urlToKeyCache.clear()
+        urlToKeyCache[url] = key
+        if (normalized != url) urlToKeyCache[normalized] = key
+        return key
+    }
+
+    private fun touchIfStale(file: File) {
+        val now = System.currentTimeMillis()
+        if (now - file.lastModified() >= TOUCH_THROTTLE_MS) {
+            file.setLastModified(now)
+        }
     }
 
     private fun isRecentlyFailed(normalizedUrl: String, nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -124,7 +137,7 @@ class OfflineMediaCache(
         val key = cacheKey(normalized)
         val existing = dataFile(key)
         if (existing.isFile && metaFile(key).isFile) {
-            existing.setLastModified(System.currentTimeMillis())
+            touchIfStale(existing)
             return@withContext 0L
         }
         if (isRecentlyFailed(normalized)) return@withContext 0L
@@ -141,7 +154,7 @@ class OfflineMediaCache(
             // Re-check disk after claiming the in-flight slot in case a previous
             // caller finished and removed its entry before putIfAbsent ran.
             if (existing.isFile && metaFile(key).isFile) {
-                existing.setLastModified(System.currentTimeMillis())
+                touchIfStale(existing)
                 mine.complete(true)
                 return@withContext 0L
             }
@@ -242,8 +255,7 @@ class OfflineMediaCache(
      * Never hits the network.
      */
     fun openCachedResponse(url: String): WebResourceResponse? {
-        val normalized = normalizeCacheableUrl(url) ?: return null
-        val key = cacheKey(normalized)
+        val key = keyForRawUrl(url) ?: return null
         val data = dataFile(key)
         val meta = metaFile(key)
         if (!data.isFile || !meta.isFile) return null
@@ -253,7 +265,7 @@ class OfflineMediaCache(
             ?: return null
         return runCatching {
             val stream: InputStream = FileInputStream(data)
-            data.setLastModified(System.currentTimeMillis())
+            touchIfStale(data)
             WebResourceResponse(
                 mimeType,
                 null,
@@ -270,11 +282,10 @@ class OfflineMediaCache(
 
     /** Returns the cached local payload file when present so offline image viewers avoid network I/O. */
     fun cachedFile(url: String): File? {
-        val normalized = normalizeCacheableUrl(url) ?: return null
-        val key = cacheKey(normalized)
+        val key = keyForRawUrl(url) ?: return null
         val data = dataFile(key)
         if (!data.isFile || !metaFile(key).isFile) return null
-        data.setLastModified(System.currentTimeMillis())
+        touchIfStale(data)
         return data
     }
 
@@ -407,7 +418,8 @@ class OfflineMediaCache(
     private fun metaFile(key: String) = File(rootDir, "$key.meta")
 
     private fun cacheKey(url: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+        val md = SHA256_DIGEST.get()!!.apply { reset() }
+        val digest = md.digest(url.toByteArray(Charsets.UTF_8))
         return buildString(digest.size * 2) {
             for (b in digest) {
                 val i = b.toInt() and 0xFF
@@ -429,6 +441,9 @@ class OfflineMediaCache(
         private const val PRUNE_EVERY_N_WRITES = 16
         private const val FAILURE_COOLDOWN_MS = 30L * 60 * 1000 // 30 minutes
         private const val MAX_TRACKED_FAILURES = 512
+        private const val MAX_KEY_CACHE_ENTRIES = 2048
+        private const val TOUCH_THROTTLE_MS = 60_000L
+        private val SHA256_DIGEST = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
         const val DEFAULT_MAX_TOTAL_BYTES = 120L * 1024 * 1024 // 120 MB
         const val DEFAULT_MAX_ENTRIES = 1500
         const val DEFAULT_MAX_ASSET_BYTES = 8L * 1024 * 1024 // 8 MB
@@ -517,19 +532,20 @@ internal fun extractArticleMediaUrls(
 
     fun resolve(raw: String?): String? {
         val candidate = raw?.trim()
-            ?.replace("&amp;", "&")
+            ?.let { if (it.contains("&amp;")) it.replace("&amp;", "&") else it }
             ?.takeIf(String::isNotBlank)
             ?: return null
         if (candidate.startsWith("data:", ignoreCase = true) ||
             candidate.startsWith("javascript:", ignoreCase = true) ||
             candidate.startsWith("blob:", ignoreCase = true)
         ) return null
-        val resolved = runCatching {
+        val uri = runCatching {
             val parsed = URI(candidate)
-            if (parsed.isAbsolute) parsed.toASCIIString()
-            else baseUri?.resolve(parsed)?.toASCIIString()
-        }.getOrNull()
-        return OfflineMediaCache.normalizeCacheableUrl(resolved)
+            if (parsed.isAbsolute) parsed else baseUri?.resolve(parsed)
+        }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+        if ((scheme != "https" && scheme != "http") || uri.host.isNullOrBlank()) return null
+        return uri.toASCIIString()
     }
 
     val urls = LinkedHashSet<String>()
@@ -602,7 +618,7 @@ internal fun selectBestSrcsetUrl(srcset: String): String? {
     data class Candidate(val url: String, val width: Int?)
     val candidates = srcset.split(',')
         .mapNotNull { entry ->
-            val parts = entry.trim().split(Regex("\\s+")).filter(String::isNotBlank)
+            val parts = entry.trim().split(SRCSET_WHITESPACE_REGEX).filter(String::isNotBlank)
             val url = parts.firstOrNull() ?: return@mapNotNull null
             val descriptor = parts.getOrNull(1)
             val width = descriptor
@@ -625,6 +641,7 @@ internal fun selectBestSrcsetUrl(srcset: String): String? {
 }
 
 private const val DEFAULT_MAX_MEDIA_PER_ARTICLE = 16
+private val SRCSET_WHITESPACE_REGEX = Regex("\\s+")
 
 private val MEDIA_TAG_REGEX = Regex(
     """<\s*(img|source|video)\b[^>]*>""",

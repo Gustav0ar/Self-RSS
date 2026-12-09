@@ -103,6 +103,9 @@ class SessionStore internal constructor(
             .build()
     }
 
+    @Volatile private var cachedSecretKey: SecretKey? = null
+    private val keyLock = Any()
+
     /**
      * Loads all session data from DataStore into memory caches.
      * Call this early at app startup (e.g., from AppViewModel init or Application).
@@ -116,34 +119,45 @@ class SessionStore internal constructor(
         if (preloaded && accessTokenLoaded && refreshCookieLoaded && apiBaseUrlLoaded) {
             return
         }
-        val storedVersion = dataStore.data.first()[KEY_SCHEMA_VERSION] ?: 0L
+        var prefs = dataStore.data.first()
+        val storedVersion = prefs[KEY_SCHEMA_VERSION] ?: 0L
         check(storedVersion in 0..SESSION_SCHEMA_VERSION) { "Unsupported session schema version: $storedVersion" }
         try {
-            migrateLegacyIfPresent()
+            if (migrateLegacyIfPresent()) {
+                prefs = dataStore.data.first()
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             Log.w(TAG, "Legacy session migration failed", error)
         }
-        val prefs = dataStore.edit { prefs ->
-            val version = prefs[KEY_SCHEMA_VERSION] ?: 0L
-            check(version in 0..SESSION_SCHEMA_VERSION) { "Unsupported session schema version: $version" }
-            if (version == 0L) {
-                // Version 1 adds ownership metadata without rewriting credentials or queued events.
-                prefs[KEY_OWNER_ID] = UUID.randomUUID().toString()
-                prefs[KEY_SCHEMA_VERSION] = SESSION_SCHEMA_VERSION
+        val needsSchemaInit = (prefs[KEY_SCHEMA_VERSION] ?: 0L) == 0L
+        val needsClientId = prefs[KEY_CLIENT_ID].isNullOrBlank()
+        val pendingClientId = if (needsClientId) cachedClientId ?: UUID.randomUUID().toString() else null
+        if (needsSchemaInit || needsClientId) {
+            prefs = dataStore.edit { mutable ->
+                val version = mutable[KEY_SCHEMA_VERSION] ?: 0L
+                check(version in 0..SESSION_SCHEMA_VERSION) { "Unsupported session schema version: $version" }
+                if (version == 0L) {
+                    // Version 1 adds ownership metadata without rewriting credentials or queued events.
+                    mutable[KEY_OWNER_ID] = UUID.randomUUID().toString()
+                    mutable[KEY_SCHEMA_VERSION] = SESSION_SCHEMA_VERSION
+                }
+                if (mutable[KEY_CLIENT_ID].isNullOrBlank() && pendingClientId != null) {
+                    mutable[KEY_CLIENT_ID] = pendingClientId
+                }
+                check(!mutable[KEY_OWNER_ID].isNullOrBlank()) { "Missing session owner" }
             }
+        } else {
             check(!prefs[KEY_OWNER_ID].isNullOrBlank()) { "Missing session owner" }
         }
         val accessToken = decrypt(prefs[KEY_ACCESS_TOKEN])
         val refreshCookie = decrypt(prefs[KEY_REFRESH_COOKIE])
         val clientId = cachedClientId
             ?: prefs[KEY_CLIENT_ID]?.takeIf(String::isNotBlank)
+            ?: pendingClientId
             ?: UUID.randomUUID().toString()
         val apiBaseUrl = normalizeStoredApiBaseUrl(prefs[KEY_API_BASE_URL])
-        if (prefs[KEY_CLIENT_ID].isNullOrBlank()) {
-            dataStore.edit { it[KEY_CLIENT_ID] = clientId }
-        }
         synchronized(cacheLock) {
             sessionOwnerId = requireNotNull(prefs[KEY_OWNER_ID])
             if (!accessTokenLoaded) {
@@ -447,27 +461,32 @@ class SessionStore internal constructor(
      * is already a usable AES-256 key.)
      */
     private fun masterKeyKey(): SecretKey {
-        // Force androidx.security to create the alias before reading it
-        // directly. Some devices return null for an alias that has not
-        // been materialized yet, and casting that null crashes OkHttp
-        // when the refresh cookie is persisted after login.
-        runCatching { ensureMasterKeyExists() }
-            .onFailure { Log.w(TAG, "MasterKey initialization failed; falling back to direct key generation", it) }
-        val alias = MASTER_KEY_ALIAS
-        val ks = java.security.KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getEntry(alias, null)
-        if (existing is java.security.KeyStore.SecretKeyEntry) {
-            return existing.secretKey
+        cachedSecretKey?.let { return it }
+        return synchronized(keyLock) {
+            cachedSecretKey?.let { return@synchronized it }
+            // Force androidx.security to create the alias before reading it
+            // directly. Some devices return null for an alias that has not
+            // been materialized yet, and casting that null crashes OkHttp
+            // when the refresh cookie is persisted after login.
+            runCatching { ensureMasterKeyExists() }
+                .onFailure { Log.w(TAG, "MasterKey initialization failed; falling back to direct key generation", it) }
+            val alias = MASTER_KEY_ALIAS
+            val ks = java.security.KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = ks.getEntry(alias, null)
+            val resolved = if (existing is java.security.KeyStore.SecretKeyEntry) {
+                existing.secretKey
+            } else {
+                if (existing != null) {
+                    Log.w(TAG, "Unexpected AndroidKeyStore entry for $alias; regenerating session key")
+                    ks.deleteEntry(alias)
+                } else {
+                    Log.w(TAG, "AndroidKeyStore entry for $alias was missing; generating session key")
+                }
+                generateMasterKey(alias)
+            }
+            cachedSecretKey = resolved
+            resolved
         }
-
-        if (existing != null) {
-            Log.w(TAG, "Unexpected AndroidKeyStore entry for $alias; regenerating session key")
-            ks.deleteEntry(alias)
-        } else {
-            Log.w(TAG, "AndroidKeyStore entry for $alias was missing; generating session key")
-        }
-
-        return generateMasterKey(alias)
     }
 
     private fun generateMasterKey(alias: String): SecretKey {
@@ -493,20 +512,20 @@ class SessionStore internal constructor(
         masterKey.toString()
     }
 
-    private suspend fun migrateLegacyIfPresent() {
+    private suspend fun migrateLegacyIfPresent(): Boolean {
         val legacyFile = legacySessionPreferencesFile(appContext)
-        if (!legacyFile.exists()) return
+        if (!legacyFile.exists()) return false
         Log.d(TAG, "Migrating legacy session from ${legacyFile.absolutePath}")
         val existing = dataStore.data.first()
         if (existing[KEY_LEGACY_SESSION_MIGRATED] == "true") {
-            return
+            return false
         }
 
         if (existing[KEY_ACCESS_TOKEN] != null || existing[KEY_REFRESH_COOKIE] != null) {
             dataStore.edit { prefs ->
                 prefs[KEY_LEGACY_SESSION_MIGRATED] = "true"
             }
-            return
+            return true
         }
 
         val legacy = legacyPreferencesFactory?.invoke(appContext)
@@ -528,6 +547,7 @@ class SessionStore internal constructor(
             refreshCookieLoaded = true
         }
         legacy.edit().clear().apply()
+        return true
     }
 
     private fun normalizeStoredApiBaseUrl(rawBaseUrl: String?): String =
