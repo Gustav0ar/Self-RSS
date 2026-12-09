@@ -182,6 +182,15 @@ export class ArticleService {
 		};
 	}
 
+	async getArticleEtagMeta(userId: string, articleId: string) {
+		if (typeof this.articleRepo.findEtagMetaForUser !== 'function') {
+			return null;
+		}
+		const meta = await this.articleRepo.findEtagMetaForUser(userId, articleId);
+		if (!meta) throw AppError.notFound('Article not found');
+		return meta;
+	}
+
 	async getArticle(userId: string, articleId: string): Promise<ArticleDetailResponse> {
 		// Redis caches content. SQLite supplies current state and ownership even
 		// when a warmer, another API process, or a bulk mutation changed the flags.
@@ -284,6 +293,7 @@ export class ArticleService {
 				this.cacheMetrics?.recordCacheMiss('article_detail');
 			}
 			const rows = await this.articleRepo.findDetailsForUser(userId, missedIds);
+			const cacheWrites: Array<[string, string]> = [];
 			for (const article of rows) {
 				const response: ArticleDetailResponse = {
 					...article,
@@ -298,13 +308,23 @@ export class ArticleService {
 				};
 				resolvedById.set(article.id, response);
 				const { readRevision: _read, savedRevision: _saved, ...cachePayload } = response;
-				this.redis
-					.setex(
-						CacheKeys.articleDetail(userId, article.id),
-						CacheTTL.articleDetail,
-						JSON.stringify(cachePayload),
-					)
-					.catch(() => undefined);
+				cacheWrites.push([
+					CacheKeys.articleDetail(userId, article.id),
+					JSON.stringify(cachePayload),
+				]);
+			}
+			if (cacheWrites.length > 0) {
+				if (typeof this.redis.pipeline === 'function') {
+					const pipe = this.redis.pipeline();
+					for (const [key, value] of cacheWrites) {
+						pipe.setex(key, CacheTTL.articleDetail, value);
+					}
+					void pipe.exec().catch(() => undefined);
+				} else {
+					for (const [key, value] of cacheWrites) {
+						this.redis.setex(key, CacheTTL.articleDetail, value).catch(() => undefined);
+					}
+				}
 			}
 		}
 

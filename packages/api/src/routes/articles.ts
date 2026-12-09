@@ -15,14 +15,36 @@ import { parseBody, parseQuery, parseUuidParam } from '../utils/validation.js';
 
 export function createArticleRoutes(articleService: ArticleService, rateLimiter: RateLimiter) {
 	const routes = new Hono();
+	const formatArticleEtag = (meta: {
+		id: string;
+		hash: string | null;
+		contentVersion: number;
+		isRead: boolean;
+		isSaved: boolean;
+		readRevision: number;
+		savedRevision: number;
+	}) =>
+		`"${meta.hash ?? meta.id}-v${meta.contentVersion}-${meta.isRead ? 'r' : 'u'}-${meta.isSaved ? 's' : 'n'}-r${meta.readRevision}-s${meta.savedRevision}"`;
+
 	const getArticleDetail = async (c: Context, articleId: string) => {
 		const userId = c.get('userId');
+		const ifNoneMatch = c.req.header('If-None-Match');
+		if (ifNoneMatch && typeof articleService.getArticleEtagMeta === 'function') {
+			const meta = await articleService.getArticleEtagMeta(userId, articleId);
+			if (meta) {
+				const fastEtag = formatArticleEtag(meta);
+				if (ifNoneMatch === fastEtag) {
+					return c.body(null, 304, { ETag: fastEtag });
+				}
+			}
+		}
+
 		const article = await articleService.getArticle(userId, articleId);
 
 		// Include revisions even when a flag toggles back to its previous value.
 		// Otherwise a 304 would hide state metadata needed for offline reconciliation.
-		const etag = `"${article.hash ?? article.id}-v${article.contentVersion}-${article.isRead ? 'r' : 'u'}-${article.isSaved ? 's' : 'n'}-r${article.readRevision}-s${article.savedRevision}"`;
-		if (c.req.header('If-None-Match') === etag) {
+		const etag = formatArticleEtag(article);
+		if (ifNoneMatch === etag) {
 			return c.body(null, 304, { ETag: etag });
 		}
 		return c.json({ data: article }, 200, { ETag: etag });

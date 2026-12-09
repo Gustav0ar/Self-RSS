@@ -1,5 +1,4 @@
 import type { OpmlImportSummary } from '@self-feed/shared';
-import { JSDOM } from 'jsdom';
 import { AppError } from '../middleware/errors.js';
 import type { CategoryRepository } from '../repositories/category.repository.js';
 import type { FeedRepository } from '../repositories/feed.repository.js';
@@ -7,12 +6,7 @@ import { uniqueCategorySlug } from '../utils/category-slug.js';
 import { normalizeFeedSourceUrl } from '../utils/feed-source-url.js';
 import { assertSafeRemoteUrl } from '../utils/safe-fetch.js';
 import type { DurableFeedFacadeService } from './durable-feed-facade.service.js';
-
-interface ParsedOpmlFeed {
-	feedUrl: string;
-	title?: string;
-	categoryPath: string[];
-}
+import { type ParsedOpmlFeed, parseOpmlXml } from './opml-xml-parser.js';
 
 function titleFromUrl(feedUrl: string): string {
 	try {
@@ -25,6 +19,7 @@ function titleFromUrl(feedUrl: string): string {
 
 interface OpmlImportConfig {
 	registerSource?: DurableFeedFacadeService['ensureSource'];
+	registerSourcesBatch?: DurableFeedFacadeService['ensureSourcesBatch'];
 	allowPrivateHosts: boolean;
 }
 
@@ -51,40 +46,68 @@ export class OpmlImportService {
 
 		const normalizedEntries: ParsedOpmlFeed[] = [];
 		const normalizedUrlCache = new Map<string, string>();
-		for (const entry of feeds) {
-			if (!entry.feedUrl) {
-				summary.invalidEntries += 1;
-				summary.warnings.push({
-					code: 'INVALID_ENTRY',
-					message: 'Feed outline is missing xmlUrl',
-					categoryPath: entry.categoryPath,
-				});
-				continue;
-			}
+		const validationConcurrency = 12;
+		const validResults: Array<
+			| { ok: true; entry: ParsedOpmlFeed }
+			| { ok: false; warning: OpmlImportSummary['warnings'][number] }
+		> = new Array(feeds.length);
 
-			let normalizedFeedUrl = normalizedUrlCache.get(entry.feedUrl);
-			try {
-				if (!normalizedFeedUrl) {
-					normalizedFeedUrl = await assertSafeRemoteUrl(entry.feedUrl.trim(), {
-						allowPrivateHosts: this.config.allowPrivateHosts,
-					});
-					if (this.config.registerSource) {
-						normalizedFeedUrl = normalizeFeedSourceUrl(normalizedFeedUrl).normalizedUrl;
+		let cursor = 0;
+		const workers = Array.from(
+			{ length: Math.min(validationConcurrency, feeds.length) },
+			async () => {
+				while (true) {
+					const idx = cursor;
+					cursor += 1;
+					if (idx >= feeds.length) break;
+					const entry = feeds[idx]!;
+					if (!entry.feedUrl) {
+						validResults[idx] = {
+							ok: false,
+							warning: {
+								code: 'INVALID_ENTRY',
+								message: 'Feed outline is missing xmlUrl',
+								categoryPath: entry.categoryPath,
+							},
+						};
+						continue;
 					}
-					normalizedUrlCache.set(entry.feedUrl, normalizedFeedUrl);
+					let normalizedFeedUrl = normalizedUrlCache.get(entry.feedUrl);
+					try {
+						if (!normalizedFeedUrl) {
+							normalizedFeedUrl = await assertSafeRemoteUrl(entry.feedUrl.trim(), {
+								allowPrivateHosts: this.config.allowPrivateHosts,
+							});
+							if (this.config.registerSource || this.config.registerSourcesBatch) {
+								normalizedFeedUrl = normalizeFeedSourceUrl(normalizedFeedUrl).normalizedUrl;
+							}
+							normalizedUrlCache.set(entry.feedUrl, normalizedFeedUrl);
+						}
+						validResults[idx] = { ok: true, entry: { ...entry, feedUrl: normalizedFeedUrl } };
+					} catch (error) {
+						validResults[idx] = {
+							ok: false,
+							warning: {
+								code: 'INVALID_FEED_URL',
+								message: error instanceof Error ? error.message : 'Invalid feed URL',
+								feedUrl: entry.feedUrl,
+								categoryPath: entry.categoryPath,
+							},
+						};
+					}
 				}
-			} catch (error) {
-				summary.invalidEntries += 1;
-				summary.warnings.push({
-					code: 'INVALID_FEED_URL',
-					message: error instanceof Error ? error.message : 'Invalid feed URL',
-					feedUrl: entry.feedUrl,
-					categoryPath: entry.categoryPath,
-				});
-				continue;
-			}
+			},
+		);
+		await Promise.all(workers);
 
-			normalizedEntries.push({ ...entry, feedUrl: normalizedFeedUrl });
+		for (const item of validResults) {
+			if (!item) continue;
+			if (item.ok) {
+				normalizedEntries.push(item.entry);
+			} else {
+				summary.invalidEntries += 1;
+				summary.warnings.push(item.warning);
+			}
 		}
 
 		// Pre-fetch the user's existing feed URLs and category tree in one
@@ -113,6 +136,8 @@ export class OpmlImportService {
 			row: typeof import('../db/schema.js').categories.$inferInsert;
 			key: string;
 		}[] = [];
+		const queuedCategoryIndexByKey = new Map<string, number>();
+		const pendingFeedSpecs: Array<{ entry: ParsedOpmlFeed; categoryId: string }> = [];
 		const feedsToCreate: typeof import('../db/schema.js').feeds.$inferInsert[] = [];
 
 		for (const entry of normalizedEntries) {
@@ -126,17 +151,8 @@ export class OpmlImportService {
 				});
 				continue;
 			}
-			// Mark the URL as seen so a second entry with the same URL
-			// within this import is correctly flagged as a duplicate.
-			// Without this, two entries with the same URL would both be
-			// queued and the second would either be rejected by the
-			// unique constraint or — with onConflictDoNothing — silently
-			// dropped without bumping `skippedDuplicates`.
 			existingFeedUrls.add(entry.feedUrl);
 
-			// Resolve category chain. We do not insert anything yet: we collect
-			// the desired categories and feeds and let the repository batch
-			// the writes in a single transaction at the end of the loop.
 			let parentCategoryId: string | null = null;
 			const categoryPath = entry.categoryPath.length > 0 ? entry.categoryPath : ['Uncategorized'];
 			for (const rawName of categoryPath) {
@@ -145,15 +161,10 @@ export class OpmlImportService {
 					continue;
 				}
 				const key = this.categoryPathKey(parentCategoryId, name);
-				// Resolve the parent for this segment. We check three sources,
-				// in order: a category that already exists in the database
-				// (looked up via `findAllByUser`), a category that this
-				// import has already queued for insertion in a previous
-				// entry, or nothing (in which case we queue a new insert).
 				let resolvedId = categoryByPath.get(key);
 				if (!resolvedId) {
-					const queuedIdx = categoriesToCreate.findIndex((c) => c.key === key);
-					if (queuedIdx >= 0) {
+					const queuedIdx = queuedCategoryIndexByKey.get(key);
+					if (queuedIdx !== undefined) {
 						resolvedId = `__pending__:${queuedIdx}`;
 					}
 				}
@@ -165,6 +176,7 @@ export class OpmlImportService {
 				const slug = uniqueCategorySlug(name, usedSlugs);
 				usedSlugs.add(slug);
 
+				const nextIndex = categoriesToCreate.length;
 				categoriesToCreate.push({
 					key,
 					row: {
@@ -175,13 +187,24 @@ export class OpmlImportService {
 						sortOrder: 0,
 					},
 				});
-				// We don't know the new id yet, so we resolve the rest of the
-				// chain against the queue. For correctness, the actual parent
-				// id is patched after the batch insert below.
-				parentCategoryId = `__pending__:${categoriesToCreate.length - 1}`;
+				queuedCategoryIndexByKey.set(key, nextIndex);
+				parentCategoryId = `__pending__:${nextIndex}`;
 			}
 
-			const registration = await this.config.registerSource?.(entry.feedUrl);
+			pendingFeedSpecs.push({ entry, categoryId: parentCategoryId as string });
+		}
+
+		const registrations = this.config.registerSourcesBatch
+			? await this.config.registerSourcesBatch(pendingFeedSpecs.map(({ entry }) => entry.feedUrl))
+			: this.config.registerSource
+				? await Promise.all(
+						pendingFeedSpecs.map(({ entry }) => this.config.registerSource!(entry.feedUrl)),
+					)
+				: null;
+
+		for (let i = 0; i < pendingFeedSpecs.length; i += 1) {
+			const { entry, categoryId } = pendingFeedSpecs[i]!;
+			const registration = registrations?.[i];
 			feedsToCreate.push({
 				...(registration && {
 					pendingSourceId: registration.source.id,
@@ -189,8 +212,7 @@ export class OpmlImportService {
 					syncStatus: 'pending',
 				}),
 				userId,
-				// Patched after the category insert below.
-				categoryId: parentCategoryId as string,
+				categoryId,
 				feedUrl: entry.feedUrl,
 				title: entry.title?.trim() || titleFromUrl(entry.feedUrl),
 				siteUrl: null,
@@ -307,65 +329,6 @@ export class OpmlImportService {
 	}
 
 	parse(content: string): ParsedOpmlFeed[] {
-		let dom: JSDOM;
-		try {
-			dom = new JSDOM(content, { contentType: 'text/xml' });
-		} catch (error) {
-			throw AppError.badRequest(
-				'Invalid OPML file',
-				error instanceof Error ? error.message : String(error),
-			);
-		}
-
-		try {
-			const document = dom.window.document;
-			const parserErrors = document.getElementsByTagName('parsererror');
-			if (parserErrors.length > 0) {
-				throw AppError.badRequest('Invalid OPML file');
-			}
-
-			const body = document.querySelector('body');
-			if (!body) {
-				throw AppError.badRequest('Invalid OPML file');
-			}
-
-			const entries: ParsedOpmlFeed[] = [];
-			for (const node of Array.from(body.children)) {
-				if (node.tagName.toLowerCase() !== 'outline') {
-					continue;
-				}
-				entries.push(...this.readOutline(node, []));
-			}
-
-			if (entries.length === 0) {
-				throw AppError.badRequest('OPML file does not contain any feed entries');
-			}
-
-			return entries;
-		} finally {
-			dom.window.close();
-		}
-	}
-
-	private readOutline(node: Element, parentPath: string[]): ParsedOpmlFeed[] {
-		const text = node.getAttribute('title') ?? node.getAttribute('text') ?? '';
-		const xmlUrl = node.getAttribute('xmlUrl') ?? '';
-		const currentPath = xmlUrl ? parentPath : [...parentPath, text].filter(Boolean);
-
-		if (xmlUrl) {
-			return [
-				{
-					feedUrl: xmlUrl,
-					title: text || undefined,
-					categoryPath: parentPath,
-				},
-			];
-		}
-
-		const children = Array.from(node.children).filter(
-			(child) => child.tagName.toLowerCase() === 'outline',
-		);
-
-		return children.flatMap((child) => this.readOutline(child, currentPath));
+		return parseOpmlXml(content);
 	}
 }

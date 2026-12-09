@@ -68,11 +68,35 @@ export class ProductAnalyticsService {
 			}
 		>();
 
+		const eligible: Array<{ event: ProductAnalyticsEvent; key: string }> = [];
 		for (const event of events) {
 			if (event.occurredOn < earliestDate || event.occurredOn > today) continue;
-			const key = CacheKeys.productAnalyticsEvent(userId, event.id);
-			const accepted = await this.redis.set(key, '1', 'EX', EVENT_DEDUP_TTL_SECONDS, 'NX');
-			if (accepted !== 'OK') continue;
+			eligible.push({ event, key: CacheKeys.productAnalyticsEvent(userId, event.id) });
+		}
+		if (eligible.length === 0) return { accepted: 0 };
+
+		let acceptFlags: boolean[];
+		if (typeof this.redis.pipeline === 'function') {
+			const pipe = this.redis.pipeline();
+			for (const entry of eligible) {
+				pipe.set(entry.key, '1', 'EX', EVENT_DEDUP_TTL_SECONDS, 'NX');
+			}
+			const results = (await pipe.exec()) ?? [];
+			acceptFlags = results.map(([err, res]) => {
+				if (err) throw err;
+				return res === 'OK';
+			});
+		} else {
+			acceptFlags = [];
+			for (const entry of eligible) {
+				const accepted = await this.redis.set(entry.key, '1', 'EX', EVENT_DEDUP_TTL_SECONDS, 'NX');
+				acceptFlags.push(accepted === 'OK');
+			}
+		}
+
+		for (let i = 0; i < eligible.length; i += 1) {
+			if (!acceptFlags[i]) continue;
+			const { event, key } = eligible[i]!;
 			const group = groups.get(event.occurredOn) ?? {
 				keys: [],
 				counts: { offlineRestores: 0, articlesCompleted: 0 },

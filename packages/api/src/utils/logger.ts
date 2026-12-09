@@ -16,12 +16,12 @@ const LOG_LEVELS: Record<LogLevel, number> = {
 
 const minLevel: LogLevel = (process.env.LOG_LEVEL as LogLevel) ?? 'info';
 
-function shouldLog(level: LogLevel): boolean {
+export function isLogLevelEnabled(level: LogLevel): boolean {
 	return LOG_LEVELS[level]! >= LOG_LEVELS[minLevel]!;
 }
 
 function write(entry: LogEntry): void {
-	if (!shouldLog(entry.level)) return;
+	if (!isLogLevelEnabled(entry.level)) return;
 	const output = JSON.stringify({ ...entry, timestamp: new Date().toISOString() });
 	if (entry.level === 'error') {
 		console.error(output);

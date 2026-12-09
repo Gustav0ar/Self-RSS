@@ -13,10 +13,14 @@ export class StatsService {
 	) {}
 
 	async getStats(userId: string) {
-		const [feeds, categories, totalArticles, totalRead, recentSyncRuns, dailyMetrics] =
+		const [totalFeeds, totalCategories, totalArticles, totalRead, recentSyncRuns, dailyMetrics] =
 			await Promise.all([
-				this.feedRepo.findAllByUser(userId),
-				this.categoryRepo.findAllByUser(userId),
+				typeof this.feedRepo.countByUser === 'function'
+					? this.feedRepo.countByUser(userId)
+					: this.feedRepo.findAllByUser(userId).then((feeds) => feeds.length),
+				typeof this.categoryRepo.countByUser === 'function'
+					? this.categoryRepo.countByUser(userId)
+					: this.categoryRepo.findAllByUser(userId).then((categories) => categories.length),
 				this.articleRepo.countByScope({ userId }),
 				this.articleRepo.countReadByScope({ userId }),
 				this.syncRunRepo.findRecentByUser(userId, 10),
@@ -27,8 +31,8 @@ export class StatsService {
 		return {
 			totalUnread,
 			totalRead,
-			totalFeeds: feeds.length,
-			totalCategories: categories.length,
+			totalFeeds,
+			totalCategories,
 			recentSyncRuns,
 			dailyMetrics,
 		};

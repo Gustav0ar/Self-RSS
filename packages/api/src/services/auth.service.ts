@@ -233,28 +233,26 @@ export class AuthService {
 			return true;
 		}
 
-		try {
-			const revoked = await this.redis.get(CacheKeys.authSessionRevoked(sessionId));
-			if (revoked !== null) {
-				return false;
-			}
-		} catch (error) {
-			this.logSessionCacheFailure('read', sessionId, error);
-		}
-
 		// SQLite remains authoritative when a security update commits but its
-		// Redis invalidation fails. Positive cache entries cannot grant access.
-		const session = await this.sessionRepo.findActiveById(sessionId);
+		// Redis invalidation fails. Checking SQLite first (synchronous in bun:sqlite)
+		// followed by a single Redis tombstone check catches both pre-existing
+		// revocations and concurrent revocations started while reading SQLite,
+		// cutting per-request Redis round-trips in half.
+		const lookupActiveSession = () =>
+			typeof this.sessionRepo.findActiveOwnerById === 'function'
+				? this.sessionRepo.findActiveOwnerById(sessionId)
+				: this.sessionRepo.findActiveById(sessionId);
+
+		const session = await lookupActiveSession();
 		if (session?.userId !== userId) {
 			return false;
 		}
 
 		try {
-			// A revocation may have started while the database read was in flight.
 			return (await this.redis.get(CacheKeys.authSessionRevoked(sessionId))) === null;
 		} catch (error) {
 			this.logSessionCacheFailure('read', sessionId, error);
-			const currentSession = await this.sessionRepo.findActiveById(sessionId);
+			const currentSession = await lookupActiveSession();
 			return currentSession?.userId === userId;
 		}
 	}

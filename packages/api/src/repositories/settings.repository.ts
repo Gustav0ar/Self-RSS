@@ -59,7 +59,7 @@ export class SyncRunRepository {
 				errorMessage: syncRuns.errorMessage,
 			})
 			.from(syncRuns)
-			.innerJoin(feeds, eq(syncRuns.feedId, feeds.id))
+			.innerJoin(feeds, eq(sql`+${syncRuns.feedId}`, feeds.id))
 			.where(eq(feeds.userId, userId))
 			.orderBy(desc(syncRuns.startedAt))
 			.limit(limit);
@@ -82,7 +82,7 @@ export class SyncRunRepository {
 			})
 			.from(syncRuns)
 			.innerJoin(feeds, eq(syncRuns.feedId, feeds.id))
-			.where(and(eq(feeds.userId, userId), eq(feeds.id, feedId)))
+			.where(and(eq(syncRuns.feedId, feedId), eq(feeds.userId, userId)))
 			.orderBy(desc(syncRuns.startedAt), desc(syncRuns.id))
 			.limit(limit + 1)
 			.offset(offset);

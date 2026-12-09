@@ -1,34 +1,22 @@
 import { promoteLinkedArticleImage } from '@self-feed/shared';
 import DOMPurify from 'dompurify';
 import { JSDOM, VirtualConsole } from 'jsdom';
+import { normalizeBaseCandidates, resolvePublisherUrlsOnElement } from './publisher-url.js';
+import {
+	ARTICLE_CHROME_SELECTORS,
+	KNOWN_EMBED_HOSTS,
+	NAMED_HTML_ENTITIES,
+} from './sanitizer-policy.js';
 
 const virtualConsole = new VirtualConsole();
 const window = new JSDOM('', { virtualConsole }).window;
 const purify = DOMPurify(window);
-
-const KNOWN_EMBED_HOSTS = new Set([
-	'www.youtube.com',
-	'youtube.com',
-	'm.youtube.com',
-	'www.youtube-nocookie.com',
-	'youtube-nocookie.com',
-	'youtu.be',
-	'player.vimeo.com',
-	'www.vimeo.com',
-	'vimeo.com',
-	'www.streamable.com',
-	'streamable.com',
-	'www.videopress.com',
-	'videopress.com',
-	'video.wordpress.com',
-	'videos.files.wordpress.com',
-	'videos.wordpress.com',
-	'platform.twitter.com',
-	'www.twitter.com',
-	'twitter.com',
-	'www.x.com',
-	'x.com',
-]);
+let activeUrlResolveBases: string[] | null = null;
+purify.addHook('afterSanitizeAttributes', (node) => {
+	if (activeUrlResolveBases && node.nodeType === 1) {
+		resolvePublisherUrlsOnElement(node as Element, activeUrlResolveBases);
+	}
+});
 
 const MEDIA_EXTRACTION_CANDIDATE_REGEX = /<(?:img|iframe|video|source|a)\b/i;
 const AUDIO_TAG_REGEX = /<audio\b[^>]*>/gi;
@@ -50,54 +38,9 @@ const HTML_ENTITY_REGEX = /&(#\d+|#x[\da-f]+|[a-z][a-z0-9]+);/gi;
 const IMG_TAG_REGEX = /<img\b[^>]*>/gi;
 const HERO_IMAGE_ATTRS = ['src', 'data-src', 'data-lazy-src', 'data-original', 'data-original-src'];
 const HERO_IMAGE_SRCSET_ATTRS = ['srcset', 'data-srcset', 'data-lazy-srcset'];
-const NAMED_HTML_ENTITIES: Record<string, string> = {
-	amp: '&',
-	apos: "'",
-	gt: '>',
-	lt: '<',
-	nbsp: ' ',
-	quot: '"',
-};
 
 const TWITTER_STATUS_URL_REGEX =
 	/https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/[^\s"']+\/status\/(\d+)/i;
-
-const ARTICLE_CHROME_SELECTORS = [
-	'script',
-	'style',
-	'form',
-	'noscript',
-	'template',
-	'img[src*="load-video-on-click/assets/img/ajax-loader.gif"]',
-	'.code-block',
-	'[class^="code-block"]',
-	'.post-media-buttons',
-	'.sharedaddy',
-	'.sharedaddy-placeholder',
-	'.sd-sharing',
-	'.sd-like',
-	'.jp-relatedposts',
-	'.related-posts',
-	'.yarpp-related',
-	'.comments-area',
-	'#comments',
-	'.comment-respond',
-	'.post-footer',
-	'.post-footer-meta',
-	'.author-box',
-	'.author-bio',
-	'.author-avatar',
-	'.fb-like',
-	'.tweet',
-	'.pinterest',
-	'.zap',
-	'.telegram',
-	'[class*="social-share"]',
-	'[class*="share-buttons"]',
-	'[class*="sharing"]',
-	'[class*="comments"]',
-	'[id*="comments"]',
-].join(', ');
 
 purify.addHook('uponSanitizeElement', (node, data) => {
 	if (data.tagName === 'iframe') {
@@ -271,12 +214,29 @@ function normalizeHtmlInput(value: unknown, seen = new Set<unknown>()): string {
 	return '';
 }
 
+const TAG_ATTRIBUTE_REGEX_CACHE = new Map<string, RegExp>();
+const IFRAME_SRC_REGEX = /<iframe[^>]+src=["']([^"']+)["'][^>]*>/gi;
+const VIDEO_SRC_REGEX = /<(video|source)[^>]+src=["']([^"']+)["'][^>]*>/gi;
+const ANCHOR_HREF_REGEX = /<a[^>]+href=["']([^"']+)["'][^>]*>/gi;
+const WIDTH_ATTR_REGEX = /width=["']?(\d+)/i;
+const HEIGHT_ATTR_REGEX = /height=["']?(\d+)/i;
+
 export function sanitizeHtml(dirty: unknown): string {
 	const normalizedHtml = normalizeHtmlInput(dirty);
-	if (!normalizedHtml.includes('<')) {
-		return normalizedHtml;
-	}
+	if (!normalizedHtml.includes('<')) return normalizedHtml;
 	return purify.sanitize(normalizedHtml, SANITIZE_OPTIONS);
+}
+
+/** Sanitizes HTML and resolves relative publisher URLs in a single DOMPurify JSDOM pass. */
+export function sanitizeAndResolveHtml(dirty: unknown, ...baseCandidates: unknown[]): string {
+	const normalizedHtml = normalizeHtmlInput(dirty);
+	if (!normalizedHtml.includes('<')) return normalizedHtml;
+	activeUrlResolveBases = normalizeBaseCandidates(baseCandidates);
+	try {
+		return purify.sanitize(normalizedHtml, SANITIZE_OPTIONS);
+	} finally {
+		activeUrlResolveBases = null;
+	}
 }
 
 export function hasRichMedia(html: unknown): boolean {
@@ -338,9 +298,12 @@ export function extractExcerpt(text: string, maxLength = 300): string {
 }
 
 function getTagAttribute(tag: string, attribute: string): string | null {
-	const match = tag.match(
-		new RegExp(`\\b${attribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'<>]+))`, 'i'),
-	);
+	let regex = TAG_ATTRIBUTE_REGEX_CACHE.get(attribute);
+	if (!regex) {
+		regex = new RegExp(`\\b${attribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'<>]+))`, 'i');
+		TAG_ATTRIBUTE_REGEX_CACHE.set(attribute, regex);
+	}
+	const match = tag.match(regex);
 	const value = match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
 	return value ? decodeHtmlEntities(value).trim() : null;
 }
@@ -788,14 +751,12 @@ export function extractMediaFromHtml(html: unknown) {
 		});
 	}
 
-	// Extract embeds
-	const iframeRegex = /<iframe[^>]+src=["']([^"']+)["'][^>]*>/gi;
-	for (const iframeMatch of normalizedHtml.matchAll(iframeRegex)) {
+	for (const iframeMatch of normalizedHtml.matchAll(IFRAME_SRC_REGEX)) {
 		const src = iframeMatch[1]!;
 		const embedded = toEmbedUrl(src);
 		if (embedded) {
-			const widthMatch = iframeMatch[0]!.match(/width=["']?(\d+)/i);
-			const heightMatch = iframeMatch[0]!.match(/height=["']?(\d+)/i);
+			const widthMatch = iframeMatch[0]!.match(WIDTH_ATTR_REGEX);
+			const heightMatch = iframeMatch[0]!.match(HEIGHT_ATTR_REGEX);
 			media.push({
 				type: 'embed',
 				provider: embedded.provider,
@@ -808,8 +769,7 @@ export function extractMediaFromHtml(html: unknown) {
 		}
 	}
 
-	const videoRegex = /<(video|source)[^>]+src=["']([^"']+)["'][^>]*>/gi;
-	for (const videoMatch of normalizedHtml.matchAll(videoRegex)) {
+	for (const videoMatch of normalizedHtml.matchAll(VIDEO_SRC_REGEX)) {
 		const tag = videoMatch[0]!;
 		const src = normalizeMediaUrlCandidate(getTagAttribute(tag, 'src'));
 		if (!src) continue;
@@ -825,8 +785,7 @@ export function extractMediaFromHtml(html: unknown) {
 		});
 	}
 
-	const anchorRegex = /<a[^>]+href=["']([^"']+)["'][^>]*>/gi;
-	for (const anchorMatch of normalizedHtml.matchAll(anchorRegex)) {
+	for (const anchorMatch of normalizedHtml.matchAll(ANCHOR_HREF_REGEX)) {
 		const href = anchorMatch[1]!;
 		const embedded = toEmbedUrl(href);
 		if (embedded) {

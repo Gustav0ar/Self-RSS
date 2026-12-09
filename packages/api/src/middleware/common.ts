@@ -1,6 +1,20 @@
 import type { Context, Next } from 'hono';
-import { createLogger } from '../utils/logger.js';
+import { createLogger, isLogLevelEnabled } from '../utils/logger.js';
 import { AppError } from './errors.js';
+
+const CONTENT_SECURITY_POLICY = [
+	"default-src 'self'",
+	"script-src 'self'",
+	"style-src 'self' 'unsafe-inline'",
+	"img-src 'self' https: data:",
+	"media-src 'self' https:",
+	"font-src 'self'",
+	'frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://streamable.com https://videopress.com https://video.wordpress.com https://videos.files.wordpress.com https://videos.wordpress.com https://platform.twitter.com',
+	"connect-src 'self'",
+	"base-uri 'self'",
+	"form-action 'self'",
+	"frame-ancestors 'none'",
+].join('; ');
 
 export async function errorHandler(err: Error, c: Context): Promise<Response> {
 	const requestId = c.get('requestId') as string | undefined;
@@ -42,6 +56,10 @@ export async function requestIdMiddleware(c: Context, next: Next): Promise<void>
 }
 
 export async function requestLogger(c: Context, next: Next): Promise<void> {
+	if (!isLogLevelEnabled('info')) {
+		await next();
+		return;
+	}
 	const start = performance.now();
 	const requestId = c.get('requestId') as string | undefined;
 	const logger = createLogger(requestId);
@@ -63,20 +81,5 @@ export async function securityHeaders(c: Context, next: Next): Promise<void> {
 	c.header('X-XSS-Protection', '0');
 	c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
 	c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-	c.header(
-		'Content-Security-Policy',
-		[
-			"default-src 'self'",
-			"script-src 'self'",
-			"style-src 'self' 'unsafe-inline'",
-			"img-src 'self' https: data:",
-			"media-src 'self' https:",
-			"font-src 'self'",
-			'frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://streamable.com https://videopress.com https://video.wordpress.com https://videos.files.wordpress.com https://videos.wordpress.com https://platform.twitter.com',
-			"connect-src 'self'",
-			"base-uri 'self'",
-			"form-action 'self'",
-			"frame-ancestors 'none'",
-		].join('; '),
-	);
+	c.header('Content-Security-Policy', CONTENT_SECURITY_POLICY);
 }

@@ -16,6 +16,10 @@ import {
 	noRetainedRefreshItem,
 } from './feed-ingestion-operations.repository.js';
 import {
+	upsertOriginAndSourceInTx,
+	upsertOriginsAndSourcesBatchInTx,
+} from './feed-source-upsert.persistence.js';
+import {
 	aggregateRefreshRequest as aggregateRefreshRequestRecord,
 	aggregateRefreshRequests,
 } from './refresh-request-aggregation.js';
@@ -75,6 +79,19 @@ export class FeedIngestionRepository extends FeedIngestionOperationsRepository {
 			})
 			.returning();
 		return source!;
+	}
+
+	upsertOriginAndSource(
+		originData: Pick<OriginInsert, 'id' | 'scheme' | 'host' | 'port'>,
+		sourceData: Omit<SourceInsert, 'originId'>,
+	) {
+		return upsertOriginAndSourceInTx(this.db, originData, sourceData);
+	}
+
+	upsertOriginsAndSourcesBatch(
+		entries: Array<{ scheme: string; host: string; port: number; normalizedUrl: string }>,
+	) {
+		return upsertOriginsAndSourcesBatchInTx(this.db, entries);
 	}
 
 	/**

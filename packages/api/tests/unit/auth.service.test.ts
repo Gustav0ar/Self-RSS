@@ -364,14 +364,13 @@ describe('AuthService - access session cache', () => {
 		revokedAt: null,
 	};
 
-	it('verifies active sessions against SQLite', async () => {
+	it('verifies active sessions against SQLite and checks Redis revocation once', async () => {
 		const { service, redis, sessionRepo } = createServiceWithMocks();
 		sessionRepo.findActiveById.mockResolvedValue(activeSession);
 
 		await expect(service.isAccessSessionActive(userId, sessionId)).resolves.toBe(true);
 
-		expect(redis.get).toHaveBeenNthCalledWith(1, `auth:session:revoked:${sessionId}`);
-		expect(redis.get).toHaveBeenNthCalledWith(2, `auth:session:revoked:${sessionId}`);
+		expect(redis.get).toHaveBeenCalledExactlyOnceWith(`auth:session:revoked:${sessionId}`);
 		expect(sessionRepo.findActiveById).toHaveBeenCalledExactlyOnceWith(sessionId);
 	});
 
@@ -395,14 +394,15 @@ describe('AuthService - access session cache', () => {
 		expect(sessionRepo.findActiveById).toHaveBeenCalledTimes(2);
 	});
 
-	it('lets a revoked tombstone dominate a stale active cache entry', async () => {
+	it('lets a revoked tombstone dominate a stale active session row', async () => {
 		const { service, redis, sessionRepo } = createServiceWithMocks();
-		redis.get.mockResolvedValueOnce('1').mockResolvedValueOnce(userId);
+		sessionRepo.findActiveById.mockResolvedValue(activeSession);
+		redis.get.mockResolvedValueOnce('1');
 
 		await expect(service.isAccessSessionActive(userId, sessionId)).resolves.toBe(false);
 
 		expect(redis.get).toHaveBeenCalledTimes(1);
-		expect(sessionRepo.findActiveById).not.toHaveBeenCalled();
+		expect(sessionRepo.findActiveById).toHaveBeenCalledExactlyOnceWith(sessionId);
 	});
 
 	it('rejects a tombstone created while a SQLite session read is in flight', async () => {
@@ -411,8 +411,8 @@ describe('AuthService - access session cache', () => {
 			resolveLookup = resolve;
 		});
 		const { service, redis, sessionRepo } = createServiceWithMocks();
-		redis.get.mockResolvedValueOnce(null).mockResolvedValue('1');
-		sessionRepo.findActiveById.mockReturnValueOnce(lookup).mockResolvedValueOnce(activeSession);
+		redis.get.mockResolvedValue('1');
+		sessionRepo.findActiveById.mockReturnValueOnce(lookup).mockResolvedValue(activeSession);
 		sessionRepo.revokeForUser.mockResolvedValue(activeSession);
 
 		const validation = service.isAccessSessionActive(userId, sessionId);
@@ -430,11 +430,11 @@ describe('AuthService - access session cache', () => {
 			`auth:session:active:${sessionId}`,
 			'900',
 		);
-		expect(redis.get).toHaveBeenNthCalledWith(2, `auth:session:revoked:${sessionId}`);
+		expect(redis.get).toHaveBeenNthCalledWith(1, `auth:session:revoked:${sessionId}`);
 
 		redis.get.mockReset().mockResolvedValueOnce('1');
 		await expect(service.isAccessSessionActive(userId, sessionId)).resolves.toBe(false);
-		expect(sessionRepo.findActiveById).toHaveBeenCalledTimes(2);
+		expect(sessionRepo.findActiveById).toHaveBeenCalledTimes(3);
 	});
 
 	it('does not revoke or report success when cache invalidation fails and Redis recovers', async () => {

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import RSSParser from 'rss-parser';
-import { resolvePublisherHtmlUrls, resolvePublisherUrl } from '../utils/publisher-url.js';
+import { resolvePublisherUrl } from '../utils/publisher-url.js';
 import {
 	extractExcerpt,
 	extractMediaFromHtml,
-	sanitizeHtml,
+	sanitizeAndResolveHtml,
 	stripHtml,
 } from '../utils/sanitizer.js';
 import { extractPublisherScheduleHints } from './feed-publisher-hints.js';
@@ -16,6 +16,19 @@ import type {
 
 export const NORMALIZED_FEED_PARSER_VERSION = 'self-feed-normalized/1';
 const DEFAULT_MAX_NORMALIZED_BYTES = 5 * 1024 * 1024;
+const SHARED_XML_PARSER = new RSSParser({
+	customFields: {
+		feed: ['ttl', 'language', 'image', 'sy:updatePeriod', 'sy:updateFrequency', 'sy:updateBase'],
+		item: [
+			'date',
+			'dc:date',
+			'dc:creator',
+			'content:encoded',
+			['media:content', 'media:content', { keepArray: true }],
+			['media:thumbnail', 'media:thumbnail', { keepArray: true }],
+		],
+	},
+});
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -128,15 +141,15 @@ function normalizeItem(
 			item.summary ??
 			item.description,
 	);
-	const contentHtml = rawHtml
-		? resolvePublisherHtmlUrls(sanitizeHtml(rawHtml), ...bases) || null
-		: null;
+	const contentHtml = rawHtml ? sanitizeAndResolveHtml(rawHtml, ...bases) || null : null;
 	const contentText =
 		text(item.content_text) ??
 		(contentHtml ? stripHtml(contentHtml) || null : text(item.contentSnippet));
 	const summaryText = text(item.summary ?? item.description ?? item.contentSnippet);
 	const summary = summaryText
-		? extractExcerpt(stripHtml(sanitizeHtml(summaryText)))
+		? summaryText === rawHtml && contentText
+			? extractExcerpt(contentText)
+			: extractExcerpt(stripHtml(summaryText))
 		: contentText
 			? extractExcerpt(contentText)
 			: null;
@@ -153,11 +166,10 @@ function normalizeItem(
 	const author = text(
 		item.author ?? item.authors ?? item.creator ?? item['dc:creator'] ?? record(item.author).name,
 	);
-	const fallbackMaterial = JSON.stringify({ title, publishedAt, updatedAt, contentText, summary });
+	const explicitGuid = text(item.id ?? item.guid) ?? canonicalUrl;
 	const guid =
-		text(item.id ?? item.guid) ??
-		canonicalUrl ??
-		`content:${hash(fallbackMaterial || String(index))}`;
+		explicitGuid ??
+		`content:${hash(JSON.stringify({ title, publishedAt, updatedAt, contentText, summary }) || String(index))}`;
 	return {
 		guid,
 		canonicalUrl,
@@ -222,26 +234,7 @@ export async function parseNormalizedFeed(
 		feed = normalizeJsonFeed(trimmed);
 	} else {
 		try {
-			feed = (await new RSSParser({
-				customFields: {
-					feed: [
-						'ttl',
-						'language',
-						'image',
-						'sy:updatePeriod',
-						'sy:updateFrequency',
-						'sy:updateBase',
-					],
-					item: [
-						'date',
-						'dc:date',
-						'dc:creator',
-						'content:encoded',
-						['media:content', 'media:content', { keepArray: true }],
-						['media:thumbnail', 'media:thumbnail', { keepArray: true }],
-					],
-				},
-			}).parseString(trimmed)) as unknown as UnknownRecord;
+			feed = (await SHARED_XML_PARSER.parseString(trimmed)) as unknown as UnknownRecord;
 		} catch {
 			throw new NormalizedFeedParseError('XML feed is malformed', 'invalid_feed');
 		}
@@ -287,15 +280,16 @@ export async function parseNormalizedFeed(
 		publisherHints: extractPublisherScheduleHints(feed, options.responseHeaders, options.now),
 	};
 	const normalizedJson = JSON.stringify(basePayload);
-	const payload = { ...basePayload, normalizedPayloadHash: hash(normalizedJson) };
-	if (
-		Buffer.byteLength(JSON.stringify(payload)) >
-		(options.maxNormalizedBytes ?? DEFAULT_MAX_NORMALIZED_BYTES)
-	) {
+	const normalizedPayloadHash = hash(normalizedJson);
+	// Avoid re-serializing the entire multi-MB payload just to measure byteLength:
+	// adding `,"normalizedPayloadHash":"<64-char-hex>"` adds exactly 27 + hash.length UTF-8 bytes.
+	const estimatedPayloadBytes =
+		Buffer.byteLength(normalizedJson) + 27 + normalizedPayloadHash.length;
+	if (estimatedPayloadBytes > (options.maxNormalizedBytes ?? DEFAULT_MAX_NORMALIZED_BYTES)) {
 		throw new NormalizedFeedParseError(
 			'Normalized feed payload exceeds the configured size limit',
 			'normalized_payload_too_large',
 		);
 	}
-	return payload;
+	return { ...basePayload, normalizedPayloadHash };
 }

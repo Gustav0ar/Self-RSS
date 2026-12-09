@@ -84,6 +84,7 @@ export const authSessions = sqliteTable(
 		index('auth_sessions_user_id_idx').on(t.userId),
 		index('auth_sessions_user_revoked_idx').on(t.userId, t.revokedAt),
 		index('auth_sessions_expires_at_idx').on(t.expiresAt),
+		index('auth_sessions_revoked_idx').on(t.revokedAt).where(sql`${t.revokedAt} IS NOT NULL`),
 		uniqueIndex('auth_sessions_refresh_token_hash_idx').on(t.refreshTokenHash),
 	],
 );
@@ -408,6 +409,7 @@ export const articles = sqliteTable(
 		),
 		index('articles_sort_idx').on(sql`coalesce(${t.publishedAt}, ${t.fetchedAt})`, t.id),
 		index('articles_enrichment_queue_idx').on(t.contentStatus, t.nextEnrichmentAt),
+		index('articles_enrichment_queue_v2_idx').on(t.contentStatus, t.nextEnrichmentAt, t.fetchedAt),
 	],
 );
 
@@ -435,7 +437,10 @@ export const articleMedia = sqliteTable(
 		height: integer('height'),
 		position: integer('position').notNull().default(0),
 	},
-	(t) => [index('article_media_article_id_idx').on(t.articleId)],
+	(t) => [
+		index('article_media_article_id_idx').on(t.articleId),
+		index('article_media_article_pos_idx').on(t.articleId, t.position),
+	],
 );
 
 export const articleMediaRelations = relations(articleMedia, ({ one }) => ({
@@ -523,6 +528,7 @@ export const syncRuns = sqliteTable(
 	(t) => [
 		index('sync_runs_feed_id_idx').on(t.feedId),
 		index('sync_runs_started_at_idx').on(t.startedAt),
+		index('sync_runs_feed_started_idx').on(t.feedId, t.startedAt, t.id),
 	],
 );
 
@@ -656,6 +662,7 @@ export const feedFetchJobs = sqliteTable(
 		index('feed_fetch_jobs_source_created_idx').on(t.sourceId, t.createdAt),
 		index('feed_fetch_jobs_origin_status_idx').on(t.originId, t.status, t.availableAt),
 		index('feed_fetch_jobs_refresh_request_idx').on(t.refreshRequestId),
+		index('feed_fetch_jobs_status_updated_idx').on(t.status, t.updatedAt),
 		uniqueIndex('feed_fetch_jobs_active_source_idx')
 			.on(t.sourceId)
 			.where(sql`${t.status} IN ('queued', 'running')`),
@@ -705,6 +712,9 @@ export const feedFetchSnapshots = sqliteTable(
 		uniqueIndex('feed_fetch_snapshots_job_idx').on(t.jobId).where(sql`${t.jobId} IS NOT NULL`),
 		index('feed_fetch_snapshots_source_fetched_idx').on(t.sourceId, t.fetchedAt),
 		index('feed_fetch_snapshots_cleanup_idx').on(t.cleanupAfter, t.retainUntil),
+		index('feed_fetch_snapshots_pending_raw_idx')
+			.on(t.parseState, t.bodyExpiresAt)
+			.where(sql`${t.rawBody} IS NOT NULL`),
 		check(
 			'feed_fetch_snapshots_body_size_check',
 			sql`${t.rawBodyBytes} >= 0 AND ${t.normalizedPayloadBytes} >= 0`,
@@ -747,6 +757,7 @@ export const feedSnapshotDeliveries = sqliteTable(
 		index('feed_snapshot_deliveries_claim_idx').on(t.status, t.availableAt, t.createdAt),
 		index('feed_snapshot_deliveries_lease_recovery_idx').on(t.status, t.leaseExpiresAt),
 		index('feed_snapshot_deliveries_feed_idx').on(t.feedId, t.status),
+		index('feed_snapshot_deliveries_status_updated_idx').on(t.status, t.updatedAt),
 		check(
 			'feed_snapshot_deliveries_attempts_check',
 			sql`${t.attempts} >= 0 AND ${t.maxAttempts} > 0`,
@@ -873,7 +884,10 @@ export const userMetricsDaily = sqliteTable(
 		articlesCompletedCount: integer('articles_completed_count').notNull().default(0),
 		feedFailuresCount: integer('feed_failures_count').notNull().default(0),
 	},
-	(t) => [uniqueIndex('user_metrics_daily_pk').on(t.userId, t.date)],
+	(t) => [
+		uniqueIndex('user_metrics_daily_pk').on(t.userId, t.date),
+		index('user_metrics_daily_date_idx').on(t.date),
+	],
 );
 
 export const auditLogsRelations = relations(auditLogs, ({ one }) => ({

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
+import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import type { AppDeps } from './config/deps.js';
 import {
@@ -45,6 +46,10 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 	const allowedOrigins = getAllowedOrigins();
 
 	// Global middleware
+	const compressMiddleware = compress();
+	app.use('*', (c, next) =>
+		c.req.path.startsWith('/api/v1/events/') ? next() : compressMiddleware(c, next),
+	);
 	app.use('*', requestIdMiddleware);
 	app.use('*', requestLogger);
 	app.use('*', httpMetricsMiddleware(deps?.services.metrics));

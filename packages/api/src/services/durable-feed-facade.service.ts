@@ -40,6 +40,22 @@ export class DurableFeedFacadeService {
 
 	async ensureSource(inputUrl: string) {
 		const identity = normalizeFeedSourceUrl(inputUrl);
+		if (typeof this.ingestionRepository.upsertOriginAndSource === 'function') {
+			return this.ingestionRepository.upsertOriginAndSource(
+				{
+					id: crypto.randomUUID(),
+					scheme: identity.scheme,
+					host: identity.host,
+					port: identity.port,
+				},
+				{
+					id: crypto.randomUUID(),
+					normalizedUrl: identity.normalizedUrl,
+					requestedUrl: identity.normalizedUrl,
+					nextFetchAt: new Date(),
+				},
+			);
+		}
 		const origin = await this.ingestionRepository.upsertOrigin({
 			id: crypto.randomUUID(),
 			scheme: identity.scheme,
@@ -54,6 +70,19 @@ export class DurableFeedFacadeService {
 			nextFetchAt: new Date(),
 		});
 		return { source, origin };
+	}
+
+	async ensureSourcesBatch(inputUrls: string[]) {
+		if (inputUrls.length === 0) return [];
+		const identities = inputUrls.map((url) => normalizeFeedSourceUrl(url));
+		if (typeof this.ingestionRepository.upsertOriginsAndSourcesBatch === 'function') {
+			return this.ingestionRepository.upsertOriginsAndSourcesBatch(identities);
+		}
+		const results = [];
+		for (const url of inputUrls) {
+			results.push(await this.ensureSource(url));
+		}
+		return results;
 	}
 
 	/** Link subscriptions created by older importers or while the legacy worker was active. */

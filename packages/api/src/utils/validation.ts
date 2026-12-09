@@ -17,7 +17,7 @@ export async function parseBody<T>(c: Context, schema: ZodSchema<T>): Promise<T>
 }
 
 export function parseQuery<T>(c: Context, schema: ZodSchema<T>): T {
-	const raw = Object.fromEntries(new URL(c.req.url).searchParams);
+	const raw = c.req.query();
 	const result = schema.safeParse(raw);
 	if (!result.success) {
 		throw AppError.badRequest('Validation error', result.error.flatten());

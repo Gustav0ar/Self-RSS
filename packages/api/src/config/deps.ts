@@ -137,12 +137,16 @@ export function createDeps(
 	const opmlImport = new OpmlImportService(repos.category, repos.feed, {
 		registerSource:
 			resolvedSyncConfig.pipelineMode === 'v2' ? (url) => durableFeed.ensureSource(url) : undefined,
+		registerSourcesBatch:
+			resolvedSyncConfig.pipelineMode === 'v2'
+				? (urls) => durableFeed.ensureSourcesBatch(urls)
+				: undefined,
 		allowPrivateHosts: resolvedSyncConfig.allowPrivateHosts,
 	});
 
 	const services: AppDeps['services'] = {
 		auth: new AuthService(repos.user, repos.authSession, repos.settings, tokenUtils, redis),
-		category: new CategoryService(repos.category, repos.feed, repos.article),
+		category: new CategoryService(repos.category, repos.feed, repos.article, redis),
 		feed: new FeedService(
 			repos.feed,
 			repos.category,

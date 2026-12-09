@@ -21,7 +21,7 @@ export async function findArticleStatesForUser(db: Database, userId: string, art
 			savedRevision: sql<number>`coalesce(${articleUserStates.savedRevision}, 0)`,
 		})
 		.from(articles)
-		.innerJoin(feeds, and(eq(articles.feedId, feeds.id), eq(feeds.userId, userId)))
+		.innerJoin(feeds, and(eq(sql`+${articles.feedId}`, feeds.id), eq(feeds.userId, userId)))
 		.leftJoin(
 			articleReads,
 			and(eq(articleReads.articleId, articles.id), eq(articleReads.userId, userId)),
@@ -35,6 +35,38 @@ export async function findArticleStatesForUser(db: Database, userId: string, art
 			and(eq(articleUserStates.articleId, articles.id), eq(articleUserStates.userId, userId)),
 		)
 		.where(inArray(articles.id, articleIds));
+}
+
+/** Lightweight metadata lookup for conditional ETag (304) validation without reading HTML/media blobs. */
+export async function findArticleEtagMetaForUser(db: Database, userId: string, articleId: string) {
+	const [row] = await db
+		.select({
+			id: articles.id,
+			hash: articles.hash,
+			contentVersion: articles.contentVersion,
+			isRead: sql<boolean>`${articleReads.userId} IS NOT NULL`,
+			isSaved: sql<boolean>`${articleSaves.userId} IS NOT NULL`,
+			readRevision: sql<number>`coalesce(${articleUserStates.readRevision}, 0)`,
+			savedRevision: sql<number>`coalesce(${articleUserStates.savedRevision}, 0)`,
+		})
+		.from(articles)
+		.innerJoin(feeds, and(eq(sql`+${articles.feedId}`, feeds.id), eq(feeds.userId, userId)))
+		.leftJoin(
+			articleReads,
+			and(eq(articleReads.articleId, articles.id), eq(articleReads.userId, userId)),
+		)
+		.leftJoin(
+			articleSaves,
+			and(eq(articleSaves.articleId, articles.id), eq(articleSaves.userId, userId)),
+		)
+		.leftJoin(
+			articleUserStates,
+			and(eq(articleUserStates.articleId, articles.id), eq(articleUserStates.userId, userId)),
+		)
+		.where(eq(articles.id, articleId))
+		.limit(1);
+
+	return row ?? null;
 }
 
 export async function findArticleDetailForUser(db: Database, userId: string, articleId: string) {
@@ -68,7 +100,7 @@ export async function findArticleDetailForUser(db: Database, userId: string, art
 			savedRevision: sql<number>`coalesce(${articleUserStates.savedRevision}, 0)`,
 		})
 		.from(articles)
-		.innerJoin(feeds, and(eq(articles.feedId, feeds.id), eq(feeds.userId, userId)))
+		.innerJoin(feeds, and(eq(sql`+${articles.feedId}`, feeds.id), eq(feeds.userId, userId)))
 		.leftJoin(
 			articleReads,
 			and(eq(articleReads.articleId, articles.id), eq(articleReads.userId, userId)),
@@ -135,7 +167,7 @@ export async function findArticleDetailsForUser(
 			savedRevision: sql<number>`coalesce(${articleUserStates.savedRevision}, 0)`,
 		})
 		.from(articles)
-		.innerJoin(feeds, and(eq(articles.feedId, feeds.id), eq(feeds.userId, userId)))
+		.innerJoin(feeds, and(eq(sql`+${articles.feedId}`, feeds.id), eq(feeds.userId, userId)))
 		.leftJoin(
 			articleReads,
 			and(eq(articleReads.articleId, articles.id), eq(articleReads.userId, userId)),

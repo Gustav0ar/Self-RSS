@@ -44,9 +44,9 @@ export class ArticleRepository {
 		private rawDb?: BunDatabase,
 	) {}
 
-	async findByFeeds(
+	private selectArticleListPage(
 		userId: string,
-		feedIds: string[],
+		conditions: SQL[],
 		options: {
 			limit: number;
 			cursor?: string;
@@ -54,14 +54,9 @@ export class ArticleRepository {
 			unreadOnly?: boolean;
 			savedOnly?: boolean;
 		},
+		useSortIndex: boolean,
 	) {
-		if (feedIds.length === 0) {
-			return [];
-		}
-
-		const conditions: SQL[] = [inArray(articles.feedId, feedIds)];
 		const sortTimestamp = sql`coalesce(${articles.publishedAt}, ${articles.fetchedAt})`;
-		// The opaque cursor includes the last row's timestamp and supports legacy id-only cursors.
 		const decodedCursor = decodeArticleCursor(options.cursor, options.sort);
 		if (decodedCursor) {
 			conditions.push(
@@ -70,20 +65,18 @@ export class ArticleRepository {
 					: sql`(${sortTimestamp} < ${decodedCursor.seconds} OR (${sortTimestamp} = ${decodedCursor.seconds} AND ${articles.id} < ${decodedCursor.id}))`,
 			);
 		}
-
 		if (options.unreadOnly) {
 			conditions.push(sql`${articleReads.userId} IS NULL`);
 		}
-		if (options.savedOnly) {
-			conditions.push(sql`${articleSaves.userId} IS NOT NULL`);
-		}
-
 		const orderBy =
 			options.sort === 'oldest'
 				? sql`${sortTimestamp} ASC, ${articles.id} ASC`
 				: sql`${sortTimestamp} DESC, ${articles.id} DESC`;
+		const feedJoin = useSortIndex
+			? eq(sql`+${articles.feedId}`, feeds.id)
+			: eq(articles.feedId, feeds.id);
 
-		return this.db
+		const baseQuery = this.db
 			.select({
 				id: articles.id,
 				feedId: articles.feedId,
@@ -99,20 +92,30 @@ export class ArticleRepository {
 				feedTitle: feeds.title,
 				feedFaviconUrl: feeds.faviconUrl,
 				isRead: sql<boolean>`${articleReads.userId} IS NOT NULL`,
-				isSaved: sql<boolean>`${articleSaves.userId} IS NOT NULL`,
+				isSaved: options.savedOnly
+					? sql<boolean>`1`
+					: sql<boolean>`${articleSaves.userId} IS NOT NULL`,
 				readRevision: sql<number>`coalesce(${articleUserStates.readRevision}, 0)`,
 				savedRevision: sql<number>`coalesce(${articleUserStates.savedRevision}, 0)`,
 			})
 			.from(articles)
-			.innerJoin(feeds, eq(articles.feedId, feeds.id))
+			.innerJoin(feeds, feedJoin)
 			.leftJoin(
 				articleReads,
 				and(eq(articleReads.articleId, articles.id), eq(articleReads.userId, userId)),
-			)
-			.leftJoin(
-				articleSaves,
-				and(eq(articleSaves.articleId, articles.id), eq(articleSaves.userId, userId)),
-			)
+			);
+
+		const withSaves = options.savedOnly
+			? baseQuery.innerJoin(
+					articleSaves,
+					and(eq(articleSaves.articleId, articles.id), eq(articleSaves.userId, userId)),
+				)
+			: baseQuery.leftJoin(
+					articleSaves,
+					and(eq(articleSaves.articleId, articles.id), eq(articleSaves.userId, userId)),
+				);
+
+		return withSaves
 			.leftJoin(
 				articleUserStates,
 				and(eq(articleUserStates.articleId, articles.id), eq(articleUserStates.userId, userId)),
@@ -120,6 +123,28 @@ export class ArticleRepository {
 			.where(and(...conditions))
 			.orderBy(orderBy)
 			.limit(options.limit + 1);
+	}
+
+	async findByFeeds(
+		userId: string,
+		feedIds: string[],
+		options: {
+			limit: number;
+			cursor?: string;
+			sort?: string;
+			unreadOnly?: boolean;
+			savedOnly?: boolean;
+		},
+	) {
+		if (feedIds.length === 0) return [];
+		const useSortIndex = !options.savedOnly && feedIds.length > 3;
+		const feedPredicate = useSortIndex
+			? sql`+${articles.feedId} IN (${sql.join(
+					feedIds.map((id) => sql`${id}`),
+					sql`, `,
+				)})`
+			: inArray(articles.feedId, feedIds);
+		return this.selectArticleListPage(userId, [feedPredicate], options, useSortIndex);
 	}
 
 	async findByScope(
@@ -132,69 +157,8 @@ export class ArticleRepository {
 			savedOnly?: boolean;
 		},
 	) {
-		const conditions: SQL[] = scopeConditions(scope);
-		const sortTimestamp = sql`coalesce(${articles.publishedAt}, ${articles.fetchedAt})`;
-		const decodedCursor = decodeArticleCursor(options.cursor, options.sort);
-		if (decodedCursor) {
-			conditions.push(
-				options.sort === 'oldest'
-					? sql`(${sortTimestamp} > ${decodedCursor.seconds} OR (${sortTimestamp} = ${decodedCursor.seconds} AND ${articles.id} > ${decodedCursor.id}))`
-					: sql`(${sortTimestamp} < ${decodedCursor.seconds} OR (${sortTimestamp} = ${decodedCursor.seconds} AND ${articles.id} < ${decodedCursor.id}))`,
-			);
-		}
-
-		if (options.unreadOnly) {
-			conditions.push(sql`${articleReads.userId} IS NULL`);
-		}
-		if (options.savedOnly) {
-			conditions.push(sql`${articleSaves.userId} IS NOT NULL`);
-		}
-
-		const orderBy =
-			options.sort === 'oldest'
-				? sql`${sortTimestamp} ASC, ${articles.id} ASC`
-				: sql`${sortTimestamp} DESC, ${articles.id} DESC`;
-
-		return this.db
-			.select({
-				id: articles.id,
-				feedId: articles.feedId,
-				canonicalUrl: articles.canonicalUrl,
-				title: articles.title,
-				author: articles.author,
-				excerpt: articles.excerpt,
-				heroImageUrl: articles.heroImageUrl,
-				contentStatus: articles.contentStatus,
-				contentVersion: articles.contentVersion,
-				publishedAt: articles.publishedAt,
-				fetchedAt: articles.fetchedAt,
-				feedTitle: feeds.title,
-				feedFaviconUrl: feeds.faviconUrl,
-				isRead: sql<boolean>`${articleReads.userId} IS NOT NULL`,
-				isSaved: sql<boolean>`${articleSaves.userId} IS NOT NULL`,
-				readRevision: sql<number>`coalesce(${articleUserStates.readRevision}, 0)`,
-				savedRevision: sql<number>`coalesce(${articleUserStates.savedRevision}, 0)`,
-			})
-			.from(articles)
-			.innerJoin(feeds, eq(articles.feedId, feeds.id))
-			.leftJoin(
-				articleReads,
-				and(eq(articleReads.articleId, articles.id), eq(articleReads.userId, scope.userId)),
-			)
-			.leftJoin(
-				articleSaves,
-				and(eq(articleSaves.articleId, articles.id), eq(articleSaves.userId, scope.userId)),
-			)
-			.leftJoin(
-				articleUserStates,
-				and(
-					eq(articleUserStates.articleId, articles.id),
-					eq(articleUserStates.userId, scope.userId),
-				),
-			)
-			.where(and(...conditions))
-			.orderBy(orderBy)
-			.limit(options.limit + 1);
+		const useSortIndex = !scope.feedId && !options.savedOnly;
+		return this.selectArticleListPage(scope.userId, scopeConditions(scope), options, useSortIndex);
 	}
 
 	findStatesForUser(userId: string, articleIds: string[]) {
@@ -230,6 +194,13 @@ export class ArticleRepository {
 	}
 
 	async countReadByScope(scope: ArticleScope): Promise<number> {
+		if (!scope.feedId && !scope.categoryId) {
+			const result = await this.db
+				.select({ count: sql<number>`count(*)` })
+				.from(articleReads)
+				.where(eq(articleReads.userId, scope.userId));
+			return result[0]?.count ?? 0;
+		}
 		const result = await this.db
 			.select({ count: sql<number>`count(*)` })
 			.from(articleReads)
@@ -248,6 +219,9 @@ export class ArticleRepository {
 
 	findDetailForUser(userId: string, articleId: string) {
 		return articleRead.findArticleDetailForUser(this.db, userId, articleId);
+	}
+	findEtagMetaForUser(userId: string, articleId: string) {
+		return articleRead.findArticleEtagMetaForUser(this.db, userId, articleId);
 	}
 	findDetailsForUser(userId: string, articleIds: string[]) {
 		return articleRead.findArticleDetailsForUser(this.db, userId, articleIds);
@@ -449,7 +423,12 @@ export class ArticleRepository {
 	async findByFeedGuids(feedId: string, guids: string[]) {
 		if (guids.length === 0) return [];
 		return this.db
-			.select()
+			.select({
+				id: articles.id,
+				guid: articles.guid,
+				hash: articles.hash,
+				contentStatus: articles.contentStatus,
+			})
 			.from(articles)
 			.where(and(eq(articles.feedId, feedId), inArray(articles.guid, guids)));
 	}
@@ -595,25 +574,10 @@ export class ArticleRepository {
 	 * actually deleting them. This is useful for safely previewing cleanup impact.
 	 */
 	async deleteOlderThan(days: number, dryRun = false) {
-		const cutoff = sql`unixepoch('now', '-' || ${days} || ' days')`;
-
-		// First, count what would be deleted (always runs to provide logging info)
-		const candidates = await this.db
-			.select({ id: articles.id })
-			.from(articles)
-			.where(
-				and(
-					lt(articles.fetchedAt, cutoff),
-					sql`${articles.id} NOT IN (SELECT article_id FROM article_reads)`,
-					sql`${articles.id} NOT IN (SELECT article_id FROM article_saves)`,
-				),
-			);
-
 		if (dryRun) {
-			return candidates.length;
+			return this.countOlderThan(days);
 		}
-
-		// Only perform actual deletion if not in dry-run mode
+		const cutoff = sql`unixepoch('now', '-' || ${days} || ' days')`;
 		const result = await this.db
 			.delete(articles)
 			.where(

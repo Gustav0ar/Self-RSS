@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type Redis from 'ioredis';
 import { getEnv } from '../config/index.js';
 import { CacheKeys } from '../db/redis.js';
@@ -17,6 +18,7 @@ if current == 1 then
 end
 return current
 `;
+const INCREMENT_WITH_TTL_SHA = createHash('sha1').update(INCREMENT_WITH_TTL_SCRIPT).digest('hex');
 
 function getReadRateLimit(productionMaxRequests = STANDARD_READ_RATE_LIMIT_MAX) {
 	return {
@@ -35,7 +37,21 @@ export class RateLimiter {
 	constructor(private redis: Redis) {}
 
 	private async incrementWithTtl(redisKey: string, ttlMs: number): Promise<number> {
-		const result = await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, redisKey, String(ttlMs));
+		let result: unknown;
+		if (typeof this.redis.evalsha === 'function') {
+			try {
+				result = await this.redis.evalsha(INCREMENT_WITH_TTL_SHA, 1, redisKey, String(ttlMs));
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				if (message.includes('NOSCRIPT')) {
+					result = await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, redisKey, String(ttlMs));
+				} else {
+					throw err;
+				}
+			}
+		} else {
+			result = await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, redisKey, String(ttlMs));
+		}
 		if (typeof result !== 'number' && typeof result !== 'string') {
 			throw new Error('Invalid Redis rate limit counter response');
 		}

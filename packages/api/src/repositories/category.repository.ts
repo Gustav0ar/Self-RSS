@@ -12,6 +12,14 @@ export class CategoryRepository {
 		});
 	}
 
+	async countByUser(userId: string): Promise<number> {
+		const [row] = await this.db
+			.select({ count: sql<number>`count(*)` })
+			.from(categories)
+			.where(eq(categories.userId, userId));
+		return row?.count ?? 0;
+	}
+
 	async findById(id: string, userId: string) {
 		return this.db.query.categories.findFirst({
 			where: and(eq(categories.id, id), eq(categories.userId, userId)),

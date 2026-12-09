@@ -664,4 +664,140 @@ describe('SQLite migrations', () => {
 			sqlite.close();
 		}
 	});
+
+	it('upgrades from 0023 to 0024 preserving all data, rebuilding external-content FTS5, and adding performance indexes', async () => {
+		const tempDir = await mkdtemp(join(tmpdir(), 'self-feed-migration-0024-'));
+		tempDirs.push(tempDir);
+		const sqlite = new BunDatabase(join(tempDir, 'rss.db'));
+		sqlite.exec('PRAGMA foreign_keys = ON;');
+
+		try {
+			const journal = JSON.parse(
+				readFileSync(join(migrationsFolder, 'meta/_journal.json'), 'utf8'),
+			) as { entries: { idx: number; tag: string; when: number }[] };
+			const through0023 = journal.entries.filter((entry) => entry.idx <= 23);
+			for (const entry of through0023) {
+				applySqlFile(sqlite, `${entry.tag}.sql`);
+			}
+			const metaByWhen = new Map(
+				readMigrationFiles({ migrationsFolder }).map((m) => [m.folderMillis, m]),
+			);
+			sqlite.exec(`
+				CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+					id SERIAL PRIMARY KEY,
+					hash text NOT NULL,
+					created_at numeric
+				);
+			`);
+			const lastEntry = through0023[through0023.length - 1]!;
+			sqlite
+				.query('INSERT INTO "__drizzle_migrations" ("id", "hash", "created_at") VALUES (?, ?, ?)')
+				.run(23, metaByWhen.get(lastEntry.when)!.hash, lastEntry.when);
+
+			const now = 1_796_000_000;
+			sqlite
+				.query(
+					`INSERT INTO users (id, email, password_hash, role, is_active, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run('user-24', 'upgrade@example.com', 'hash', 'user', 1, now, now);
+			sqlite
+				.query(
+					`INSERT INTO categories (id, user_id, parent_category_id, name, slug, sort_order, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run('cat-24', 'user-24', null, 'Tech', 'tech', 0, now, now);
+			sqlite
+				.query(
+					`INSERT INTO feeds (id, user_id, category_id, title, feed_url, polling_interval_minutes, next_sync_at, sync_status, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					'feed-24',
+					'user-24',
+					'cat-24',
+					'Feed 24',
+					'https://f24.example/rss',
+					60,
+					now,
+					'idle',
+					now,
+					now,
+				);
+			sqlite
+				.query(
+					`INSERT INTO articles (id, feed_id, guid, title, content_text, fetched_at, hash)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					'art-with-text',
+					'feed-24',
+					'g1',
+					'Quantum Compiler Notes',
+					'Detailed prefixsearch body',
+					now,
+					'h1',
+				);
+			sqlite
+				.query(
+					`INSERT INTO articles (id, feed_id, guid, title, content_text, fetched_at, hash)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run('art-null-text', 'feed-24', 'g2', 'Title Only Null Body', null, now, 'h2');
+
+			const db = drizzle(sqlite, { schema });
+			applyMigrations(db, { migrationsFolder });
+
+			// Verify data preservation
+			expect(countRows(sqlite, 'users')).toBe(1);
+			expect(countRows(sqlite, 'feeds')).toBe(1);
+			expect(countRows(sqlite, 'articles')).toBe(2);
+
+			// Verify external-content FTS5 search & integrity across existing, updated, and deleted rows
+			const hits = sqlite
+				.query<{ id: string }, [string]>(
+					`SELECT a.id FROM articles_fts fts INNER JOIN articles a ON a.rowid = fts.rowid WHERE articles_fts MATCH ?`,
+				)
+				.all('"prefix"*');
+			expect(hits.map((r) => r.id)).toEqual(['art-with-text']);
+
+			sqlite
+				.query('UPDATE articles SET title = ?, content_text = ? WHERE id = ?')
+				.run('Updated Null Body Title', 'Now has searchable content', 'art-null-text');
+			const updatedHits = sqlite
+				.query<{ id: string }, [string]>(
+					`SELECT a.id FROM articles_fts fts INNER JOIN articles a ON a.rowid = fts.rowid WHERE articles_fts MATCH ?`,
+				)
+				.all('"searchable"*');
+			expect(updatedHits.map((r) => r.id)).toEqual(['art-null-text']);
+
+			sqlite.query('DELETE FROM articles WHERE id = ?').run('art-with-text');
+			expect(() =>
+				sqlite.exec(`INSERT INTO articles_fts(articles_fts) VALUES('integrity-check');`),
+			).not.toThrow();
+
+			// Verify performance indexes exist
+			const indexNames = new Set(
+				sqlite
+					.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type = 'index'`)
+					.all()
+					.map((r) => r.name),
+			);
+			for (const expectedIndex of [
+				'sync_runs_feed_started_idx',
+				'article_state_mutations_created_idx',
+				'user_metrics_daily_date_idx',
+				'auth_sessions_revoked_idx',
+				'articles_enrichment_queue_v2_idx',
+				'article_media_article_pos_idx',
+				'feed_fetch_snapshots_pending_raw_idx',
+				'feed_fetch_jobs_status_updated_idx',
+				'feed_snapshot_deliveries_status_updated_idx',
+			]) {
+				expect(indexNames.has(expectedIndex)).toBe(true);
+			}
+		} finally {
+			sqlite.close();
+		}
+	});
 });

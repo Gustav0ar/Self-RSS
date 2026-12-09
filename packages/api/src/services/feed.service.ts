@@ -1,5 +1,6 @@
 import type Redis from 'ioredis';
 import RSSParser from 'rss-parser';
+import { CacheKeys } from '../db/redis.js';
 import { AppError } from '../middleware/errors.js';
 import type { ArticleRepository } from '../repositories/article.repository.js';
 import type { CategoryRepository } from '../repositories/category.repository.js';
@@ -17,6 +18,7 @@ import {
 	readPrefetchedFeed,
 } from './feed-fetch-guard.js';
 import { getSyncErrorDetails } from './feed-sync-errors.js';
+import { getUnreadCountByFeedCached } from './unread-count-cache.js';
 
 interface FeedMetadata {
 	title: string;
@@ -85,12 +87,15 @@ export class FeedService {
 		}
 
 		const feeds = await this.feedRepo.findByCategory(userId, categoryId);
-		return this.serializeFeedsWithCounts(userId, feeds);
+		return this.serializeFeedsWithCounts(userId, feeds, false);
 	}
 
 	async create(userId: string, data: { categoryId: string; feedUrl: string; title?: string }) {
 		if (this.pipelineMode === 'v2' && this.durableFacade) {
 			const pending = await this.durableFacade.createPendingFeed(userId, data);
+			if (this.redis && typeof this.redis.del === 'function') {
+				void this.redis.del(CacheKeys.unreadCount(userId)).catch(() => undefined);
+			}
 			return Object.assign(pending.feed, {
 				ingestionRequestId: pending.requestId,
 				ingestionJobId: pending.jobId,
@@ -113,7 +118,7 @@ export class FeedService {
 			throw AppError.badRequest('Could not determine feed title');
 		}
 
-		return this.feedRepo.create({
+		const created = await this.feedRepo.create({
 			userId,
 			categoryId: data.categoryId,
 			title: resolvedTitle,
@@ -122,6 +127,10 @@ export class FeedService {
 			faviconUrl: metadata.faviconUrl,
 			description: metadata.description,
 		});
+		if (this.redis && typeof this.redis.del === 'function') {
+			void this.redis.del(CacheKeys.unreadCount(userId)).catch(() => undefined);
+		}
+		return created;
 	}
 
 	async createWithCounts(
@@ -246,7 +255,11 @@ export class FeedService {
 		const feed = await this.feedRepo.findById(feedId, userId);
 		if (!feed) throw AppError.notFound('Feed not found');
 
-		return this.feedRepo.delete(feedId, userId);
+		const deleted = await this.feedRepo.delete(feedId, userId);
+		if (this.redis && typeof this.redis.del === 'function') {
+			void this.redis.del(CacheKeys.unreadCount(userId)).catch(() => undefined);
+		}
+		return deleted;
 	}
 
 	async normalizeFeedUrl(feedUrl: string) {
@@ -258,18 +271,26 @@ export class FeedService {
 	private async serializeFeedsWithCounts(
 		userId: string,
 		feeds: Awaited<ReturnType<FeedRepository['findAllByUser']>>,
+		isFullUserScope = true,
 	) {
-		const unreadCountByFeedId = await this.articleRepo.unreadCountByFeed(
+		const unreadPromise = getUnreadCountByFeedCached(
+			this.articleRepo,
+			this.redis,
 			userId,
 			feeds.map((feed) => feed.id),
+			isFullUserScope,
 		);
 
 		if (this.pipelineMode === 'v2' && this.durableFacade) {
-			const rows = await this.durableFacade.lifecyclesForFeeds(userId, feeds);
+			const [unreadCountByFeedId, rows] = await Promise.all([
+				unreadPromise,
+				this.durableFacade.lifecyclesForFeeds(userId, feeds),
+			]);
 			return rows.map(({ feed, lifecycle }) =>
 				this.serializeFeed(feed, unreadCountByFeedId.get(feed.id) ?? 0, lifecycle),
 			);
 		}
+		const unreadCountByFeedId = await unreadPromise;
 		return feeds.map((feed) =>
 			this.serializeFeed(feed, unreadCountByFeedId.get(feed.id) ?? 0, undefined),
 		);

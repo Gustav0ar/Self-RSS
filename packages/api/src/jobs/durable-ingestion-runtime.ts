@@ -1,5 +1,6 @@
 import { articleUpdatedEventSchema } from '@self-feed/shared';
 import type { AppDeps } from '../config/deps.js';
+import { CacheKeys } from '../db/redis.js';
 import { DurableFeedScheduler } from '../services/durable-feed-scheduler.js';
 import { DurableFeedWorker } from '../services/durable-feed-worker.js';
 import type { DurableLoopName } from '../services/durable-ingestion-ops.types.js';
@@ -19,45 +20,64 @@ export function selectFeedPipelineWorkers(mode: 'legacy' | 'v2') {
 export function createDurableDeliveryWorker(deps: AppDeps) {
 	return new FeedSnapshotDeliveryService(deps.repos.feedIngestion, deps.repos.article, {
 		afterCommit: async ({ feedId, userId, insertedArticleIds, updatedArticles }) => {
-			await deps.services.articleCache.invalidateCache(userId, {
-				updatedArticleIds: updatedArticles.map((article) => article.id),
-			});
-			const updatedAt = new Date().toISOString();
-			await deps.services.realtime.publishEvent(userId, {
-				type: 'feed.health.updated',
-				eventId: crypto.randomUUID(),
-				feedId,
-				severity: 'healthy',
-				syncStatus: 'idle',
-				lastSyncedAt: updatedAt,
-				lastSyncError: null,
-				lastSyncErrorAt: null,
-				updatedAt,
-			});
-			for (const { id: articleId, contentVersion, contentStatus } of updatedArticles) {
-				await deps.services.realtime.publishEvent(
-					userId,
-					articleUpdatedEventSchema.parse({
-						type: 'article.updated',
-						eventId: crypto.randomUUID(),
-						feedId,
-						updatedAt,
-						articleId,
-						contentVersion,
-						contentStatus,
+			const hasChanges = insertedArticleIds.length > 0 || updatedArticles.length > 0;
+			const invalidations: Promise<unknown>[] = [];
+			if (hasChanges) {
+				invalidations.push(
+					deps.services.articleCache.invalidateCache(userId, {
+						updatedArticleIds: updatedArticles.map((article) => article.id),
 					}),
 				);
 			}
 			if (insertedArticleIds.length > 0) {
-				await deps.services.realtime.publishEvent(userId, {
-					type: 'articles.new',
+				invalidations.push(deps.redis.del(CacheKeys.unreadCount(userId)).catch(() => undefined));
+			}
+			if (invalidations.length > 0) {
+				await Promise.all(invalidations);
+			}
+			const updatedAt = new Date().toISOString();
+			const publishes: Promise<unknown>[] = [
+				deps.services.realtime.publishEvent(userId, {
+					type: 'feed.health.updated',
 					eventId: crypto.randomUUID(),
 					feedId,
-					articleIds: insertedArticleIds,
-					count: insertedArticleIds.length,
+					severity: 'healthy',
+					syncStatus: 'idle',
+					lastSyncedAt: updatedAt,
+					lastSyncError: null,
+					lastSyncErrorAt: null,
 					updatedAt,
-				});
+				}),
+			];
+			for (const { id: articleId, contentVersion, contentStatus } of updatedArticles) {
+				publishes.push(
+					deps.services.realtime.publishEvent(
+						userId,
+						articleUpdatedEventSchema.parse({
+							type: 'article.updated',
+							eventId: crypto.randomUUID(),
+							feedId,
+							updatedAt,
+							articleId,
+							contentVersion,
+							contentStatus,
+						}),
+					),
+				);
 			}
+			if (insertedArticleIds.length > 0) {
+				publishes.push(
+					deps.services.realtime.publishEvent(userId, {
+						type: 'articles.new',
+						eventId: crypto.randomUUID(),
+						feedId,
+						articleIds: insertedArticleIds,
+						count: insertedArticleIds.length,
+						updatedAt,
+					}),
+				);
+			}
+			await Promise.all(publishes);
 		},
 	});
 }

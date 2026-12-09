@@ -97,6 +97,16 @@ export class AuthSessionRepository {
 		});
 	}
 
+	/** Lightweight ownership projection for per-request access token validation. */
+	async findActiveOwnerById(id: string) {
+		const [row] = await this.db
+			.select({ id: authSessions.id, userId: authSessions.userId })
+			.from(authSessions)
+			.where(this.activeWhere(id))
+			.limit(1);
+		return row;
+	}
+
 	async listActiveByUserId(userId: string) {
 		return this.db
 			.select()

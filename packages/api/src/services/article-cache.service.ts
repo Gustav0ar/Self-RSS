@@ -18,8 +18,23 @@ const logger = createLogger();
 
 // Warming lock TTL - prevents duplicate warming within this window
 const WARMING_LOCK_TTL = 30; // seconds
+const ACTIVITY_TRACK_THROTTLE_MS = 30_000;
+const ACTIVE_USERS_ZSET_KEY = 'users:lastseen';
+const scopedCacheSetKey = (userId: string) => `articles:list:scopes:${userId}`;
+
+function isSortedLatestDesc(articles: readonly { displayedAt: string; id: string }[]): boolean {
+	for (let i = 1; i < articles.length; i += 1) {
+		const prev = articles[i - 1]!;
+		const cur = articles[i]!;
+		if (prev.displayedAt < cur.displayedAt) return false;
+		if (prev.displayedAt === cur.displayedAt && prev.id < cur.id) return false;
+	}
+	return true;
+}
 
 export class ArticleCacheService {
+	private readonly lastTrackedAt = new Map<string, number>();
+
 	constructor(
 		private articleRepo: ArticleRepository,
 		private feedRepo: FeedRepository,
@@ -64,7 +79,16 @@ export class ArticleCacheService {
 		}
 
 		const metricType = cacheMetricType(options);
-		const cached = await this.redis.get(cacheKey);
+		const genKey = CacheKeys.articleCacheGeneration(userId);
+		let cached: string | null;
+		let genStr: string | null | undefined;
+		if (typeof this.redis.mget === 'function') {
+			const values = await this.redis.mget(cacheKey, genKey);
+			cached = values[0] ?? null;
+			genStr = values[1] ?? null;
+		} else {
+			cached = await this.redis.get(cacheKey);
+		}
 		if (!cached) {
 			this.cacheMetrics?.recordCacheMiss(metricType);
 			return null;
@@ -74,7 +98,12 @@ export class ArticleCacheService {
 			const data: CachedArticleList = JSON.parse(cached);
 
 			// Check generation - if it doesn't match, cache was invalidated during read
-			const currentGeneration = await this.getGeneration(userId);
+			const currentGeneration =
+				genStr !== undefined
+					? genStr
+						? Number.parseInt(genStr, 10)
+						: 0
+					: await this.getGeneration(userId);
 			if (data.meta.generation !== currentGeneration) {
 				logger.debug('Cache generation mismatch, treating as miss', {
 					userId,
@@ -85,25 +114,25 @@ export class ArticleCacheService {
 				return null;
 			}
 
-			// Caches written before saved articles shipped have no isSaved field.
-			// Normalize them during the short rollout window instead of leaking an
-			// invalid shared-contract shape to clients.
-			const filtered = data.articles
-				.map((article) => ({
-					...article,
-					isSaved: Boolean(article.isSaved),
-				}))
-				.sort((a, b) => {
-					const timeDelta = new Date(b.displayedAt).getTime() - new Date(a.displayedAt).getTime();
-					return timeDelta || b.id.localeCompare(a.id);
-				});
+			// Fast path: warmed lists are already sorted descending by (displayedAt, id).
+			// Only sort if an older or hand-crafted payload is out of order, and normalize
+			// only the requested page slice instead of cloning all 100 entries.
+			const ordered = isSortedLatestDesc(data.articles)
+				? data.articles
+				: [...data.articles].sort((a, b) => {
+						const timeDelta = Date.parse(b.displayedAt) - Date.parse(a.displayedAt);
+						return timeDelta || b.id.localeCompare(a.id);
+					});
 
 			// Apply limit + cursor
 			const cursorIndex = options.limit > 0 ? options.limit : 20;
-			const result = filtered.slice(0, cursorIndex + 1);
 			const hasMore =
-				result.length > cursorIndex || (cursorIndex >= filtered.length && data.hasMore);
-			const items = result.slice(0, cursorIndex);
+				ordered.length > cursorIndex || (cursorIndex >= ordered.length && data.hasMore);
+			const items = ordered
+				.slice(0, cursorIndex)
+				.map((article) =>
+					typeof article.isSaved === 'boolean' ? article : { ...article, isSaved: false },
+				);
 
 			this.cacheMetrics?.recordCacheHit(metricType);
 			return {
@@ -190,7 +219,7 @@ export class ArticleCacheService {
 				if (!(await this.isGenerationCurrent(userId, generation))) {
 					return;
 				}
-				await this.redis.setex(cacheKey, CacheTTL.articleList, JSON.stringify(empty));
+				await this.writeScopedCache(userId, cacheKey, empty);
 				return;
 			}
 
@@ -289,7 +318,7 @@ export class ArticleCacheService {
 			if (!(await this.isGenerationCurrent(userId, generation))) {
 				return;
 			}
-			await Promise.all([this.redis.setex(cacheKey, CacheTTL.articleList, JSON.stringify(cached))]);
+			await this.writeScopedCache(userId, cacheKey, cached);
 		} catch (err) {
 			logger.error('Failed to populate feed cache', {
 				userId,
@@ -331,7 +360,7 @@ export class ArticleCacheService {
 				if (!(await this.isGenerationCurrent(userId, generation))) {
 					return;
 				}
-				await this.redis.setex(cacheKey, CacheTTL.articleList, JSON.stringify(empty));
+				await this.writeScopedCache(userId, cacheKey, empty);
 				return;
 			}
 
@@ -358,7 +387,7 @@ export class ArticleCacheService {
 			if (!(await this.isGenerationCurrent(userId, generation))) {
 				return;
 			}
-			await Promise.all([this.redis.setex(cacheKey, CacheTTL.articleList, JSON.stringify(cached))]);
+			await this.writeScopedCache(userId, cacheKey, cached);
 		} catch (err) {
 			logger.error('Failed to populate category cache', {
 				userId,
@@ -393,15 +422,39 @@ export class ArticleCacheService {
 		);
 		if (options.cleanupScoped === false) return;
 
-		// Delete all feed/category scoped caches for this user. Use SCAN,
-		// not KEYS, so a large keyspace does not block Redis. The pattern
-		// excludes the generation and warming keys (which are managed
-		// elsewhere) by requiring the segment after the user id.
+		// Use per-user scope index set when available to avoid O(DBSIZE) full-keyspace SCAN.
+		if (typeof this.redis.smembers === 'function') {
+			const scopesKey = scopedCacheSetKey(userId);
+			const keys = await this.redis.smembers(scopesKey);
+			if (keys.length > 0) {
+				await this.redis.del(scopesKey, ...keys);
+			}
+			return;
+		}
+
 		const pattern = `articles:list:${userId}:*`;
 		const keys = await scanKeys(this.redis, pattern);
 		if (keys.length > 0) {
 			await this.redis.del(...keys);
 		}
+	}
+
+	private async writeScopedCache(
+		userId: string,
+		cacheKey: string,
+		payload: CachedArticleList,
+	): Promise<void> {
+		const serialized = JSON.stringify(payload);
+		if (typeof this.redis.pipeline === 'function') {
+			const scopesKey = scopedCacheSetKey(userId);
+			const pipe = this.redis.pipeline();
+			pipe.setex(cacheKey, CacheTTL.articleList, serialized);
+			pipe.sadd(scopesKey, cacheKey);
+			pipe.expire(scopesKey, CacheTTL.articleList * 2);
+			await pipe.exec();
+			return;
+		}
+		await this.redis.setex(cacheKey, CacheTTL.articleList, serialized);
 	}
 
 	/**
@@ -417,8 +470,21 @@ export class ArticleCacheService {
 	 * Track user activity for priority warming
 	 */
 	async trackUserActivity(userId: string): Promise<void> {
+		const now = Date.now();
+		if (typeof this.redis.zadd === 'function') {
+			const last = this.lastTrackedAt.get(userId);
+			if (last !== undefined && now - last < ACTIVITY_TRACK_THROTTLE_MS) {
+				return;
+			}
+			this.lastTrackedAt.set(userId, now);
+			if (this.lastTrackedAt.size > 2000) {
+				this.lastTrackedAt.clear();
+			}
+			await this.redis.zadd(ACTIVE_USERS_ZSET_KEY, now, userId);
+			return;
+		}
 		const key = CacheKeys.userLastSeen(userId);
-		await this.redis.setex(key, 60 * 60 * 24, new Date().toISOString()); // 24h TTL
+		await this.redis.setex(key, 60 * 60 * 24, new Date(now).toISOString()); // 24h TTL
 	}
 
 	/**
@@ -431,6 +497,17 @@ export class ArticleCacheService {
 		if (limit <= 0) return [];
 
 		const threshold = Date.now() - withinMinutes * 60 * 1000;
+		if (typeof this.redis.zrevrangebyscore === 'function') {
+			const ids = await this.redis.zrevrangebyscore(
+				ACTIVE_USERS_ZSET_KEY,
+				'+inf',
+				threshold,
+				'LIMIT',
+				0,
+				limit,
+			);
+			return ids;
+		}
 		const pattern = `user:lastseen:*`;
 		const results: string[] = [];
 		const seenUserIds = new Set<string>();

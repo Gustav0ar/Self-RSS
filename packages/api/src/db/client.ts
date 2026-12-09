@@ -30,6 +30,13 @@ export function getDb(databaseUrl?: string) {
 	if (normalizedPath !== ':memory:') {
 		sqliteClient.exec('PRAGMA mmap_size = 268435456;');
 	}
+	// Populate SQLite planner statistics on connect so indexed joins and IN(...) lookups
+	// pick primary-key plans immediately instead of scanning full user tables.
+	try {
+		sqliteClient.exec('PRAGMA optimize = 0x10002;');
+	} catch {
+		// Ignore on older SQLite builds that reject extended optimize flags.
+	}
 
 	dbInstance = drizzle(sqliteClient, { schema });
 	return dbInstance;
@@ -41,6 +48,11 @@ export function getRawDb(): BunDatabase | null {
 
 export async function closeDb() {
 	if (sqliteClient) {
+		try {
+			sqliteClient.exec('PRAGMA optimize;');
+		} catch {
+			// Ignore if database is already closing or read-only.
+		}
 		sqliteClient.close();
 		sqliteClient = null;
 		dbInstance = null;

@@ -175,22 +175,30 @@ export function setArticleSavedState(
 export function markArticlesRead(db: Database, userId: string, feedIds: string[]): number {
 	if (feedIds.length === 0) return 0;
 	return db.transaction((tx) => {
-		// Both statements select the same unread rows under the transaction's write lock.
-		const unreadArticles = sql`SELECT a.id FROM articles a
-			WHERE a.feed_id IN (SELECT value FROM json_each(${JSON.stringify(feedIds)}))
-			  AND NOT EXISTS (SELECT 1 FROM article_reads r
-			                  WHERE r.user_id = ${userId} AND r.article_id = a.id)`;
+		// Materialize unread article ids once under the write lock so both inserts
+		// avoid scanning the anti-join twice on large unread backlogs.
+		const unreadIds = tx
+			.all<{ id: string }>(sql`
+				SELECT a.id FROM articles a
+				WHERE a.feed_id IN (SELECT value FROM json_each(${JSON.stringify(feedIds)}))
+				  AND NOT EXISTS (SELECT 1 FROM article_reads r
+				                  WHERE r.user_id = ${userId} AND r.article_id = a.id)
+			`)
+			.map((row) => row.id);
+		if (unreadIds.length === 0) return 0;
+
+		const encodedIds = JSON.stringify(unreadIds);
 		tx.run(sql`
 			INSERT INTO article_user_states (user_id, article_id, read_revision, updated_at)
-			SELECT ${userId}, id, 1, unixepoch() FROM (${unreadArticles}) WHERE true
+			SELECT ${userId}, value, 1, unixepoch() FROM json_each(${encodedIds}) WHERE true
 			ON CONFLICT(user_id, article_id) DO UPDATE SET
 				read_revision = read_revision + 1, updated_at = excluded.updated_at
 		`);
 		tx.run(sql`
 			INSERT INTO article_reads (user_id, article_id, source, read_at)
-			SELECT ${userId}, id, 'mark_all', unixepoch() FROM (${unreadArticles})
+			SELECT ${userId}, value, 'mark_all', unixepoch() FROM json_each(${encodedIds})
 		`);
-		return tx.values<[number]>(sql`SELECT changes()`)[0]![0];
+		return unreadIds.length;
 	});
 }
 

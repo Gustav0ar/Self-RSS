@@ -12,6 +12,14 @@ export class FeedRepository {
 		});
 	}
 
+	async countByUser(userId: string): Promise<number> {
+		const [row] = await this.db
+			.select({ count: sql<number>`count(*)` })
+			.from(feeds)
+			.where(eq(feeds.userId, userId));
+		return row?.count ?? 0;
+	}
+
 	async findByCategory(userId: string, categoryId: string) {
 		const categoryRows = this.db.all<{ id: string }>(sql`
 			WITH RECURSIVE category_scope(id) AS (

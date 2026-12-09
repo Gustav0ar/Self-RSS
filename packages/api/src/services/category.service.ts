@@ -1,8 +1,10 @@
+import type Redis from 'ioredis';
 import { AppError } from '../middleware/errors.js';
 import type { ArticleRepository } from '../repositories/article.repository.js';
 import type { CategoryRepository } from '../repositories/category.repository.js';
 import type { FeedRepository } from '../repositories/feed.repository.js';
 import { uniqueCategorySlug } from '../utils/category-slug.js';
+import { getUnreadCountByFeedCached } from './unread-count-cache.js';
 
 type CategoryRow = Awaited<ReturnType<CategoryRepository['findAllByUser']>>[number];
 type FeedRow = Awaited<ReturnType<FeedRepository['findAllByUser']>>[number];
@@ -22,20 +24,23 @@ export class CategoryService {
 		private categoryRepo: CategoryRepository,
 		private feedRepo: FeedRepository,
 		private articleRepo: ArticleRepository,
+		private redis?: Redis,
 	) {}
 
 	async getTree(userId: string) {
-		// Fetch categories and feeds in parallel, then issue the unread-count
-		// query as soon as the feed ids are known. This removes the serial
-		// chain that previously dominated the category tree endpoint.
+		// Fetch categories and feeds in parallel, then resolve unread counts
+		// (using the invalidated Redis snapshot when available).
 		const [cats, allFeeds] = await Promise.all([
 			this.categoryRepo.findAllByUser(userId),
 			this.feedRepo.findAllByUser(userId),
 		]);
 
-		const unreadCountByFeedId = await this.articleRepo.unreadCountByFeed(
+		const unreadCountByFeedId = await getUnreadCountByFeedCached(
+			this.articleRepo,
+			this.redis,
 			userId,
 			allFeeds.map((f) => f.id),
+			true,
 		);
 
 		const feedsByCategory = new Map<string, typeof allFeeds>();

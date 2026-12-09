@@ -1,0 +1,238 @@
+{
+	"suite": "api",
+	"label": "optimized",
+	"gitSha": "d0affbb8",
+	"timestamp": "2026-12-09T17:45:06.744Z",
+	"environment": {
+		"bun": "1.3.14",
+		"articles": 10000,
+		"feeds": 75,
+		"syncRuns": 4000,
+		"redisBackgroundKeys": 3000
+	},
+	"metrics": [
+		{
+			"name": "http.articles.list.miss",
+			"unit": "ms",
+			"median": 0.803,
+			"p95": 1.983,
+			"mean": 0.918,
+			"min": 0.675,
+			"max": 2.323,
+			"samples": 25
+		},
+		{
+			"name": "http.articles.list.hit",
+			"unit": "ms",
+			"median": 0.69,
+			"p95": 1.019,
+			"mean": 0.79,
+			"min": 0.588,
+			"max": 2.277,
+			"samples": 40
+		},
+		{
+			"name": "http.articles.list.saved",
+			"unit": "ms",
+			"median": 1.044,
+			"p95": 2.256,
+			"mean": 1.206,
+			"min": 0.948,
+			"max": 2.95,
+			"samples": 25
+		},
+		{
+			"name": "http.articles.list.category",
+			"unit": "ms",
+			"median": 0.866,
+			"p95": 2.325,
+			"mean": 0.982,
+			"min": 0.804,
+			"max": 2.333,
+			"samples": 25
+		},
+		{
+			"name": "http.articles.detail.304",
+			"unit": "ms",
+			"median": 0.38,
+			"p95": 0.563,
+			"mean": 0.429,
+			"min": 0.321,
+			"max": 1.807,
+			"samples": 40
+		},
+		{
+			"name": "http.articles.details.batch20",
+			"unit": "ms",
+			"median": 1.217,
+			"p95": 2.566,
+			"mean": 1.333,
+			"min": 1.052,
+			"max": 2.94,
+			"samples": 25
+		},
+		{
+			"name": "http.articles.details.wireBytes",
+			"unit": "bytes",
+			"median": 5528,
+			"p95": 5528,
+			"mean": 5528,
+			"min": 5528,
+			"max": 5528,
+			"samples": 1,
+			"meta": {
+				"contentEncoding": "gzip"
+			}
+		},
+		{
+			"name": "http.articles.states.batch100",
+			"unit": "ms",
+			"median": 0.769,
+			"p95": 2.085,
+			"mean": 0.877,
+			"min": 0.697,
+			"max": 2.508,
+			"samples": 30
+		},
+		{
+			"name": "http.categories.list",
+			"unit": "ms",
+			"median": 0.939,
+			"p95": 2.392,
+			"mean": 1.082,
+			"min": 0.829,
+			"max": 2.546,
+			"samples": 30
+		},
+		{
+			"name": "http.feeds.list",
+			"unit": "ms",
+			"median": 1.528,
+			"p95": 3.037,
+			"mean": 1.711,
+			"min": 1.371,
+			"max": 3.414,
+			"samples": 30
+		},
+		{
+			"name": "http.search.prefix",
+			"unit": "ms",
+			"median": 14.56,
+			"p95": 16.226,
+			"mean": 14.731,
+			"min": 13.036,
+			"max": 16.935,
+			"samples": 25
+		},
+		{
+			"name": "http.articles.markRead",
+			"unit": "ms",
+			"median": 0.652,
+			"p95": 0.881,
+			"mean": 0.707,
+			"min": 0.507,
+			"max": 2.238,
+			"samples": 30
+		},
+		{
+			"name": "http.articles.markAllRead",
+			"unit": "ms",
+			"median": 0.981,
+			"p95": 5.57,
+			"mean": 1.497,
+			"min": 0.889,
+			"max": 5.57,
+			"samples": 15
+		},
+		{
+			"name": "http.stats",
+			"unit": "ms",
+			"median": 0.845,
+			"p95": 1.249,
+			"mean": 0.932,
+			"min": 0.754,
+			"max": 2.284,
+			"samples": 25
+		},
+		{
+			"name": "http.feeds.syncRuns",
+			"unit": "ms",
+			"median": 0.524,
+			"p95": 0.801,
+			"mean": 0.596,
+			"min": 0.469,
+			"max": 1.915,
+			"samples": 30
+		},
+		{
+			"name": "http.analytics.batch30",
+			"unit": "ms",
+			"median": 0.572,
+			"p95": 1.984,
+			"mean": 0.677,
+			"min": 0.471,
+			"max": 1.984,
+			"samples": 15
+		},
+		{
+			"name": "http.health.ready",
+			"unit": "ms",
+			"median": 0.19,
+			"p95": 0.235,
+			"mean": 0.199,
+			"min": 0.175,
+			"max": 0.261,
+			"samples": 25
+		},
+		{
+			"name": "http.preferences.get",
+			"unit": "ms",
+			"median": 0.28,
+			"p95": 0.414,
+			"mean": 0.33,
+			"min": 0.236,
+			"max": 1.848,
+			"samples": 50
+		},
+		{
+			"name": "subsystem.feedParseAndSanitize50",
+			"unit": "ms",
+			"median": 32.443,
+			"p95": 40.095,
+			"mean": 34.035,
+			"min": 28.346,
+			"max": 40.095,
+			"samples": 10
+		},
+		{
+			"name": "subsystem.cacheInvalidateAndActiveUsers",
+			"unit": "ms",
+			"median": 0.052,
+			"p95": 0.229,
+			"mean": 0.065,
+			"min": 0.049,
+			"max": 0.229,
+			"samples": 15
+		},
+		{
+			"name": "subsystem.opmlImport80",
+			"unit": "ms",
+			"median": 28.756,
+			"p95": 31.18,
+			"mean": 28.432,
+			"min": 25.955,
+			"max": 31.18,
+			"samples": 5
+		},
+		{
+			"name": "subsystem.ftsDeleteFeed200",
+			"unit": "ms",
+			"median": 40.911,
+			"p95": 41.221,
+			"mean": 40.719,
+			"min": 39.459,
+			"max": 41.221,
+			"samples": 5
+		}
+	]
+}
