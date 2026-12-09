@@ -94,6 +94,17 @@ function enrichArticle(articleId: string) {
 
 const MAX_PRELOADED_IMAGE_URLS = 500;
 const preloadedImagesByClient = new WeakMap<QueryClient, Set<string>>();
+/** Shared across warming hooks per QueryClient so visible + next-article warmers don't double-fetch. */
+const warmingArticleIdsByClient = new WeakMap<QueryClient, Set<string>>();
+
+function getWarmingArticleIds(qc: QueryClient): Set<string> {
+	let set = warmingArticleIdsByClient.get(qc);
+	if (!set) {
+		set = new Set();
+		warmingArticleIdsByClient.set(qc, set);
+	}
+	return set;
+}
 
 function preloadImages(qc: QueryClient, urls: readonly (string | null | undefined)[]) {
 	if (typeof Image === 'undefined') return;
@@ -312,21 +323,21 @@ export function useEnrichArticle() {
 
 export function useWarmNextArticles() {
 	const qc = useQueryClient();
-	const warmingArticleIds = useRef(new Set<string>());
 
 	return useCallback(
 		(articleIds: readonly string[]) => {
+			const warmingIds = getWarmingArticleIds(qc);
 			const idsToWarm = Array.from(new Set(articleIds.filter(Boolean)))
 				.slice(0, ARTICLE_LIMITS.WARM_LIMIT)
 				.filter(
 					(id) =>
-						!warmingArticleIds.current.has(id) &&
+						!warmingIds.has(id) &&
 						!isArticleFreshInCache(qc, id, ARTICLE_LIMITS.DETAIL_WARM_STALE_MS),
 				);
 
 			if (idsToWarm.length === 0) return;
 
-			for (const id of idsToWarm) warmingArticleIds.current.add(id);
+			for (const id of idsToWarm) warmingIds.add(id);
 
 			void (async () => {
 				try {
@@ -344,7 +355,7 @@ export function useWarmNextArticles() {
 				} catch {
 					// Background warming should never surface as reader UI noise.
 				} finally {
-					for (const id of idsToWarm) warmingArticleIds.current.delete(id);
+					for (const id of idsToWarm) warmingIds.delete(id);
 				}
 			})();
 		},
@@ -372,9 +383,14 @@ export function useWarmVisibleArticles() {
 				unique.map((article) => article.heroImageUrl),
 			);
 
+			const warmingIds = getWarmingArticleIds(qc);
 			const uncachedIds = unique
 				.map((article) => article.id)
-				.filter((id) => !isArticleFreshInCache(qc, id, ARTICLE_LIMITS.DETAIL_WARM_STALE_MS));
+				.filter(
+					(id) =>
+						!warmingIds.has(id) &&
+						!isArticleFreshInCache(qc, id, ARTICLE_LIMITS.DETAIL_WARM_STALE_MS),
+				);
 			const cachedDetails = unique
 				.map((article) => qc.getQueryData<ArticleDetail>(articleQueryKey(article.id)))
 				.filter((detail): detail is ArticleDetail => detail != null);
@@ -403,6 +419,7 @@ export function useWarmVisibleArticles() {
 				return;
 			}
 
+			for (const id of uncachedIds) warmingIds.add(id);
 			void fetchArticleDetailsBatch(uncachedIds)
 				.then((fetched) => {
 					for (const detail of fetched) {
@@ -410,7 +427,10 @@ export function useWarmVisibleArticles() {
 					}
 					handleDetails([...cachedDetails, ...fetched]);
 				})
-				.catch(() => undefined);
+				.catch(() => undefined)
+				.finally(() => {
+					for (const id of uncachedIds) warmingIds.delete(id);
+				});
 		},
 		[qc],
 	);
@@ -461,8 +481,12 @@ export function useMarkRead() {
 		},
 		onSuccess: async (results, { articleId }, baseline) => {
 			const state = settledArticleState(results, articleId, 'read', baseline);
+			if (state === undefined) return;
+			const current =
+				findCachedArticleSnapshot(qc, articleId) ?? getSavedMutationSnapshot(qc, articleId);
+			if (current?.isRead === state) return;
 			if (await hasPendingArticleStateMutation(articleId, 'read')) return;
-			if (state !== undefined) reconcileArticleReadState(qc, articleId, state);
+			reconcileArticleReadState(qc, articleId, state);
 		},
 		onSettled: (_data, _error, { articleId }, baseline) => {
 			finishArticleMutation(qc, articleId, 'read', baseline);
@@ -507,8 +531,11 @@ export function useSetArticleSaved() {
 		},
 		onSuccess: async (results, { articleId }, baseline) => {
 			const state = settledArticleState(results, articleId, 'saved', baseline);
+			if (state === undefined) return;
+			const current = findCachedArticleListItem(qc, articleId);
+			if (current?.isSaved === state) return;
 			if (await hasPendingArticleStateMutation(articleId, 'saved')) return;
-			if (state !== undefined) applyArticleSavedState(qc, articleId, state, baseline?.snapshot);
+			applyArticleSavedState(qc, articleId, state, baseline?.snapshot);
 		},
 		onSettled: (_data, _error, { articleId }, baseline) => {
 			finishArticleMutation(qc, articleId, 'saved', baseline);

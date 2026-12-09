@@ -1,5 +1,4 @@
 import type { SortOrder } from '@self-feed/shared';
-import { Filter, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArticleList } from '@/components/articles/article-list';
 import { ExternalShortcutStatus } from '@/components/articles/external-shortcut-status';
@@ -8,7 +7,7 @@ import { FeedListHeader } from '@/components/articles/feed-list-header';
 import { FeedListToolbar } from '@/components/articles/feed-list-toolbar';
 import { FeedQueryState } from '@/components/articles/feed-query-state';
 import { FeedRefreshStatusBanner } from '@/components/articles/feed-refresh-status-banner';
-import { FeedToolbarButton as ToolbarButton } from '@/components/articles/feed-toolbar-button';
+import { FeedEmptyAction } from '@/components/articles/feed-toolbar-button';
 import {
 	buildFeedViewModel,
 	dedupeArticlePages,
@@ -42,7 +41,7 @@ import {
 	normalizeSortPreference,
 } from '@/lib/preferences';
 import { toSafeExternalUrl } from '@/lib/utils';
-import { useAppState } from '@/providers/app-state';
+import { useFeedSyncState } from '@/providers/app-state';
 import { useAuth } from '@/providers/auth';
 
 interface FeedViewProps {
@@ -81,7 +80,7 @@ export function FeedView({
 	const setArticleSaved = useSetArticleSaved();
 	const setArticleSavedMutate = setArticleSaved.mutate;
 	const { isOffline } = useAuth();
-	const { feedSyncError } = useAppState();
+	const { feedSyncError } = useFeedSyncState();
 	const {
 		allFeedsRefreshActivity,
 		allFeedsSyncStatus,
@@ -98,17 +97,8 @@ export function FeedView({
 	const categoriesQuery = useCategories();
 	const { data: categories } = categoriesQuery;
 
-	const articlesQuery = useInfiniteArticles(
-		{
-			feedId,
-			categoryId,
-			unreadOnly,
-			savedOnly,
-			sort,
-			limit: 30,
-		},
-		{ enabled: preferencesReady },
-	);
+	const articleQueryParams = { feedId, categoryId, unreadOnly, savedOnly, sort, limit: 30 };
+	const articlesQuery = useInfiniteArticles(articleQueryParams, { enabled: preferencesReady });
 	const { data, isFetching, isFetchingNextPage, isLoading, fetchNextPage, hasNextPage } =
 		articlesQuery;
 	const searchTerm = useDebouncedSearchTerm(searchQuery);
@@ -116,11 +106,7 @@ export function FeedView({
 		searchTerm,
 		searchScope === 'category' ? categoryId : undefined,
 	);
-
-	useSilentArticleRefresh(
-		{ feedId, categoryId, unreadOnly, savedOnly, sort, limit: 30 },
-		{ enabled: preferencesReady },
-	);
+	useSilentArticleRefresh(articleQueryParams, { enabled: preferencesReady });
 
 	const markRead = useMarkRead();
 	const markReadMutate = markRead.mutate;
@@ -178,13 +164,9 @@ export function FeedView({
 	const density = normalizeDensityPreference(prefs?.density);
 	const keyboardShortcutsEnabled = prefs?.keyboardShortcutsEnabled ?? true;
 	const autoMarkReadMode = normalizeAutoMarkReadPreference(prefs?.autoMarkReadMode);
-	const handleLoadMore = useCallback(() => {
-		void fetchNextPage();
-	}, [fetchNextPage]);
+	const handleLoadMore = useCallback(() => void fetchNextPage(), [fetchNextPage]);
 	const handleToggleSaved = useCallback(
-		(articleId: string, saved: boolean) => {
-			setArticleSavedMutate({ articleId, saved });
-		},
+		(articleId: string, saved: boolean) => setArticleSavedMutate({ articleId, saved }),
 		[setArticleSavedMutate],
 	);
 
@@ -255,6 +237,12 @@ export function FeedView({
 		ctx.onSelectArticle(id);
 	}, []);
 
+	const handleRefresh = useCallback(() => {
+		if (refreshActionBlocked) return;
+		resetRetainedReadArticles();
+		void refreshFeed(feedId, feedId ? { force: true } : { force: true, categoryId });
+	}, [categoryId, feedId, refreshActionBlocked, refreshFeed, resetRetainedReadArticles]);
+
 	const findActiveArticle = (id: string) =>
 		findCachedArticleListItem(qc, id) ?? readingQueue.find((a) => a.id === id);
 
@@ -288,12 +276,6 @@ export function FeedView({
 		enabled: keyboardShortcutsEnabled,
 	});
 
-	function handleRefresh() {
-		if (refreshActionBlocked) return;
-		resetRetainedReadArticles();
-		void refreshFeed(feedId, feedId ? { force: true } : { force: true, categoryId });
-	}
-
 	const showListLoader =
 		isLoading ||
 		(isFetching && articles.length === 0) ||
@@ -301,19 +283,39 @@ export function FeedView({
 	const unreadBadgeCount = savedOnly
 		? loadedUnreadCount
 		: Math.max(scopeUnreadCount, loadedUnreadCount);
-
-	function handleUnreadOnlyToggle() {
+	const updatePrefsMutate = updatePrefs.mutate;
+	const handleUnreadOnlyToggle = useCallback(() => {
 		const nextUnreadOnly = !unreadOnly;
 		resetRetainedReadArticles();
 		setUnreadOnly(nextUnreadOnly);
-		updatePrefs.mutate({ hideRead: nextUnreadOnly });
-	}
-
-	function handleSortToggle() {
+		updatePrefsMutate({ hideRead: nextUnreadOnly });
+	}, [resetRetainedReadArticles, unreadOnly, updatePrefsMutate]);
+	const handleSortToggle = useCallback(() => {
 		const nextSort: SortOrder = sort === 'latest' ? 'oldest' : 'latest';
 		setSort(nextSort);
-		updatePrefs.mutate({ defaultSort: nextSort });
-	}
+		updatePrefsMutate({ defaultSort: nextSort });
+	}, [sort, updatePrefsMutate]);
+	const emptyAction = useMemo(
+		() => (
+			<FeedEmptyAction
+				unreadOnly={unreadOnly}
+				savedOnly={savedOnly}
+				refreshDisabled={isRefreshingCurrentSelection || refreshActionBlocked}
+				refreshTitle={selectedLifecycle?.refreshGuidance ?? undefined}
+				onShowAll={handleUnreadOnlyToggle}
+				onRefresh={handleRefresh}
+			/>
+		),
+		[
+			handleRefresh,
+			handleUnreadOnlyToggle,
+			isRefreshingCurrentSelection,
+			refreshActionBlocked,
+			savedOnly,
+			selectedLifecycle?.refreshGuidance,
+			unreadOnly,
+		],
+	);
 
 	return (
 		<div
@@ -381,22 +383,7 @@ export function FeedView({
 						density={density}
 						emptyTitle={displayedEmptyState.title}
 						emptyDescription={displayedEmptyState.description}
-						emptyAction={
-							unreadOnly ? (
-								<ToolbarButton onClick={handleUnreadOnlyToggle} label="Show all articles">
-									<Filter className="h-3.5 w-3.5" />
-								</ToolbarButton>
-							) : savedOnly ? null : (
-								<ToolbarButton
-									onClick={handleRefresh}
-									label="Refresh articles"
-									disabled={isRefreshingCurrentSelection || refreshActionBlocked}
-									title={selectedLifecycle?.refreshGuidance ?? undefined}
-								>
-									<RefreshCw className="h-3.5 w-3.5" />
-								</ToolbarButton>
-							)
-						}
+						emptyAction={emptyAction}
 					/>
 				</FeedQueryState>
 			</div>

@@ -35,6 +35,7 @@ vi.mock('../../src/providers/auth', () => ({
 
 vi.mock('../../src/providers/app-state', () => ({
 	useAppState: () => appStateMock,
+	useFeedScopeState: () => appStateMock,
 }));
 
 vi.mock('../../src/components/layout/sidebar', () => ({

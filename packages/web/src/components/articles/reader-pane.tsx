@@ -1,7 +1,7 @@
 import { useRouter } from '@tanstack/react-router';
 import { ArrowLeft, ArrowRight, BookOpen, RefreshCw, Sparkles } from 'lucide-react';
 import type { MouseEvent, RefObject } from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	useArticle,
 	useMarkRead,
@@ -50,7 +50,7 @@ export interface ReaderArticleSummary {
 	isSaved: boolean;
 }
 
-export function ReaderPane({
+export const ReaderPane = memo(function ReaderPane({
 	articleId,
 	articles = [],
 	onSelectArticle,
@@ -491,4 +491,4 @@ export function ReaderPane({
 			) : null}
 		</div>
 	);
-}
+});

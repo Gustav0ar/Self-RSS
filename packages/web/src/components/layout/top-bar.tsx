@@ -11,7 +11,7 @@ import {
 	Sun,
 	WifiOff,
 } from 'lucide-react';
-import { lazy, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { TopBarErrorFallback } from '@/components/error-fallbacks';
@@ -74,6 +74,8 @@ function PreferencesLauncher() {
 	return <PreferencesTrigger onClick={() => setActivated(true)} />;
 }
 
+const NOOP_SELECT_ARTICLE = () => {};
+
 interface TopBarProps {
 	onSelectArticle?: (id: string) => void;
 	onOpenSidebar?: () => void;
@@ -98,13 +100,13 @@ function TopBarContent({
 	const { isAuthenticated, isLoggingOut, isOffline, logout, logoutError, user, username } =
 		useAuth();
 
-	function cycleTheme() {
+	const cycleTheme = useCallback(() => {
 		const next = theme === 'light' ? 'dark' : theme === 'dark' ? 'system' : 'light';
 		setTheme(next);
 		if (isAuthenticated) {
 			updatePrefs.mutate({ theme: next });
 		}
-	}
+	}, [isAuthenticated, setTheme, theme, updatePrefs]);
 
 	return (
 		<header className="relative z-30 px-2 pb-2 pt-2 sm:px-3 sm:pb-3 sm:pt-3">
@@ -146,10 +148,11 @@ function TopBarContent({
 					<div className="order-3 min-w-0 flex-[1_0_100%] items-center gap-3 sm:order-none sm:max-w-2xl sm:flex-1 md:flex">
 						<div className="min-w-0 flex-1">
 							<SearchBar
-								onSelectArticle={onSelectArticle ?? (() => {})}
+								onSelectArticle={onSelectArticle ?? NOOP_SELECT_ARTICLE}
 								categoryId={categoryId}
 								query={searchQuery}
 								scope={searchScope}
+								debounceQuerySyncMs={180}
 								onQueryChange={onSearchQueryChange}
 								onScopeChange={onSearchScopeChange}
 							/>
@@ -222,10 +225,10 @@ function TopBarContent({
 	);
 }
 
-export function TopBar(props: TopBarProps) {
+export const TopBar = memo(function TopBar(props: TopBarProps) {
 	return (
 		<ErrorBoundary fallback={TopBarErrorFallback}>
 			<TopBarContent {...props} />
 		</ErrorBoundary>
 	);
-}
+});

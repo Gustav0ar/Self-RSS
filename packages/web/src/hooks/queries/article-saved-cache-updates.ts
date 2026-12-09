@@ -125,12 +125,13 @@ export function updateArticleSavedStateInCachedQuery(
 ): unknown {
 	if (!value || typeof value !== 'object') return value;
 	if ('pages' in value && Array.isArray(value.pages)) {
-		return {
-			...value,
-			pages: value.pages.map((page) =>
-				updateArticleSavedStateInCachedQuery(page, articleId, saved, removeWhenUnsaved),
-			),
-		};
+		let changed = false;
+		const pages = value.pages.map((page) => {
+			const next = updateArticleSavedStateInCachedQuery(page, articleId, saved, removeWhenUnsaved);
+			if (next !== page) changed = true;
+			return next;
+		});
+		return changed ? { ...value, pages } : value;
 	}
 	if ('data' in value && Array.isArray(value.data)) {
 		return updateArticleListResponseSavedState(
@@ -160,7 +161,7 @@ export function applyArticleSavedState(
 ) {
 	const snapshot = saved ? (findCachedArticleListItem(qc, articleId) ?? fallback) : null;
 	qc.setQueryData<ArticleDetail>(articleQueryKey(articleId), (article) =>
-		article ? { ...article, isSaved: saved } : article,
+		article && article.isSaved !== saved ? { ...article, isSaved: saved } : article,
 	);
 	updateArticleQueries(qc, (queryKey, value) => {
 		const updated = updateArticleSavedStateInCachedQuery(
@@ -184,7 +185,8 @@ export function applyArticleSavedState(
 				: queryKey[5];
 		return insertIntoSavedQuery(updated, snapshot, sort);
 	});
-	qc.setQueriesData({ queryKey: ['search'] }, (value) =>
-		updateArticleSavedStateInCachedQuery(value, articleId, saved),
-	);
+	for (const [queryKey, value] of qc.getQueriesData({ queryKey: ['search'] })) {
+		const next = updateArticleSavedStateInCachedQuery(value, articleId, saved);
+		if (next !== value) qc.setQueryData(queryKey, next);
+	}
 }

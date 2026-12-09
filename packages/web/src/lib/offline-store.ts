@@ -1,36 +1,36 @@
 import type { ApiResponse, User } from '@self-feed/shared';
 import { dehydrate, hydrate, type QueryClient } from '@tanstack/react-query';
 import { ApiClientError, apiFetch } from './api';
-import { parseLegacyQueryCache } from './legacy-query-cache';
 import {
 	dismissOfflineRejections,
 	notifyOfflineChange,
 	offlineRejectionCount,
+	onCrossTabOfflineChange,
 	reportOfflineRejection,
 } from './offline-changes';
 import {
-	isUser,
-	leasedUser,
-	OFFLINE_ACCESS_LEASE_MS,
-	type PersistedOfflineUser,
-} from './offline-identity';
+	deleteOfflineValue,
+	memoryFallbackStore,
+	OFFLINE_SCHEMA_VERSION,
+	offlineCacheKey,
+	offlineNamespace,
+	openOfflineDatabase,
+	readOfflinePair,
+	readOfflineValue,
+	updateOfflinePair,
+	updateOfflineValue,
+} from './offline-idb';
+import { leasedUser, OFFLINE_ACCESS_LEASE_MS, type PersistedOfflineUser } from './offline-identity';
 import {
-	boundedState,
 	cachedArticleIds,
 	isPersistedQueryCache,
 	mergeQuerySnapshots,
-	PERSISTED_QUERY_ROOTS,
 	type PersistedQueryCache,
 	selectableQueries,
 	shouldPersistQuery,
 } from './offline-query-cache';
 import { type OfflineSnapshot, readOfflineRecords } from './offline-snapshot';
 
-const DATABASE_NAME = 'self-feed-offline';
-const STORE_NAME = 'state';
-const DATABASE_VERSION = 3;
-// Version 3 migrates legacy records into the existing v2 record format.
-const SCHEMA_VERSION = 2;
 const MAX_OUTBOX_ENTRIES = 1_000;
 
 export type OfflineArticleMutationKind = 'read' | 'saved';
@@ -67,191 +67,31 @@ export interface OfflineMutationFlushResult {
 let activeUserId: string | null = null;
 let activeSession = new AbortController();
 const flushPromises = new Map<string, Promise<OfflineMutationFlushResult[]>>();
-const memoryFallbackStore = new Map<string, unknown>();
-type WriteDurability = 'relaxed' | 'strict';
+const knownOutboxCount = new Map<string, number>();
 
-function namespace() {
-	return globalThis.location?.origin ?? 'self-feed';
-}
-
-function cacheKey(userId: string) {
-	return `${namespace()}:query-cache:${userId}:v${SCHEMA_VERSION}`;
-}
+onCrossTabOfflineChange(() => {
+	knownOutboxCount.clear();
+});
 
 function userKey() {
-	return `${namespace()}:last-user:v${SCHEMA_VERSION}`;
+	return `${offlineNamespace()}:last-user:v${OFFLINE_SCHEMA_VERSION}`;
 }
 
 function signedOutKey() {
-	return `${namespace()}:signed-out:v${SCHEMA_VERSION}`;
+	return `${offlineNamespace()}:signed-out:v${OFFLINE_SCHEMA_VERSION}`;
 }
 
 function outboxKey(userId: string) {
-	return `${namespace()}:outbox:${userId}:v${SCHEMA_VERSION}`;
+	return `${offlineNamespace()}:outbox:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
 }
 
 function revisionsKey(userId: string) {
-	return `${namespace()}:article-revisions:${userId}:v${SCHEMA_VERSION}`;
-}
-
-function openDatabase(): Promise<IDBDatabase | null> {
-	if (!('indexedDB' in globalThis)) return Promise.resolve(null);
-	return new Promise<IDBDatabase | null>((resolve) => {
-		const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
-		request.onupgradeneeded = (event) => {
-			if (!request.result.objectStoreNames.contains(STORE_NAME)) {
-				request.result.createObjectStore(STORE_NAME);
-			}
-			if (event.oldVersion > 0 && event.oldVersion < 3 && request.transaction) {
-				migrateLegacyQueryCache(request.transaction.objectStore(STORE_NAME));
-			}
-		};
-		request.onsuccess = () => resolve(request.result);
-		request.onerror = () => resolve(null);
-	}).catch(() => null);
-}
-
-/** Recover v1 records, including those stranded by the old v2 upgrade. */
-function migrateLegacyQueryCache(store: IDBObjectStore) {
-	const userRequest = store.get('last-user-v1');
-	userRequest.onsuccess = () => {
-		const user: unknown = userRequest.result;
-		if (!isUser(user)) return;
-		const legacyRequest = store.get('query-cache-v1');
-		legacyRequest.onsuccess = () => {
-			const legacy = parseLegacyQueryCache(legacyRequest.result, PERSISTED_QUERY_ROOTS);
-			if (!legacy) return;
-			const currentRequest = store.get(cacheKey(user.id));
-			currentRequest.onsuccess = () => {
-				const value: unknown = currentRequest.result;
-				if (value != null && !isPersistedQueryCache(value, user.id, namespace(), SCHEMA_VERSION))
-					return;
-				const current = isPersistedQueryCache(value, user.id, namespace(), SCHEMA_VERSION)
-					? value
-					: null;
-				const queries = new Map(legacy.state.queries.map((query) => [query.queryHash, query]));
-				// v2 may contain optimistic state backed by its durable outbox.
-				for (const query of current?.state.queries ?? []) {
-					queries.set(query.queryHash, query);
-				}
-				store.put(
-					{
-						schemaVersion: SCHEMA_VERSION,
-						ownerId: user.id,
-						namespace: namespace(),
-						persistedAt: Math.max(legacy.persistedAt, current?.persistedAt ?? 0),
-						bounded: true,
-						state: boundedState({ mutations: [], queries: [...queries.values()] }),
-					} satisfies PersistedQueryCache,
-					cacheKey(user.id),
-				);
-				// Retain the original records. A legacy identity cannot establish a
-				// new offline lease; session activation still requires verification.
-			};
-		};
-	};
-}
-
-async function readValue<T>(key: string): Promise<T | null> {
-	const database = await openDatabase();
-	if (!database) return (memoryFallbackStore.get(key) as T | undefined) ?? null;
-	return new Promise((resolve) => {
-		const transaction = database.transaction(STORE_NAME, 'readonly');
-		const request = transaction.objectStore(STORE_NAME).get(key);
-		request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
-		request.onerror = () => resolve(null);
-		transaction.oncomplete = () => database.close();
-		transaction.onerror = () => database.close();
-	});
-}
-
-function writeTransaction(database: IDBDatabase, durability: WriteDurability) {
-	try {
-		return database.transaction(STORE_NAME, 'readwrite', { durability });
-	} catch {
-		// Older engines ignore or reject transaction options. The atomic
-		// read/write transaction remains the compatibility fallback.
-		return database.transaction(STORE_NAME, 'readwrite');
-	}
-}
-
-/**
- * Atomically reads and updates one record. IndexedDB read/write transactions are
- * serialized across tabs, covering browsers that do not implement Web Locks.
- */
-async function updateValue<T>(
-	key: string,
-	update: (current: T | null) => T | null,
-	durability: WriteDurability = 'relaxed',
-	signal?: AbortSignal,
-): Promise<boolean> {
-	const database = await openDatabase();
-	if (!database) {
-		if (signal?.aborted || 'indexedDB' in globalThis) return false;
-		const value = update((memoryFallbackStore.get(key) as T | undefined) ?? null);
-		if (value === null) memoryFallbackStore.delete(key);
-		else memoryFallbackStore.set(key, value);
-		notifyOfflineChange(key.includes(':query-cache:'));
-		return true;
-	}
-	return new Promise((resolve, reject) => {
-		const transaction = writeTransaction(database, durability);
-		const store = transaction.objectStore(STORE_NAME);
-		const request = store.get(key);
-		request.onsuccess = () => {
-			if (signal?.aborted) {
-				transaction.abort();
-				return;
-			}
-			try {
-				const value = update((request.result as T | undefined) ?? null);
-				if (value === null) store.delete(key);
-				else store.put(value, key);
-			} catch (error) {
-				transaction.abort();
-				database.close();
-				reject(error);
-			}
-		};
-		transaction.oncomplete = () => {
-			database.close();
-			notifyOfflineChange(key.includes(':query-cache:'));
-			resolve(true);
-		};
-		transaction.onerror = () => {
-			database.close();
-			resolve(false);
-		};
-		transaction.onabort = transaction.onerror;
-	});
-}
-
-async function deleteValue(key: string, durability: WriteDurability = 'relaxed'): Promise<void> {
-	const database = await openDatabase();
-	if (!database) {
-		memoryFallbackStore.delete(key);
-		notifyOfflineChange(key.includes(':query-cache:'));
-		return;
-	}
-	await new Promise<void>((resolve) => {
-		const transaction = writeTransaction(database, durability);
-		transaction.objectStore(STORE_NAME).delete(key);
-		transaction.oncomplete = () => {
-			database.close();
-			notifyOfflineChange(key.includes(':query-cache:'));
-			resolve();
-		};
-		transaction.onerror = () => {
-			database.close();
-			resolve();
-		};
-		transaction.onabort = transaction.onerror;
-	}).catch(() => database.close());
+	return `${offlineNamespace()}:article-revisions:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
 }
 
 async function withStoreLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
 	if (typeof navigator !== 'undefined' && 'locks' in navigator) {
-		return navigator.locks.request(`self-feed:${namespace()}:${name}`, operation);
+		return navigator.locks.request(`self-feed:${offlineNamespace()}:${name}`, operation);
 	}
 	return operation();
 }
@@ -259,7 +99,10 @@ async function withStoreLock<T>(name: string, operation: () => Promise<T>): Prom
 export function setOfflineSessionUser(userId: string | null) {
 	if (userId !== activeUserId) {
 		activeSession.abort();
-		if (activeUserId) flushPromises.delete(activeUserId);
+		if (activeUserId) {
+			flushPromises.delete(activeUserId);
+			knownOutboxCount.delete(activeUserId);
+		}
 		activeSession = new AbortController();
 		activeUserId = userId;
 	}
@@ -271,18 +114,31 @@ export async function readOfflineSnapshot(
 	userId: string,
 	cachedArticles?: ReadonlySet<string>,
 ): Promise<OfflineSnapshot> {
-	const database = await openDatabase().catch(() => null);
+	if (cachedArticles !== undefined && knownOutboxCount.has(userId)) {
+		return {
+			pendingCount: knownOutboxCount.get(userId) ?? 0,
+			storageAvailable: true,
+			syncing: flushPromises.has(userId),
+			rejectedCount: offlineRejectionCount(userId),
+			articleIds: cachedArticles,
+		};
+	}
+	const database = await openOfflineDatabase().catch(() => null);
 	const records = database
 		? await readOfflineRecords(
 				database,
-				cachedArticles ? null : cacheKey(userId),
+				cachedArticles ? null : offlineCacheKey(userId),
 				outboxKey(userId),
+				false,
 			)
 		: null;
 	const cache = records?.cache;
 	const outbox = records?.outbox ?? memoryFallbackStore.get(outboxKey(userId));
+	const pendingCount = Array.isArray(outbox) ? outbox.length : 0;
+	if (records !== null) knownOutboxCount.set(userId, pendingCount);
+	else knownOutboxCount.delete(userId);
 	return {
-		pendingCount: Array.isArray(outbox) ? outbox.length : 0,
+		pendingCount,
 		storageAvailable: records !== null,
 		syncing: flushPromises.has(userId),
 		rejectedCount: offlineRejectionCount(userId),
@@ -290,7 +146,7 @@ export async function readOfflineSnapshot(
 			records && cachedArticles
 				? cachedArticles
 				: cachedArticleIds(
-						isPersistedQueryCache(cache, userId, namespace(), SCHEMA_VERSION)
+						isPersistedQueryCache(cache, userId, offlineNamespace(), OFFLINE_SCHEMA_VERSION)
 							? selectableQueries(cache)
 							: [],
 					),
@@ -300,24 +156,23 @@ export async function readOfflineSnapshot(
 export async function persistQueryClient(queryClient: QueryClient, userId: string): Promise<void> {
 	if (activeUserId !== userId) return;
 	const { signal } = activeSession;
-	const current = boundedState(
-		dehydrate(queryClient, {
-			shouldDehydrateMutation: () => false,
-			shouldDehydrateQuery: (query) =>
-				query.state.status === 'success' && shouldPersistQuery(query.queryKey),
-		}),
-	);
+	const current = dehydrate(queryClient, {
+		shouldDehydrateMutation: () => false,
+		shouldDehydrateQuery: (query) =>
+			query.state.status === 'success' && shouldPersistQuery(query.queryKey),
+	});
+	const origin = offlineNamespace();
 	await withStoreLock(`cache:${userId}`, () =>
-		updateValue<PersistedQueryCache>(
-			cacheKey(userId),
+		updateOfflineValue<PersistedQueryCache>(
+			offlineCacheKey(userId),
 			(cached) => ({
-				schemaVersion: SCHEMA_VERSION,
+				schemaVersion: OFFLINE_SCHEMA_VERSION,
 				ownerId: userId,
-				namespace: namespace(),
+				namespace: origin,
 				persistedAt: Date.now(),
 				bounded: true,
 				state: mergeQuerySnapshots(
-					isPersistedQueryCache(cached, userId, namespace(), SCHEMA_VERSION) ? cached : null,
+					isPersistedQueryCache(cached, userId, origin, OFFLINE_SCHEMA_VERSION) ? cached : null,
 					current,
 				),
 			}),
@@ -333,15 +188,16 @@ export async function restoreQueryClient(
 ): Promise<boolean> {
 	if (activeUserId !== userId) return false;
 	const { signal } = activeSession;
-	const cached = await readValue<unknown>(cacheKey(userId));
-	if (signal.aborted || !isPersistedQueryCache(cached, userId, namespace(), SCHEMA_VERSION))
+	const origin = offlineNamespace();
+	const cached = await readOfflineValue<unknown>(offlineCacheKey(userId));
+	if (signal.aborted || !isPersistedQueryCache(cached, userId, origin, OFFLINE_SCHEMA_VERSION))
 		return false;
 	const state = { mutations: [], queries: selectableQueries(cached) };
 	if (state.queries.length === 0) {
-		await updateValue(
-			cacheKey(userId),
+		await updateOfflineValue(
+			offlineCacheKey(userId),
 			(current) =>
-				isPersistedQueryCache(current, userId, namespace(), SCHEMA_VERSION) &&
+				isPersistedQueryCache(current, userId, origin, OFFLINE_SCHEMA_VERSION) &&
 				selectableQueries(current).length === 0
 					? null
 					: current,
@@ -359,8 +215,10 @@ export async function restoreOfflineArticle(queryClient: QueryClient, articleId:
 	const userId = activeUserId;
 	if (!userId) return;
 	const { signal } = activeSession;
-	const cached = await readValue<unknown>(cacheKey(userId));
-	if (signal.aborted || !isPersistedQueryCache(cached, userId, namespace(), SCHEMA_VERSION)) return;
+	const origin = offlineNamespace();
+	const cached = await readOfflineValue<unknown>(offlineCacheKey(userId));
+	if (signal.aborted || !isPersistedQueryCache(cached, userId, origin, OFFLINE_SCHEMA_VERSION))
+		return;
 	const queries = selectableQueries(cached).filter(
 		(query) => query.queryKey[0] === 'article' && query.queryKey[1] === articleId,
 	);
@@ -369,12 +227,12 @@ export async function restoreOfflineArticle(queryClient: QueryClient, articleId:
 
 export async function saveOfflineUser(user: User): Promise<void> {
 	const cachedAt = Date.now();
-	await updateValue(
+	await updateOfflineValue(
 		userKey(),
 		() =>
 			({
-				schemaVersion: SCHEMA_VERSION,
-				namespace: namespace(),
+				schemaVersion: OFFLINE_SCHEMA_VERSION,
+				namespace: offlineNamespace(),
 				cachedAt,
 				offlineAccessUntil: cachedAt + OFFLINE_ACCESS_LEASE_MS,
 				user,
@@ -384,52 +242,66 @@ export async function saveOfflineUser(user: User): Promise<void> {
 	);
 }
 
-export async function loadOfflineUser(): Promise<User | null> {
-	if (await isSignedOutLocally()) return null;
-	const cached = await readValue<unknown>(userKey());
-	const reader = leasedUser(cached, namespace(), SCHEMA_VERSION);
-	if (cached && !reader) {
-		await updateValue(
+export async function loadBootstrapOfflineState(): Promise<{
+	signedOut: boolean;
+	user: User | null;
+}> {
+	const [signedOutRaw, userRaw] = await readOfflinePair<unknown, unknown>(
+		signedOutKey(),
+		userKey(),
+	);
+	if (signedOutRaw) return { signedOut: true, user: null };
+	const origin = offlineNamespace();
+	const reader = leasedUser(userRaw, origin, OFFLINE_SCHEMA_VERSION);
+	if (userRaw && !reader) {
+		await updateOfflineValue(
 			userKey(),
-			(current) => (leasedUser(current, namespace(), SCHEMA_VERSION) ? current : null),
+			(current) => (leasedUser(current, origin, OFFLINE_SCHEMA_VERSION) ? current : null),
 			'strict',
 		);
 	}
-	return reader;
+	return { signedOut: false, user: reader };
+}
+
+export async function loadOfflineUser(): Promise<User | null> {
+	const { user } = await loadBootstrapOfflineState();
+	return user;
 }
 
 export async function setSignedOutLocally(value: boolean): Promise<boolean> {
 	if (!('indexedDB' in globalThis)) return false;
-	return updateValue(signedOutKey(), () => (value ? { at: Date.now() } : null), 'strict').catch(
-		() => false,
-	);
+	return updateOfflineValue(
+		signedOutKey(),
+		() => (value ? { at: Date.now() } : null),
+		'strict',
+	).catch(() => false);
 }
 
 export async function isSignedOutLocally(): Promise<boolean> {
-	return Boolean(await readValue(signedOutKey()));
+	return Boolean(await readOfflineValue(signedOutKey()));
 }
 
 export async function clearOfflineQueryCache(userId = activeUserId): Promise<void> {
-	if (userId) await deleteValue(cacheKey(userId));
+	if (userId) await deleteOfflineValue(offlineCacheKey(userId));
 }
 
 export async function clearOfflineState(
 	userId = activeUserId,
 	{ keepPendingChanges = false } = {},
 ): Promise<void> {
-	// A different tab may already have verified and cached the next account.
-	const clearIdentity = updateValue<PersistedOfflineUser>(
+	const clearIdentity = updateOfflineValue<PersistedOfflineUser>(
 		userKey(),
 		(current) => (current?.user?.id === userId ? null : current),
 		'strict',
 	).catch(() => false);
 	const keys: Promise<unknown>[] = [clearIdentity];
 	if (userId) {
+		knownOutboxCount.delete(userId);
 		dismissOfflineRejections(userId);
-		keys.push(deleteValue(cacheKey(userId)));
+		keys.push(deleteOfflineValue(offlineCacheKey(userId)));
 		if (!keepPendingChanges) {
-			keys.push(deleteValue(outboxKey(userId), 'strict'));
-			keys.push(deleteValue(revisionsKey(userId), 'strict'));
+			keys.push(deleteOfflineValue(outboxKey(userId), 'strict'));
+			keys.push(deleteOfflineValue(revisionsKey(userId), 'strict'));
 		}
 	}
 	await Promise.all(keys);
@@ -445,12 +317,15 @@ export async function queueArticleStateMutation(
 	if (!userId) throw new Error('Cannot queue an offline mutation without an authenticated user');
 	const { signal } = activeSession;
 	return withStoreLock(`outbox:${userId}`, async () => {
-		const revisions =
-			(await readValue<Record<string, ArticleRevisionState>>(revisionsKey(userId))) ?? {};
 		let mutation: OfflineArticleMutation | null = null;
-		const persisted = await updateValue<OfflineArticleMutation[]>(
+		let nextCount = 0;
+		const persisted = await updateOfflinePair<
+			Record<string, ArticleRevisionState>,
+			OfflineArticleMutation[]
+		>(
+			revisionsKey(userId),
 			outboxKey(userId),
-			(entries) => {
+			(revisions, entries) => {
 				const current = entries ?? [];
 				const previous = current.find(
 					(entry) => entry.articleId === articleId && entry.kind === kind,
@@ -460,7 +335,7 @@ export async function queueArticleStateMutation(
 					articleId,
 					kind,
 					desiredState,
-					baseRevision: previous?.baseRevision ?? revisions[articleId]?.[kind],
+					baseRevision: previous?.baseRevision ?? revisions?.[articleId]?.[kind],
 					...(source ? { source } : {}),
 					createdAt: Date.now(),
 				};
@@ -473,15 +348,20 @@ export async function queueArticleStateMutation(
 						'Offline mutation storage is full. Reconnect before making more changes.',
 					);
 				}
-				return next;
+				nextCount = next.length;
+				return { writeB: next };
 			},
 			'strict',
 			signal,
+			false,
 		);
 		signal.throwIfAborted();
 		if (!persisted) {
+			knownOutboxCount.delete(userId);
 			throw new Error('Offline storage is unavailable or full');
 		}
+		knownOutboxCount.set(userId, nextCount);
+		notifyOfflineChange(false);
 		if (!mutation) throw new Error('Offline mutation could not be queued');
 		return mutation;
 	});
@@ -500,7 +380,7 @@ export async function getPendingArticleStateMutation(
 ): Promise<OfflineArticleMutation | null> {
 	const userId = activeUserId;
 	if (!userId) return null;
-	const entries = (await readValue<OfflineArticleMutation[]>(outboxKey(userId))) ?? [];
+	const entries = (await readOfflineValue<OfflineArticleMutation[]>(outboxKey(userId))) ?? [];
 	return entries.find((entry) => entry.articleId === articleId && entry.kind === kind) ?? null;
 }
 
@@ -522,16 +402,28 @@ export async function flushOfflineArticleMutations(): Promise<OfflineMutationFlu
 	const { signal } = activeSession;
 	const existingFlush = flushPromises.get(userId);
 	if (existingFlush) return existingFlush;
+	let notifiedSyncStart = false;
 	const flush = withStoreLock(`flush:${userId}`, async () => {
 		const results: OfflineMutationFlushResult[] = [];
 		let attempts = 0;
+		let pendingFromAck: OfflineArticleMutation[] | null = null;
 		while (!signal.aborted && attempts < MAX_OUTBOX_ENTRIES) {
 			attempts += 1;
-			const entries = ((await readValue<OfflineArticleMutation[]>(outboxKey(userId))) ?? []).sort(
-				(left, right) => left.createdAt - right.createdAt,
-			);
+			const rawEntries =
+				pendingFromAck ??
+				(await readOfflineValue<OfflineArticleMutation[]>(outboxKey(userId))) ??
+				[];
+			pendingFromAck = null;
+			const entries =
+				rawEntries.length > 1
+					? [...rawEntries].sort((left, right) => left.createdAt - right.createdAt)
+					: rawEntries;
 			const mutation = entries[0];
 			if (!mutation || signal.aborted) break;
+			if (!notifiedSyncStart) {
+				notifiedSyncStart = true;
+				notifyOfflineChange(false);
+			}
 			try {
 				const path = `/articles/${encodeURIComponent(mutation.articleId)}/${mutation.kind === 'read' ? 'read' : 'saved'}`;
 				const body =
@@ -555,36 +447,57 @@ export async function flushOfflineArticleMutations(): Promise<OfflineMutationFlu
 				if (signal.aborted) break;
 				const authoritativeState =
 					mutation.kind === 'read' ? response.data.read : response.data.saved;
-				const recorded = await updateValue<Record<string, ArticleRevisionState>>(
-					revisionsKey(userId),
-					(revisions) => ({
-						...(revisions ?? {}),
-						[mutation.articleId]: {
-							...revisions?.[mutation.articleId],
-							[mutation.kind]: response.data.revision,
+				const conflictRevision = response.data.conflict ? response.data.revision : undefined;
+				let committedOutbox: OfflineArticleMutation[] = [];
+				const acknowledged = await withStoreLock(`outbox:${userId}`, () =>
+					updateOfflinePair<Record<string, ArticleRevisionState>, OfflineArticleMutation[]>(
+						revisionsKey(userId),
+						outboxKey(userId),
+						(revisions, pendingEntries) => {
+							const pending = pendingEntries ?? [];
+							const nextOutbox =
+								conflictRevision === undefined
+									? pending.filter((entry) => entry.mutationId !== mutation.mutationId)
+									: pending.map((entry) =>
+											entry.articleId === mutation.articleId && entry.kind === mutation.kind
+												? {
+														...entry,
+														mutationId: crypto.randomUUID(),
+														baseRevision: conflictRevision,
+													}
+												: entry,
+										);
+							committedOutbox = nextOutbox;
+							return {
+								writeA: {
+									...(revisions ?? {}),
+									[mutation.articleId]: {
+										...revisions?.[mutation.articleId],
+										[mutation.kind]: response.data.revision,
+									},
+								},
+								writeB: nextOutbox,
+							};
 						},
-					}),
-					'strict',
-					signal,
-				);
-				const acknowledged =
-					recorded &&
-					(await acknowledgeMutation(
-						userId,
-						mutation,
+						'strict',
 						signal,
-						response.data.conflict ? response.data.revision : undefined,
-					));
+						false,
+					),
+				);
 				if (!acknowledged) {
+					knownOutboxCount.delete(userId);
 					results.push({ mutation, status: 'queued' });
 					break;
 				}
+				knownOutboxCount.set(userId, committedOutbox.length);
+				pendingFromAck = committedOutbox;
 				results.push({
 					mutation,
 					status: response.data.conflict ? 'reconciled' : 'applied',
 					authoritativeState,
 					revision: response.data.revision,
 				});
+				if (committedOutbox.length === 0) break;
 			} catch (error) {
 				if (signal.aborted) break;
 				if (
@@ -602,10 +515,9 @@ export async function flushOfflineArticleMutations(): Promise<OfflineMutationFlu
 		return signal.aborted ? [] : results;
 	}).finally(() => {
 		if (flushPromises.get(userId) === flush) flushPromises.delete(userId);
-		notifyOfflineChange(false);
+		if (notifiedSyncStart) notifyOfflineChange(false);
 	});
 	flushPromises.set(userId, flush);
-	notifyOfflineChange(false);
 	return flush;
 }
 
@@ -615,22 +527,29 @@ async function acknowledgeMutation(
 	signal: AbortSignal,
 	conflictRevision?: number,
 ) {
-	return withStoreLock(`outbox:${userId}`, () =>
-		updateValue<OfflineArticleMutation[]>(
+	let nextCount = 0;
+	const ok = await withStoreLock(`outbox:${userId}`, () =>
+		updateOfflineValue<OfflineArticleMutation[]>(
 			outboxKey(userId),
 			(entries) => {
 				const pending = entries ?? [];
-				if (conflictRevision === undefined) {
-					return pending.filter((entry) => entry.mutationId !== mutation.mutationId);
-				}
-				return pending.map((entry) =>
-					entry.articleId === mutation.articleId && entry.kind === mutation.kind
-						? { ...entry, mutationId: crypto.randomUUID(), baseRevision: conflictRevision }
-						: entry,
-				);
+				const next =
+					conflictRevision === undefined
+						? pending.filter((entry) => entry.mutationId !== mutation.mutationId)
+						: pending.map((entry) =>
+								entry.articleId === mutation.articleId && entry.kind === mutation.kind
+									? { ...entry, mutationId: crypto.randomUUID(), baseRevision: conflictRevision }
+									: entry,
+							);
+				nextCount = next.length;
+				return next;
 			},
 			'strict',
 			signal,
+			false,
 		),
 	);
+	if (ok) knownOutboxCount.set(userId, nextCount);
+	else knownOutboxCount.delete(userId);
+	return ok;
 }

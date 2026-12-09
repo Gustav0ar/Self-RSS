@@ -8,7 +8,7 @@ import {
 import { lazy, Suspense, useCallback, useEffect } from 'react';
 import { FeedView } from '@/components/articles/feed-view';
 import { RootLayout } from '@/components/layout/root-layout';
-import { useAppState } from '@/providers/app-state';
+import { useAppStateActions } from '@/providers/app-state';
 import { buildArticleRouteSearch, validateArticleRouteSearch } from './article-route-search';
 
 const LazyAdminPanel = lazy(() =>
@@ -42,7 +42,7 @@ function RoutedFeedView({
 	searchScope?: 'all' | 'category';
 }) {
 	const router = useRouter();
-	const { applySelection } = useAppState();
+	const { applySelection } = useAppStateActions();
 
 	useEffect(() => {
 		applySelection({ feedId, categoryId, articleId });

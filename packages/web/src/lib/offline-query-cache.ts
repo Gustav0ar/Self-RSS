@@ -5,6 +5,16 @@ const MAX_PERSISTED_QUERIES = 600;
 const MAX_PERSISTED_BYTES = 10 * 1024 * 1024;
 const textEncoder = new TextEncoder();
 
+const NON_TEXT_BLOCK_REGEX = /<(script|style|iframe|video|audio|object)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_COMMENT_REGEX = /<!--[\s\S]*?-->/g;
+const HTML_TAG_REGEX = /<[^>]*>/g;
+const NBSP_ENTITY_REGEX = /&nbsp;|&#160;|&#xa0;/gi;
+const NON_WHITESPACE_REGEX = /\S/;
+
+const readableHtmlCache = new Map<string, boolean>();
+const MAX_READABLE_CACHE_ENTRIES = 1_000;
+const queryByteSizeCache = new WeakMap<object, { updatedAt: number; bytes: number }>();
+
 export const PERSISTED_QUERY_ROOTS = new Set([
 	'article',
 	'articles',
@@ -29,8 +39,18 @@ export function shouldPersistQuery(queryKey: readonly unknown[]) {
 	return typeof queryKey[0] === 'string' && PERSISTED_QUERY_ROOTS.has(queryKey[0]);
 }
 
-function byteSize(value: unknown) {
-	return textEncoder.encode(JSON.stringify(value)).byteLength;
+function byteSize(query: DehydratedState['queries'][number]): number {
+	const data = query.state.data;
+	if (data && typeof data === 'object') {
+		const cached = queryByteSizeCache.get(data);
+		if (cached && cached.updatedAt === query.state.dataUpdatedAt) {
+			return cached.bytes;
+		}
+		const bytes = textEncoder.encode(JSON.stringify(query)).byteLength;
+		queryByteSizeCache.set(data, { updatedAt: query.state.dataUpdatedAt, bytes });
+		return bytes;
+	}
+	return textEncoder.encode(JSON.stringify(query)).byteLength;
 }
 
 /** Return non-expired persisted queries without re-serializing payloads to measure bytes. */
@@ -100,15 +120,32 @@ export function cachedArticleIds(queries: DehydratedState['queries']) {
 	return ids;
 }
 
-function hasReadableHtml(html: string) {
-	// Template contents stay inert, so checking cached text never downloads media.
-	const template = document.createElement('template');
-	template.innerHTML = html;
-	for (const element of template.content.querySelectorAll(
-		'script, style, iframe, video, audio, object',
-	))
-		element.remove();
-	return Boolean(template.content.textContent?.trim());
+/**
+ * Inert, zero-DOM check for whether an HTML string contains non-whitespace prose
+ * outside `<script>`, `<style>`, `<iframe>`, `<video>`, `<audio>`, and `<object>`.
+ */
+function hasReadableHtml(html: string): boolean {
+	if (!html) return false;
+	const cached = readableHtmlCache.get(html);
+	if (cached !== undefined) return cached;
+
+	let readable: boolean;
+	if (!html.includes('<')) {
+		readable = NON_WHITESPACE_REGEX.test(html.replace(NBSP_ENTITY_REGEX, ' '));
+	} else {
+		const stripped = html
+			.replace(HTML_COMMENT_REGEX, ' ')
+			.replace(NON_TEXT_BLOCK_REGEX, ' ')
+			.replace(HTML_TAG_REGEX, ' ')
+			.replace(NBSP_ENTITY_REGEX, ' ');
+		readable = NON_WHITESPACE_REGEX.test(stripped);
+	}
+
+	if (readableHtmlCache.size >= MAX_READABLE_CACHE_ENTRIES) {
+		readableHtmlCache.clear();
+	}
+	readableHtmlCache.set(html, readable);
+	return readable;
 }
 
 export function isPersistedQueryCache(

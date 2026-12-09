@@ -29,19 +29,20 @@ export function updateArticleReadStateInCachedQuery(
 	}
 
 	if ('pages' in value && Array.isArray(value.pages)) {
-		return {
-			...value,
-			pages: value.pages.map((page) => {
-				if (page && typeof page === 'object' && 'data' in page && Array.isArray(page.data)) {
-					return updateArticleListResponseReadState(
-						page as ApiListResponse<ArticleListItem>,
-						articleId,
-						read,
-					);
-				}
-				return page;
-			}),
-		};
+		let changed = false;
+		const pages = value.pages.map((page) => {
+			if (page && typeof page === 'object' && 'data' in page && Array.isArray(page.data)) {
+				const next = updateArticleListResponseReadState(
+					page as ApiListResponse<ArticleListItem>,
+					articleId,
+					read,
+				);
+				if (next !== page) changed = true;
+				return next;
+			}
+			return page;
+		});
+		return changed ? { ...value, pages } : value;
 	}
 
 	if ('data' in value && Array.isArray(value.data)) {
@@ -65,12 +66,13 @@ export function updateFeedArticlesReadStateInCachedQuery(
 	}
 
 	if ('pages' in value && Array.isArray(value.pages)) {
-		return {
-			...value,
-			pages: value.pages.map((page) =>
-				updateFeedArticlesReadStateInCachedQuery(page, feedIds, removeReadArticles),
-			),
-		};
+		let changed = false;
+		const pages = value.pages.map((page) => {
+			const next = updateFeedArticlesReadStateInCachedQuery(page, feedIds, removeReadArticles);
+			if (next !== page) changed = true;
+			return next;
+		});
+		return changed ? { ...value, pages } : value;
 	}
 
 	if ('data' in value && Array.isArray(value.data)) {
@@ -185,20 +187,24 @@ export function updateArticleQueries(
 	updater: (queryKey: QueryKey, value: unknown) => unknown,
 ) {
 	for (const [queryKey, value] of qc.getQueriesData({ queryKey: ['articles'] })) {
-		qc.setQueryData(queryKey, updater(queryKey, value));
+		const next = updater(queryKey, value);
+		if (next !== value) {
+			qc.setQueryData(queryKey, next);
+		}
 	}
 }
 
 export function applyArticleReadState(qc: QueryClient, articleId: string, read: boolean) {
 	qc.setQueryData<ArticleDetail>(articleQueryKey(articleId), (article) =>
-		article ? { ...article, isRead: read } : article,
+		article && article.isRead !== read ? { ...article, isRead: read } : article,
 	);
 	updateArticleQueries(qc, (_queryKey, value) =>
 		updateArticleReadStateInCachedQuery(value, articleId, read),
 	);
-	qc.setQueriesData({ queryKey: ['search'] }, (value) =>
-		updateArticleReadStateInCachedQuery(value, articleId, read),
-	);
+	for (const [queryKey, value] of qc.getQueriesData({ queryKey: ['search'] })) {
+		const next = updateArticleReadStateInCachedQuery(value, articleId, read);
+		if (next !== value) qc.setQueryData(queryKey, next);
+	}
 }
 
 export function updateOpenArticleByFeed(qc: QueryClient, feedIds: Set<string>) {

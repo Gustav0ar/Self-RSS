@@ -18,6 +18,26 @@ import {
 	readOfflineSnapshot,
 } from '@/lib/offline-store';
 
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+	if (a === b) return true;
+	if (a.size !== b.size) return false;
+	for (const id of a) {
+		if (!b.has(id)) return false;
+	}
+	return true;
+}
+
+function snapshotsEqual(a: OfflineSnapshot | null, b: OfflineSnapshot): boolean {
+	if (!a) return false;
+	return (
+		a.pendingCount === b.pendingCount &&
+		a.storageAvailable === b.storageAvailable &&
+		a.syncing === b.syncing &&
+		a.rejectedCount === b.rejectedCount &&
+		setsEqual(a.articleIds, b.articleIds)
+	);
+}
+
 const OfflineStatusContext = createContext<{
 	snapshot: OfflineSnapshot | null;
 	online: boolean;
@@ -34,6 +54,9 @@ const OfflineStatusContext = createContext<{
 	dismissRejections: () => {},
 });
 
+/** Separate context so per-row OfflineTextStatus does not re-render when sync/outbox counters change. */
+const OfflineArticleIdsContext = createContext<ReadonlySet<string> | null>(null);
+
 export function OfflineStatusProvider({
 	userId,
 	sessionOffline = false,
@@ -45,6 +68,7 @@ export function OfflineStatusProvider({
 }) {
 	const queryClient = useQueryClient();
 	const [snapshot, setSnapshot] = useState<OfflineSnapshot | null>(null);
+	const [articleIds, setArticleIds] = useState<ReadonlySet<string> | null>(null);
 	const [online, setOnline] = useState(() => navigator.onLine);
 	const [retrying, setRetrying] = useState(false);
 	const currentUser = useRef(userId);
@@ -67,8 +91,18 @@ export function OfflineStatusProvider({
 				const cachedArticles =
 					!cacheDirty && previous?.storageAvailable ? previous.articleIds : undefined;
 				cacheDirty = false;
-				previous = await readOfflineSnapshot(userId, cachedArticles);
-				if (!disposed) setSnapshot(previous);
+				const next = await readOfflineSnapshot(userId, cachedArticles);
+				if (disposed) break;
+				const nextIds =
+					previous && setsEqual(previous.articleIds, next.articleIds)
+						? previous.articleIds
+						: next.articleIds;
+				const stabilized = nextIds === next.articleIds ? next : { ...next, articleIds: nextIds };
+				if (!snapshotsEqual(previous, stabilized)) {
+					previous = stabilized;
+					setSnapshot(stabilized);
+					setArticleIds((prev) => (prev && setsEqual(prev, nextIds) ? prev : nextIds));
+				}
 			}
 			refreshing = false;
 		}
@@ -131,7 +165,10 @@ export function OfflineStatusProvider({
 			if (currentUser.current === userId) {
 				const next = latestSnapshot ?? (await readOfflineSnapshot(userId));
 				if (currentUser.current === userId) {
-					setSnapshot(next);
+					setSnapshot((prev) => (snapshotsEqual(prev, next) ? prev : next));
+					setArticleIds((prev) =>
+						prev && setsEqual(prev, next.articleIds) ? prev : next.articleIds,
+					);
 					setRetrying(false);
 				}
 			}
@@ -154,9 +191,19 @@ export function OfflineStatusProvider({
 		[dismissRejections, online, retry, retrying, sessionOffline, snapshot],
 	);
 
-	return <OfflineStatusContext.Provider value={value}>{children}</OfflineStatusContext.Provider>;
+	return (
+		<OfflineStatusContext.Provider value={value}>
+			<OfflineArticleIdsContext.Provider value={articleIds}>
+				{children}
+			</OfflineArticleIdsContext.Provider>
+		</OfflineStatusContext.Provider>
+	);
 }
 
 export function useOfflineStatus() {
 	return useContext(OfflineStatusContext);
+}
+
+export function useOfflineArticleIds() {
+	return useContext(OfflineArticleIdsContext);
 }

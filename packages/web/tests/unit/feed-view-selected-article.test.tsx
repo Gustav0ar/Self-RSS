@@ -105,6 +105,10 @@ vi.mock('@/providers/app-state', () => ({
 	useAppState: () => ({
 		feedSyncError: null,
 	}),
+	useFeedSyncState: () => ({
+		syncingFeedId: null,
+		feedSyncError: null,
+	}),
 }));
 
 vi.mock('@/providers/auth', () => ({

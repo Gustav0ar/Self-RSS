@@ -1,5 +1,6 @@
+import type { ArticleListItem } from '@self-feed/shared';
 import { CalendarDays, Search as SearchIcon, X } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 
 import { dedupeArticlePages } from '@/components/articles/feed-view-model';
 import { QueryFailure } from '@/components/query-failure';
@@ -14,30 +15,60 @@ interface SearchBarProps {
 	categoryId?: string;
 	query?: string;
 	scope?: SearchScope;
+	/** Optional debounce before syncing controlled query changes to URL/parent state. */
+	debounceQuerySyncMs?: number;
 	onQueryChange?: (query: string) => void;
 	onScopeChange?: (scope: SearchScope) => void;
 }
 
 const MAX_RENDERED_RESULTS = 80;
 
-export function SearchBar({
+export const SearchBar = memo(function SearchBar({
 	onSelectArticle,
 	categoryId,
 	query: controlledQuery,
 	scope: controlledScope,
+	debounceQuerySyncMs = 0,
 	onQueryChange,
 	onScopeChange,
 }: SearchBarProps) {
-	const [uncontrolledQuery, setUncontrolledQuery] = useState('');
+	const [uncontrolledQuery, setUncontrolledQuery] = useState(controlledQuery ?? '');
 	const [isOpen, setIsOpen] = useState(false);
 	const [activeIndex, setActiveIndex] = useState(-1);
 	const [uncontrolledScope, setUncontrolledScope] = useState<SearchScope>('all');
 	const listboxId = useId();
 	const containerRef = useRef<HTMLDivElement | null>(null);
 	const inputRef = useRef<HTMLInputElement | null>(null);
+	const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const lastExternalQueryRef = useRef(controlledQuery);
+	const useBufferedControlledQuery = debounceQuerySyncMs > 0 && controlledQuery !== undefined;
 	const prefetchArticle = usePrefetchArticle();
 	const shortcutsEnabled = usePreferences().data?.keyboardShortcutsEnabled ?? true;
-	const query = controlledQuery ?? uncontrolledQuery;
+
+	useEffect(() => {
+		if (!useBufferedControlledQuery) return;
+		if (controlledQuery !== lastExternalQueryRef.current) {
+			lastExternalQueryRef.current = controlledQuery;
+			if (syncTimerRef.current) {
+				clearTimeout(syncTimerRef.current);
+				syncTimerRef.current = null;
+			}
+			setUncontrolledQuery(controlledQuery ?? '');
+		}
+	}, [controlledQuery, useBufferedControlledQuery]);
+
+	useEffect(() => {
+		return () => {
+			if (syncTimerRef.current) {
+				clearTimeout(syncTimerRef.current);
+				syncTimerRef.current = null;
+			}
+		};
+	}, []);
+
+	const query = useBufferedControlledQuery
+		? uncontrolledQuery
+		: (controlledQuery ?? uncontrolledQuery);
 	const debouncedQuery = useDebouncedSearchTerm(query);
 	const scope = controlledScope ?? uncontrolledScope;
 	const activeCategoryId = scope === 'category' ? categoryId : undefined;
@@ -54,11 +85,25 @@ export function SearchBar({
 	} = useSearch(debouncedQuery, activeCategoryId);
 
 	const updateQuery = useCallback(
-		(nextQuery: string) => {
+		(nextQuery: string, immediate = false) => {
 			setUncontrolledQuery(nextQuery);
-			onQueryChange?.(nextQuery);
+			if (!onQueryChange) return;
+			if (syncTimerRef.current) {
+				clearTimeout(syncTimerRef.current);
+				syncTimerRef.current = null;
+			}
+			if (!useBufferedControlledQuery || immediate || nextQuery === '') {
+				lastExternalQueryRef.current = nextQuery;
+				onQueryChange(nextQuery);
+				return;
+			}
+			syncTimerRef.current = setTimeout(() => {
+				syncTimerRef.current = null;
+				lastExternalQueryRef.current = nextQuery;
+				onQueryChange(nextQuery);
+			}, debounceQuerySyncMs);
 		},
-		[onQueryChange],
+		[debounceQuerySyncMs, onQueryChange, useBufferedControlledQuery],
 	);
 
 	const updateScope = useCallback(
@@ -166,6 +211,28 @@ export function SearchBar({
 		}
 	}, [activeOptionId, showDropdown]);
 
+	const handleSelectResult = useCallback(
+		(id: string) => {
+			onSelectArticle(id);
+			setIsOpen(false);
+			setActiveIndex(-1);
+		},
+		[onSelectArticle],
+	);
+	const handleHoverResult = useCallback(
+		(index: number, id: string) => {
+			setActiveIndex(index);
+			void prefetchArticle(id);
+		},
+		[prefetchArticle],
+	);
+	const handleFocusResult = useCallback(
+		(id: string) => {
+			void prefetchArticle(id);
+		},
+		[prefetchArticle],
+	);
+
 	return (
 		<div className="relative" ref={containerRef}>
 			<div className="relative">
@@ -193,7 +260,7 @@ export function SearchBar({
 					<button
 						type="button"
 						onClick={() => {
-							updateQuery('');
+							updateQuery('', true);
 							inputRef.current?.focus();
 							setIsOpen(false);
 							setActiveIndex(-1);
@@ -263,63 +330,18 @@ export function SearchBar({
 								No results found
 							</div>
 						) : (
-							renderedResults.map((article, index) => {
-								const timeAgo = formatRelativeTime(article.displayedAt);
-								const isActive = index === activeIndex;
-								return (
-									<button
-										key={article.id}
-										id={`${listboxId}-option-${article.id}`}
-										type="button"
-										role="option"
-										aria-selected={isActive}
-										onClick={() => {
-											onSelectArticle(article.id);
-											setIsOpen(false);
-											setActiveIndex(-1);
-										}}
-										onMouseEnter={() => {
-											setActiveIndex(index);
-											void prefetchArticle(article.id);
-										}}
-										onFocus={() => void prefetchArticle(article.id)}
-										className={`grid w-full gap-3 rounded-2xl px-4 py-4 text-left hover:bg-accent sm:px-5 md:grid-cols-[1fr_auto] ${
-											isActive ? 'bg-accent' : ''
-										}`}
-									>
-										<div className="min-w-0">
-											<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-												<span className="font-medium text-foreground/80">{article.feedTitle}</span>
-												<span className="hidden text-muted-foreground/70 sm:inline">•</span>
-												{timeAgo ? (
-													<span className="inline-flex items-center gap-1">
-														<CalendarDays className="h-3.5 w-3.5" />
-														{timeAgo}
-													</span>
-												) : null}
-											</div>
-											<div className="mt-1 line-clamp-2 text-sm font-semibold leading-6 text-foreground sm:text-[0.95rem]">
-												{article.title}
-											</div>
-											{article.excerpt ? (
-												<p className="mt-2 line-clamp-4 text-sm leading-6 text-muted-foreground sm:line-clamp-3">
-													{article.excerpt}
-												</p>
-											) : null}
-										</div>
-										{article.heroImageUrl ? (
-											<img
-												src={article.heroImageUrl}
-												alt=""
-												loading="lazy"
-												decoding="async"
-												referrerPolicy="no-referrer"
-												className="hidden h-24 w-36 rounded-2xl object-cover md:block"
-											/>
-										) : null}
-									</button>
-								);
-							})
+							renderedResults.map((article, index) => (
+								<SearchResultRow
+									key={article.id}
+									article={article}
+									index={index}
+									listboxId={listboxId}
+									isActive={index === activeIndex}
+									onSelect={handleSelectResult}
+									onHover={handleHoverResult}
+									onFocusItem={handleFocusResult}
+								/>
+							))
 						)}
 					</div>
 					{hasNextPage && !reachedRenderLimit ? (
@@ -364,4 +386,69 @@ export function SearchBar({
 			) : null}
 		</div>
 	);
-}
+});
+
+const SearchResultRow = memo(function SearchResultRow({
+	article,
+	index,
+	listboxId,
+	isActive,
+	onSelect,
+	onHover,
+	onFocusItem,
+}: {
+	article: ArticleListItem;
+	index: number;
+	listboxId: string;
+	isActive: boolean;
+	onSelect: (id: string) => void;
+	onHover: (index: number, id: string) => void;
+	onFocusItem: (id: string) => void;
+}) {
+	const timeAgo = useMemo(() => formatRelativeTime(article.displayedAt), [article.displayedAt]);
+	return (
+		<button
+			id={`${listboxId}-option-${article.id}`}
+			type="button"
+			role="option"
+			aria-selected={isActive}
+			onClick={() => onSelect(article.id)}
+			onMouseEnter={() => onHover(index, article.id)}
+			onFocus={() => onFocusItem(article.id)}
+			className={`grid w-full gap-3 rounded-2xl px-4 py-4 text-left hover:bg-accent sm:px-5 md:grid-cols-[1fr_auto] ${
+				isActive ? 'bg-accent' : ''
+			}`}
+		>
+			<div className="min-w-0">
+				<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+					<span className="font-medium text-foreground/80">{article.feedTitle}</span>
+					<span className="hidden text-muted-foreground/70 sm:inline">•</span>
+					{timeAgo ? (
+						<span className="inline-flex items-center gap-1">
+							<CalendarDays className="h-3.5 w-3.5" />
+							{timeAgo}
+						</span>
+					) : null}
+				</div>
+				<div className="mt-1 line-clamp-2 text-sm font-semibold leading-6 text-foreground sm:text-[0.95rem]">
+					{article.title}
+				</div>
+				{article.excerpt ? (
+					<p className="mt-2 line-clamp-4 text-sm leading-6 text-muted-foreground sm:line-clamp-3">
+						{article.excerpt}
+					</p>
+				) : null}
+			</div>
+			{article.heroImageUrl ? (
+				<img
+					src={article.heroImageUrl}
+					alt=""
+					loading="lazy"
+					decoding="async"
+					referrerPolicy="no-referrer"
+					className="hidden h-24 w-36 rounded-2xl object-cover md:block"
+				/>
+			) : null}
+		</button>
+	);
+});

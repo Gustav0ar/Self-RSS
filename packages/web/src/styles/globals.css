@@ -127,7 +127,6 @@ textarea {
 		background-color 180ms ease,
 		border-color 180ms ease,
 		color 180ms ease,
-		box-shadow 180ms ease,
 		transform 180ms ease,
 		opacity 180ms ease;
 }
@@ -375,7 +374,6 @@ a:focus-visible {
 	margin: 0;
 	color: var(--color-card-foreground);
 	line-height: 1.82;
-	text-wrap: pretty;
 }
 
 .reader-content a {

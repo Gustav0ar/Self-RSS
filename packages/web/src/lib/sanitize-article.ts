@@ -239,7 +239,7 @@ export function getApprovedEmbedUrl(rawUrl: string): string | null {
 	return null;
 }
 
-function removeIframeAndEmptyParent(iframe: HTMLIFrameElement) {
+function removeIframeAndEmptyParent(iframe: Element) {
 	const parent = iframe.parentElement;
 	iframe.remove();
 	if (
@@ -265,97 +265,150 @@ function getPurify(): ReturnType<typeof DOMPurify> {
 	return cachedPurify;
 }
 
-/**
- * Apply presentation attributes the reader expects: lazy images, safe
- * cross-origin defaults on iframes, and `noopener noreferrer` on
- * outbound links, and omit a leading title already shown by the reader.
- * Run AFTER DOMPurify so the sanitizer's output
- * survives the round-trip.
- */
-function hardenRenderedHtml(html: string, articleTitle: string): string {
-	if (typeof DOMParser === 'undefined') return html;
+const MAX_SANITIZE_CACHE_ENTRIES = 64;
+const sanitizeCache = new Map<string, string>();
+const EXTERNAL_HTTP_REGEX = /^https?:\/\//i;
+const WHITESPACE_COLLAPSE_REGEX = /\s+/g;
+const EMPTY_CONTAINER_TAGS = new Set(['P', 'DIV', 'FIGURE', 'SECTION', 'ARTICLE']);
+const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const MEDIA_KEEP_TAGS = new Set(['IMG', 'VIDEO', 'AUDIO', 'IFRAME', 'PICTURE']);
+const LEADING_BLOCK_TAGS = new Set(['IMG', 'PICTURE', 'VIDEO', 'AUDIO', 'IFRAME', 'HR']);
 
-	const doc = new DOMParser().parseFromString(html, 'text/html');
-	const normalizeTitle = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase();
-	const heading = doc.querySelector('h1, h2, h3, h4, h5, h6');
-	if (
-		articleTitle.trim() &&
-		heading &&
-		normalizeTitle(heading.textContent ?? '') === normalizeTitle(articleTitle) &&
-		!heading.closest('blockquote, pre, table, ul, ol, details')
-	) {
-		// The reader owns the title, including for HTML already cached offline.
-		// Only remove a matching heading before any prose or media.
-		const prefix = doc.createRange();
-		prefix.selectNodeContents(doc.body);
-		prefix.setEndBefore(heading);
-		const leadingContent = prefix.cloneContents();
+let cachedSerializerDiv: HTMLDivElement | null = null;
+
+function normalizeTitleText(text: string): string {
+	return text.replace(WHITESPACE_COLLAPSE_REGEX, ' ').trim().toLowerCase();
+}
+
+function removeLeadingDuplicateTitle(root: DocumentFragment, articleTitle: string): void {
+	const normalizedTarget = normalizeTitleText(articleTitle);
+	if (!normalizedTarget) return;
+
+	// Walk in document order stopping at the first prose/media or matching heading.
+	const stack: Node[] = [];
+	for (let i = root.childNodes.length - 1; i >= 0; i -= 1) {
+		stack.push(root.childNodes[i]!);
+	}
+
+	while (stack.length > 0) {
+		const node = stack.pop()!;
+		if (node.nodeType === 3 /* TEXT_NODE */) {
+			if ((node.textContent ?? '').trim().length > 0) return;
+			continue;
+		}
+		if (node.nodeType !== 1 /* ELEMENT_NODE */) continue;
+		const el = node as Element;
+		const tag = el.tagName;
+		if (LEADING_BLOCK_TAGS.has(tag)) return;
 		if (
-			!leadingContent.textContent?.trim() &&
-			!leadingContent.querySelector('img, picture, video, audio, iframe, hr')
+			tag === 'BLOCKQUOTE' ||
+			tag === 'PRE' ||
+			tag === 'TABLE' ||
+			tag === 'UL' ||
+			tag === 'OL' ||
+			tag === 'DETAILS'
 		) {
-			heading.remove();
-		}
-	}
-
-	for (const img of doc.querySelectorAll('img')) {
-		promoteLinkedArticleImage(img);
-		img.setAttribute('loading', 'lazy');
-		img.setAttribute('decoding', 'async');
-		img.setAttribute('referrerpolicy', 'no-referrer');
-	}
-
-	for (const video of doc.querySelectorAll('video')) {
-		video.setAttribute('preload', 'metadata');
-		video.setAttribute('referrerpolicy', 'no-referrer');
-	}
-
-	for (const source of doc.querySelectorAll('source')) {
-		source.setAttribute('referrerpolicy', 'no-referrer');
-	}
-
-	for (const iframe of doc.querySelectorAll('iframe')) {
-		// `embedded-media` is a class the server's sanitizer stamps on
-		// approved embeds. The reader surfaces these in a dedicated
-		// media panel below the body, so we strip them from the main
-		// content stream here and let the panel re-render them from
-		// the `article.media` array.
-		if (iframe.classList.contains('embedded-media')) {
-			removeIframeAndEmptyParent(iframe);
+			if ((el.textContent ?? '').trim().length > 0) return;
 			continue;
 		}
-
-		const embedUrl = getApprovedEmbedUrl(iframe.getAttribute('src') ?? '');
-		if (!embedUrl) {
-			removeIframeAndEmptyParent(iframe);
-			continue;
+		if (HEADING_TAGS.has(tag)) {
+			if (normalizeTitleText(el.textContent ?? '') === normalizedTarget) {
+				el.remove();
+			}
+			return;
 		}
-
-		iframe.setAttribute('src', embedUrl);
-		iframe.setAttribute('loading', 'lazy');
-		iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-		iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
-	}
-
-	for (const anchor of doc.querySelectorAll('a[href]')) {
-		const href = anchor.getAttribute('href') ?? '';
-		// Only force external `target=_blank` to be safe; internal
-		// anchor links should stay in the SPA.
-		if (/^https?:\/\//i.test(href)) {
-			anchor.setAttribute('target', '_blank');
-			anchor.setAttribute('rel', 'noopener noreferrer nofollow');
+		for (let i = el.childNodes.length - 1; i >= 0; i -= 1) {
+			stack.push(el.childNodes[i]!);
 		}
 	}
+}
 
-	// Strip empty wrappers the API may have left behind around iframes
-	// it removed, otherwise they leave visible gaps in the layout.
-	for (const empty of doc.querySelectorAll('p, div, figure, section, article')) {
-		if (!empty.textContent?.trim() && !empty.querySelector('img, video, audio, iframe, picture')) {
-			empty.remove();
+/**
+ * Single-pass bottom-up hardening directly over DOMPurify's DocumentFragment.
+ * Avoids a second DOMParser parse, 7 separate querySelectorAll passes, and
+ * quadratic empty-container checks. Returns true if the subtree has visible
+ * text or kept media.
+ */
+function hardenNodeSubtree(node: Node): boolean {
+	let hasVisibleContent = false;
+	let child = node.firstChild;
+	while (child) {
+		const next = child.nextSibling;
+		if (child.nodeType === 3 /* TEXT_NODE */) {
+			if ((child.textContent ?? '').trim().length > 0) {
+				hasVisibleContent = true;
+			}
+		} else if (child.nodeType === 1 /* ELEMENT_NODE */) {
+			const el = child as Element;
+			const tag = el.tagName;
+
+			if (tag === 'IFRAME') {
+				if (el.classList.contains('embedded-media')) {
+					removeIframeAndEmptyParent(el);
+					child = next;
+					continue;
+				}
+				const embedUrl = getApprovedEmbedUrl(el.getAttribute('src') ?? '');
+				if (!embedUrl) {
+					removeIframeAndEmptyParent(el);
+					child = next;
+					continue;
+				}
+				el.setAttribute('src', embedUrl);
+				el.setAttribute('loading', 'lazy');
+				el.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+				el.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
+				hasVisibleContent = true;
+				child = next;
+				continue;
+			}
+
+			if (tag === 'IMG') {
+				promoteLinkedArticleImage(el);
+				el.setAttribute('loading', 'lazy');
+				el.setAttribute('decoding', 'async');
+				el.setAttribute('referrerpolicy', 'no-referrer');
+				hasVisibleContent = true;
+				child = next;
+				continue;
+			}
+
+			if (tag === 'VIDEO') {
+				el.setAttribute('preload', 'metadata');
+				el.setAttribute('referrerpolicy', 'no-referrer');
+				hardenNodeSubtree(el);
+				hasVisibleContent = true;
+				child = next;
+				continue;
+			}
+
+			if (tag === 'SOURCE') {
+				el.setAttribute('referrerpolicy', 'no-referrer');
+				child = next;
+				continue;
+			}
+
+			const childHasContent = hardenNodeSubtree(el);
+
+			if (tag === 'A') {
+				const href = el.getAttribute('href');
+				if (href && EXTERNAL_HTTP_REGEX.test(href)) {
+					el.setAttribute('target', '_blank');
+					el.setAttribute('rel', 'noopener noreferrer nofollow');
+				}
+			}
+
+			if (MEDIA_KEEP_TAGS.has(tag)) {
+				hasVisibleContent = true;
+			} else if (EMPTY_CONTAINER_TAGS.has(tag) && !childHasContent) {
+				el.remove();
+			} else if (childHasContent) {
+				hasVisibleContent = true;
+			}
 		}
+		child = next;
 	}
-
-	return doc.body.innerHTML;
+	return hasVisibleContent;
 }
 
 /**
@@ -367,16 +420,45 @@ function hardenRenderedHtml(html: string, articleTitle: string): string {
  */
 export function sanitizeArticleHtml(dirty: string | null | undefined, articleTitle = ''): string {
 	if (!dirty) return '';
-	let cleaned: string;
+	const cacheKey = `${articleTitle}\0${dirty}`;
+	const cached = sanitizeCache.get(cacheKey);
+	if (cached !== undefined) {
+		// Refresh LRU position
+		sanitizeCache.delete(cacheKey);
+		sanitizeCache.set(cacheKey, cached);
+		return cached;
+	}
+
+	let fragment: DocumentFragment;
 	try {
-		cleaned = getPurify().sanitize(dirty, SANITIZE_OPTIONS) as string;
+		const result = getPurify().sanitize(dirty, {
+			...SANITIZE_OPTIONS,
+			RETURN_DOM_FRAGMENT: true,
+		});
+		if (typeof result === 'string') {
+			return result;
+		}
+		fragment = result as DocumentFragment;
 	} catch {
-		// If the sanitizer throws unexpectedly (e.g. malformed input,
-		// internal error), return an empty string rather than the raw
-		// content. The server's guarantee means the input is expected
-		// to be safe, but a sanitizer failure is not the same as
-		// "safe by guarantee" — the safest response is to show nothing.
 		return '';
 	}
-	return hardenRenderedHtml(cleaned, articleTitle);
+
+	if (articleTitle) {
+		removeLeadingDuplicateTitle(fragment, articleTitle);
+	}
+	hardenNodeSubtree(fragment);
+
+	if (!cachedSerializerDiv) {
+		cachedSerializerDiv = document.createElement('div');
+	}
+	cachedSerializerDiv.replaceChildren(fragment);
+	const output = cachedSerializerDiv.innerHTML;
+	cachedSerializerDiv.replaceChildren();
+
+	if (sanitizeCache.size >= MAX_SANITIZE_CACHE_ENTRIES) {
+		const oldestKey = sanitizeCache.keys().next().value;
+		if (oldestKey !== undefined) sanitizeCache.delete(oldestKey);
+	}
+	sanitizeCache.set(cacheKey, output);
+	return output;
 }

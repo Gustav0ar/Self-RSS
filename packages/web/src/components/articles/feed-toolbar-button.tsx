@@ -1,3 +1,5 @@
+import { Filter, RefreshCw } from 'lucide-react';
+import { memo } from 'react';
 import { cn } from '@/lib/utils';
 
 export function FeedToolbarButton({
@@ -34,3 +36,39 @@ export function FeedToolbarButton({
 		</button>
 	);
 }
+
+/** Action button rendered when the article list is empty. */
+export const FeedEmptyAction = memo(function FeedEmptyAction({
+	unreadOnly,
+	savedOnly,
+	refreshDisabled,
+	refreshTitle,
+	onShowAll,
+	onRefresh,
+}: {
+	unreadOnly: boolean;
+	savedOnly: boolean;
+	refreshDisabled: boolean;
+	refreshTitle?: string;
+	onShowAll: () => void;
+	onRefresh: () => void;
+}) {
+	if (unreadOnly) {
+		return (
+			<FeedToolbarButton onClick={onShowAll} label="Show all articles">
+				<Filter className="h-3.5 w-3.5" />
+			</FeedToolbarButton>
+		);
+	}
+	if (savedOnly) return null;
+	return (
+		<FeedToolbarButton
+			onClick={onRefresh}
+			label="Refresh articles"
+			disabled={refreshDisabled}
+			title={refreshTitle}
+		>
+			<RefreshCw className="h-3.5 w-3.5" />
+		</FeedToolbarButton>
+	);
+});

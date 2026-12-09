@@ -1,6 +1,5 @@
 import { Outlet, useRouter, useRouterState } from '@tanstack/react-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { LoginPage } from '@/components/auth/login-page';
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { KeyboardHelp } from '@/components/help/keyboard-help';
 import { isTopmostDialog } from '@/components/ui/dialog';
@@ -12,7 +11,7 @@ import {
 	isAccentColor,
 	normalizeDensityPreference,
 } from '@/lib/preferences';
-import { useAppState } from '@/providers/app-state';
+import { useFeedScopeState } from '@/providers/app-state';
 import { useAuth } from '@/providers/auth';
 import { OfflineStatusProvider } from '@/providers/offline-status';
 import { useTheme } from '@/providers/theme';
@@ -25,68 +24,129 @@ import { Sidebar } from './sidebar';
 import { SyncStatusLine } from './sync-status-line';
 import { TopBar } from './top-bar';
 
+const LazyLoginPage = lazy(() =>
+	import('@/components/auth/login-page').then((module) => ({ default: module.LoginPage })),
+);
+
 export function RootLayout() {
 	const router = useRouter();
 	const routeSearch = useRouterState({
 		select: (state) => validateArticleRouteSearch(state.location.search as Record<string, unknown>),
+		structuralSharing: true,
 	});
 	const { isAuthenticated, isLoading, isOffline, user } = useAuth();
-	const { selectedFeedId, selectedCategoryId } = useAppState();
+	const { selectedFeedId, selectedCategoryId } = useFeedScopeState();
 	const [sidebarOpen, setSidebarOpen] = useState(false);
+	const openSidebar = useCallback(() => setSidebarOpen(true), []);
 	const closeSidebar = useCallback(() => setSidebarOpen(false), []);
 	const searchQuery = routeSearch.q ?? '';
 	const searchScope = routeSearch.searchScope ?? 'all';
 	const savedOnly = routeSearch.savedOnly ?? false;
 	useReadStateSync(isAuthenticated);
 
-	function navigateToArticle(articleId: string) {
-		void router.navigate({
+	const navStateRef = useRef({
+		router,
+		selectedFeedId,
+		selectedCategoryId,
+		savedOnly,
+		searchQuery,
+		searchScope,
+	});
+	navStateRef.current = {
+		router,
+		selectedFeedId,
+		selectedCategoryId,
+		savedOnly,
+		searchQuery,
+		searchScope,
+	};
+
+	const navigateToArticle = useCallback((articleId: string) => {
+		const s = navStateRef.current;
+		void s.router.navigate({
 			to: '/articles/$articleId',
 			params: { articleId },
 			search: buildArticleRouteSearch({
-				feedId: selectedFeedId,
-				categoryId: selectedCategoryId,
-				savedOnly,
-				q: searchQuery,
-				searchScope,
+				feedId: s.selectedFeedId,
+				categoryId: s.selectedCategoryId,
+				savedOnly: s.savedOnly,
+				q: s.searchQuery,
+				searchScope: s.searchScope,
 			}),
 		});
-	}
+	}, []);
 
-	function buildCurrentSearch(overrides: { q?: string; searchScope?: SearchScope } = {}) {
-		return buildArticleRouteSearch({
-			feedId: selectedFeedId,
-			categoryId: selectedCategoryId,
-			savedOnly,
-			q: searchQuery,
-			searchScope,
-			...overrides,
-		});
-	}
-
-	function updateSearchQuery(q: string) {
-		void router.navigate({
+	const updateSearchQuery = useCallback((q: string) => {
+		const s = navStateRef.current;
+		void s.router.navigate({
 			to: '.',
-			search: buildCurrentSearch({ q }),
+			search: buildArticleRouteSearch({
+				feedId: s.selectedFeedId,
+				categoryId: s.selectedCategoryId,
+				savedOnly: s.savedOnly,
+				q,
+				searchScope: s.searchScope,
+			}),
 			replace: true,
 		});
-	}
+	}, []);
 
-	function updateSearchScope(nextScope: SearchScope) {
-		void router.navigate({
+	const updateSearchScope = useCallback((nextScope: SearchScope) => {
+		const s = navStateRef.current;
+		void s.router.navigate({
 			to: '.',
-			search: buildCurrentSearch({ searchScope: nextScope }),
+			search: buildArticleRouteSearch({
+				feedId: s.selectedFeedId,
+				categoryId: s.selectedCategoryId,
+				savedOnly: s.savedOnly,
+				q: s.searchQuery,
+				searchScope: nextScope,
+			}),
 			replace: true,
 		});
-	}
+	}, []);
 
-	function navigateHome(search = buildArticleRouteSearch()) {
+	const navigateHome = useCallback((search = buildArticleRouteSearch()) => {
+		const { router: activeRouter } = navStateRef.current;
 		if (Object.keys(search).length === 0) {
-			void router.navigate({ to: '/' });
+			void activeRouter.navigate({ to: '/' });
 			return;
 		}
-		void router.navigate({ to: '/', search });
-	}
+		void activeRouter.navigate({ to: '/', search });
+	}, []);
+
+	const handleSelectAll = useCallback(() => {
+		const s = navStateRef.current;
+		setSidebarOpen(false);
+		navigateHome(buildArticleRouteSearch({ q: s.searchQuery, searchScope: s.searchScope }));
+	}, [navigateHome]);
+
+	const handleSelectSaved = useCallback(() => {
+		setSidebarOpen(false);
+		navigateHome(buildArticleRouteSearch({ savedOnly: true }));
+	}, [navigateHome]);
+
+	const handleSelectFeed = useCallback(
+		(feedId: string) => {
+			const s = navStateRef.current;
+			setSidebarOpen(false);
+			navigateHome(
+				buildArticleRouteSearch({ feedId, q: s.searchQuery, searchScope: s.searchScope }),
+			);
+		},
+		[navigateHome],
+	);
+
+	const handleSelectCategory = useCallback(
+		(categoryId: string) => {
+			const s = navStateRef.current;
+			setSidebarOpen(false);
+			navigateHome(
+				buildArticleRouteSearch({ categoryId, q: s.searchQuery, searchScope: s.searchScope }),
+			);
+		},
+		[navigateHome],
+	);
 
 	if (isLoading) {
 		return (
@@ -99,7 +159,19 @@ export function RootLayout() {
 	}
 
 	if (!isAuthenticated) {
-		return <LoginPage />;
+		return (
+			<Suspense
+				fallback={
+					<div className="flex h-full items-center justify-center px-6">
+						<div className="surface-card motion-scale rounded-3xl px-8 py-6 text-center">
+							<p className="text-sm text-muted-foreground">Loading...</p>
+						</div>
+					</div>
+				}
+			>
+				<LazyLoginPage />
+			</Suspense>
+		);
 	}
 
 	return (
@@ -108,7 +180,7 @@ export function RootLayout() {
 			<div className="flex h-full min-h-0 flex-col rounded-2xl">
 				<TopBar
 					onSelectArticle={navigateToArticle}
-					onOpenSidebar={() => setSidebarOpen(true)}
+					onOpenSidebar={openSidebar}
 					categoryId={selectedCategoryId}
 					searchQuery={searchQuery}
 					searchScope={searchScope}
@@ -120,28 +192,10 @@ export function RootLayout() {
 						selectedFeedId={selectedFeedId}
 						selectedCategoryId={selectedCategoryId}
 						savedOnly={savedOnly}
-						onSelectAll={() => {
-							setSidebarOpen(false);
-							navigateHome(buildArticleRouteSearch({ q: searchQuery, searchScope }));
-						}}
-						onSelectSaved={() => {
-							setSidebarOpen(false);
-							navigateHome(buildArticleRouteSearch({ savedOnly: true }));
-						}}
-						onSelectFeed={(feedId) => {
-							setSidebarOpen(false);
-							navigateHome(buildArticleRouteSearch({ feedId, q: searchQuery, searchScope }));
-						}}
-						onSelectCategory={(categoryId) => {
-							setSidebarOpen(false);
-							navigateHome(
-								buildArticleRouteSearch({
-									categoryId,
-									q: searchQuery,
-									searchScope,
-								}),
-							);
-						}}
+						onSelectAll={handleSelectAll}
+						onSelectSaved={handleSelectSaved}
+						onSelectFeed={handleSelectFeed}
+						onSelectCategory={handleSelectCategory}
 					/>
 					<OfflineStatusProvider
 						key={user?.id}
@@ -167,28 +221,10 @@ export function RootLayout() {
 						selectedFeedId={selectedFeedId}
 						selectedCategoryId={selectedCategoryId}
 						savedOnly={savedOnly}
-						onSelectAll={() => {
-							setSidebarOpen(false);
-							navigateHome(buildArticleRouteSearch({ q: searchQuery, searchScope }));
-						}}
-						onSelectSaved={() => {
-							setSidebarOpen(false);
-							navigateHome(buildArticleRouteSearch({ savedOnly: true }));
-						}}
-						onSelectFeed={(feedId) => {
-							setSidebarOpen(false);
-							navigateHome(buildArticleRouteSearch({ feedId, q: searchQuery, searchScope }));
-						}}
-						onSelectCategory={(categoryId) => {
-							setSidebarOpen(false);
-							navigateHome(
-								buildArticleRouteSearch({
-									categoryId,
-									q: searchQuery,
-									searchScope,
-								}),
-							);
-						}}
+						onSelectAll={handleSelectAll}
+						onSelectSaved={handleSelectSaved}
+						onSelectFeed={handleSelectFeed}
+						onSelectCategory={handleSelectCategory}
 					/>
 				</MobileSidebarDrawer>
 			) : null}
@@ -281,7 +317,7 @@ function MobileSidebarDrawer({ onClose, children }: MobileSidebarDrawerProps) {
 	);
 }
 
-function PreferenceRuntimeStyles() {
+const PreferenceRuntimeStyles = memo(function PreferenceRuntimeStyles() {
 	const { data: prefs } = usePreferences();
 	const { resolvedTheme } = useTheme();
 
@@ -326,7 +362,7 @@ function PreferenceRuntimeStyles() {
 	}, []);
 
 	return null;
-}
+});
 
 function applyAccentOverride(
 	root: HTMLElement,

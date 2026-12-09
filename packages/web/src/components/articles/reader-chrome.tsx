@@ -4,14 +4,42 @@ import { useEffect, useRef } from 'react';
 
 const WORDS_PER_MINUTE = 220;
 
+/** Count whitespace-separated words in plain text or HTML without allocating intermediate arrays. */
+function countWords(source: string, stripHtml: boolean): number {
+	let words = 0;
+	let inWord = false;
+	let inTag = false;
+	for (let i = 0; i < source.length; i += 1) {
+		const code = source.charCodeAt(i);
+		if (stripHtml) {
+			if (code === 60 /* < */) {
+				inTag = true;
+				inWord = false;
+				continue;
+			}
+			if (inTag) {
+				if (code === 62 /* > */) inTag = false;
+				continue;
+			}
+		}
+		const isSpace = code <= 32 || code === 160;
+		if (isSpace) {
+			inWord = false;
+		} else if (!inWord) {
+			inWord = true;
+			words += 1;
+		}
+	}
+	return words;
+}
+
 /** Estimate reading time in whole minutes for articles with at least 20 words. */
 export function estimateReadingMinutes(
 	contentText: string | null | undefined,
 	html: string,
 ): number | null {
-	const text = (contentText?.trim() || html.replace(/<[^>]+>/g, ' ')).trim();
-	if (!text) return null;
-	const words = text.split(/\s+/).filter(Boolean).length;
+	const hasContentText = contentText != null && contentText.trim().length > 0;
+	const words = hasContentText ? countWords(contentText, false) : countWords(html, true);
 	if (words < 20) return null;
 	return Math.max(1, Math.round(words / WORDS_PER_MINUTE));
 }

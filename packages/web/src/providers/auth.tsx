@@ -22,12 +22,12 @@ import {
 	setSessionOwner,
 	setTokens,
 } from '../lib/api';
+import { shouldPersistQuery } from '../lib/offline-query-cache';
 import {
 	clearOfflineQueryCache,
 	clearOfflineState,
 	flushOfflineArticleMutations,
-	isSignedOutLocally,
-	loadOfflineUser,
+	loadBootstrapOfflineState,
 	persistQueryClient,
 	restoreQueryClient,
 	saveOfflineUser,
@@ -97,8 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 			session.current = { userId: nextUser.id, signal };
 			await restoreQueryClient(queryClient, nextUser.id);
 			if (signal.aborted) return false;
-			if (!offline) await saveOfflineUser(nextUser);
-			if (signal.aborted) return false;
+			if (!offline) void saveOfflineUser(nextUser);
 			setProductAnalyticsUser(nextUser.id);
 			trackProductAnalyticsAppOpen(nextUser.id);
 			setIsAuthenticated(true);
@@ -201,14 +200,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
 		const bootstrap = async () => {
 			loadTokens();
-			if (await isSignedOutLocally()) {
+			const { signedOut: locallySignedOut, user: offlineUser } = await loadBootstrapOfflineState();
+			if (locallySignedOut) {
 				queryClient.clear();
 				clearTokens();
 				if (!cancelled) setIsLoading(false);
 				return;
 			}
 
-			const offlineUser = await loadOfflineUser();
 			if (!getAccessToken()) await refreshAccessToken();
 
 			if (!getAccessToken()) {
@@ -229,8 +228,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 					await clearOfflineState(offlineUser.id, { keepPendingChanges: true });
 				}
 				if (!(await restoreSession(response.data, false))) return;
-				void flushOfflineArticleMutations().then(() => {
-					void queryClient.invalidateQueries();
+				// Only invalidate queries if queued offline mutations were actually flushed,
+				// preventing an unconditional double-fetch of every startup query on clean loads.
+				void flushOfflineArticleMutations().then((results) => {
+					if (results.length > 0) void queryClient.invalidateQueries();
 				});
 				void flushProductAnalyticsEvents();
 			} catch (error) {
@@ -261,7 +262,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 			if (persistTimer) clearTimeout(persistTimer);
 			persistTimer = setTimeout(persist, 2_000);
 		};
-		const unsubscribe = queryClient.getQueryCache().subscribe(schedulePersist);
+		const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+			if (
+				event.type === 'updated' &&
+				(event.action.type === 'success' || event.action.type === 'setState') &&
+				shouldPersistQuery(event.query.queryKey)
+			) {
+				schedulePersist();
+			}
+		});
 		window.addEventListener('pagehide', persist);
 		return () => {
 			unsubscribe();

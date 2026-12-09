@@ -9,7 +9,7 @@ import {
 	TriangleAlert,
 	X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { feedHealthFingerprint, feedHealthIssue } from '@/lib/feed-health';
 import { cn } from '@/lib/utils';
 import { SidebarActionsMenu } from './sidebar-actions-menu';
@@ -67,7 +67,11 @@ type CategoryTreeHandlers = Pick<
 	| 'onDeleteFeed'
 >;
 
-export function SidebarTree({
+const NOOP = () => {};
+const EMPTY_FEEDS: FeedWithCounts[] = [];
+const EMPTY_CHILD_CATEGORIES: CategoryWithCounts[] = [];
+
+export const SidebarTree = memo(function SidebarTree({
 	totalUnread,
 	selectedFeedId,
 	selectedCategoryId,
@@ -78,7 +82,7 @@ export function SidebarTree({
 	expandedCategories,
 	categoryFeedMap,
 	onSelectAll,
-	onSelectSaved = () => {},
+	onSelectSaved = NOOP,
 	onSelectFeed,
 	onSelectCategory,
 	onToggleCategory,
@@ -95,10 +99,14 @@ export function SidebarTree({
 	onEditFeed,
 	onDeleteFeed,
 }: SidebarTreeProps) {
-	const failedFeeds = uniqueFeeds(uncategorizedFeeds, categoryFeedMap).filter(
-		(feed) => feedHealthIssue(feed)?.severity === 'error',
+	const failedFeeds = useMemo(
+		() =>
+			uniqueFeeds(uncategorizedFeeds, categoryFeedMap).filter(
+				(feed) => feedHealthIssue(feed)?.severity === 'error',
+			),
+		[categoryFeedMap, uncategorizedFeeds],
 	);
-	const healthFingerprint = feedHealthFingerprint(failedFeeds);
+	const healthFingerprint = useMemo(() => feedHealthFingerprint(failedFeeds), [failedFeeds]);
 	const [dismissedHealthFingerprint, setDismissedHealthFingerprint] = useState<string | null>(null);
 	const [reorderAnnouncement, setReorderAnnouncement] = useState('');
 	useEffect(() => {
@@ -106,26 +114,48 @@ export function SidebarTree({
 	}, [healthFingerprint]);
 	const showHealthSummary =
 		failedFeeds.length > 0 && dismissedHealthFingerprint !== healthFingerprint;
-	const categoryHandlers: CategoryTreeHandlers = {
-		selectedFeedId,
-		selectedCategoryId,
-		expandedCategories,
-		categoryFeedMap,
-		onSelectFeed,
-		onSelectCategory,
-		onToggleCategory,
-		onReorderCategory,
-		draggingCategoryId,
-		dragOverCategoryId,
-		onCategoryDragStart,
-		onCategoryDragEnd,
-		onCategoryDragOver,
-		onCategoryDragLeave,
-		onEditCategory,
-		onDeleteCategory,
-		onEditFeed,
-		onDeleteFeed,
-	};
+	const categoryHandlers = useMemo<CategoryTreeHandlers>(
+		() => ({
+			selectedFeedId,
+			selectedCategoryId,
+			expandedCategories,
+			categoryFeedMap,
+			onSelectFeed,
+			onSelectCategory,
+			onToggleCategory,
+			onReorderCategory,
+			draggingCategoryId,
+			dragOverCategoryId,
+			onCategoryDragStart,
+			onCategoryDragEnd,
+			onCategoryDragOver,
+			onCategoryDragLeave,
+			onEditCategory,
+			onDeleteCategory,
+			onEditFeed,
+			onDeleteFeed,
+		}),
+		[
+			categoryFeedMap,
+			dragOverCategoryId,
+			draggingCategoryId,
+			expandedCategories,
+			onCategoryDragEnd,
+			onCategoryDragLeave,
+			onCategoryDragOver,
+			onCategoryDragStart,
+			onDeleteCategory,
+			onDeleteFeed,
+			onEditCategory,
+			onEditFeed,
+			onReorderCategory,
+			onSelectCategory,
+			onSelectFeed,
+			onToggleCategory,
+			selectedCategoryId,
+			selectedFeedId,
+		],
+	);
 
 	return (
 		<nav className="flex-1 overflow-auto px-2.5 pb-2.5 pt-2.5">
@@ -266,7 +296,7 @@ export function SidebarTree({
 			</div>
 		</nav>
 	);
-}
+});
 
 function uniqueFeeds(
 	uncategorizedFeeds: FeedWithCounts[],
@@ -279,7 +309,7 @@ function uniqueFeeds(
 	return [...byId.values()];
 }
 
-function CategoryTreeRow({
+const CategoryTreeRow = memo(function CategoryTreeRow({
 	category,
 	siblingCategories,
 	siblingIndex,
@@ -311,8 +341,8 @@ function CategoryTreeRow({
 	onAnnounce: (message: string) => void;
 } & CategoryTreeHandlers) {
 	const isExpanded = expandedCategories.has(category.id);
-	const categoryFeeds = categoryFeedMap.get(category.id) ?? [];
-	const childCategories = category.children ?? [];
+	const categoryFeeds = categoryFeedMap.get(category.id) ?? EMPTY_FEEDS;
+	const childCategories = category.children ?? EMPTY_CHILD_CATEGORIES;
 	const categoryUnread = category.unreadCount ?? 0;
 	const hasNestedRows = categoryFeeds.length > 0 || childCategories.length > 0;
 	const isDragging = draggingCategoryId === category.id;
@@ -490,9 +520,9 @@ function CategoryTreeRow({
 			) : null}
 		</div>
 	);
-}
+});
 
-function FeedTreeRow({
+const FeedTreeRow = memo(function FeedTreeRow({
 	feed,
 	selectedFeedId,
 	onSelectFeed,
@@ -505,7 +535,7 @@ function FeedTreeRow({
 	onEditFeed: (feed: FeedWithCounts) => void;
 	onDeleteFeed: (feed: FeedWithCounts) => void;
 }) {
-	const healthIssue = feedHealthIssue(feed);
+	const healthIssue = useMemo(() => feedHealthIssue(feed), [feed]);
 	const healthDescriptionId = `feed-health-${feed.id}`;
 	const [failedFaviconUrl, setFailedFaviconUrl] = useState<string | null>(null);
 	const showFavicon = Boolean(feed.faviconUrl && feed.faviconUrl !== failedFaviconUrl);
@@ -569,7 +599,7 @@ function FeedTreeRow({
 			) : null}
 		</div>
 	);
-}
+});
 
 function SidebarOverflowText({ text }: { text: string }) {
 	return (

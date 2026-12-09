@@ -42,11 +42,15 @@ const ROW_HEIGHT_PX = {
 	comfortable: 102,
 	compact: 76,
 } as const;
+const ROW_STYLES = {
+	comfortable: { height: `${ROW_HEIGHT_PX.comfortable}px` },
+	compact: { height: `${ROW_HEIGHT_PX.compact}px` },
+} as const;
 const ROW_GAP_PX = 6; // matches `space-y-1.5`
 const ROW_OVERSCAN = 6;
 const SKELETON_IDS = Array.from({ length: 8 }, (_, i) => `skeleton-${i}`);
 
-export function ArticleList({
+export const ArticleList = memo(function ArticleList({
 	articles,
 	selectedId,
 	onSelect,
@@ -67,6 +71,7 @@ export function ArticleList({
 	const lastScrolledSelectedIdRef = useRef<string | null>(null);
 
 	const rowHeight = ROW_HEIGHT_PX[density];
+	const rowStyle = ROW_STYLES[density];
 	const rowSize = rowHeight + ROW_GAP_PX;
 
 	const virtualizer = useVirtualizer({
@@ -76,6 +81,13 @@ export function ArticleList({
 		estimateSize: () => rowSize,
 		overscan: ROW_OVERSCAN,
 	});
+	const prevRowSizeRef = useRef(rowSize);
+	useEffect(() => {
+		if (prevRowSizeRef.current !== rowSize) {
+			prevRowSizeRef.current = rowSize;
+			virtualizer.measure();
+		}
+	}, [rowSize, virtualizer]);
 
 	const maybeLoadMore = useCallback(() => {
 		if (!hasMore || !onLoadMore || loadingMore) {
@@ -84,10 +96,15 @@ export function ArticleList({
 		onLoadMore();
 	}, [hasMore, loadingMore, onLoadMore]);
 
-	// Stable callback for `onPrefetch` so the memoized ArticleRow does
-	// not see a fresh function on every parent render. The row receives
-	// the article's id via `data-article-id` and reads it from the
-	// event target, so we don't need a per-row closure.
+	// Stable callbacks for `onSelect` / `onPrefetch` so the memoized ArticleRow
+	// never receives fresh closures on parent renders.
+	const stableSelect = useCallback(
+		(event: React.MouseEvent<HTMLButtonElement>) => {
+			const id = event.currentTarget.getAttribute('data-article-id');
+			if (id) onSelect(id);
+		},
+		[onSelect],
+	);
 	const stablePrefetch = useCallback(
 		(event: React.FocusEvent<HTMLElement> | React.PointerEvent<HTMLElement>) => {
 			if (!onPrefetch) return;
@@ -111,12 +128,20 @@ export function ArticleList({
 	// trigger from the non-virtualized version.
 	const virtualItems = virtualizer.getVirtualItems();
 	const lastVisibleIndex = virtualItems[virtualItems.length - 1]?.index ?? 0;
-	const visibleArticles = virtualItems
-		.filter((item) => item.index >= 0 && item.index < articles.length)
-		.slice(0, 4)
-		.map((item) => articles[item.index])
-		.filter((article): article is ArticleListItemData => article != null);
-	const visibleArticlesKey = visibleArticles.map((article) => article.id).join('|');
+	const visibleArticles: ArticleListItemData[] = [];
+	let visibleArticlesKey = '';
+	for (let i = 0; i < virtualItems.length && visibleArticles.length < 4; i += 1) {
+		const idx = virtualItems[i]!.index;
+		if (idx >= 0 && idx < articles.length) {
+			const article = articles[idx];
+			if (article) {
+				visibleArticles.push(article);
+				visibleArticlesKey = visibleArticlesKey
+					? `${visibleArticlesKey}|${article.id}`
+					: article.id;
+			}
+		}
+	}
 	const visibleArticlesRef = useRef(visibleArticles);
 	visibleArticlesRef.current = visibleArticles;
 	useEffect(() => {
@@ -238,18 +263,19 @@ export function ArticleList({
 									top: 0,
 									left: 0,
 									width: '100%',
+									contain: 'layout style paint',
 									transform: `translateY(${virtualRow.start}px)`,
 								}}
 							>
 								<ArticleRow
 									article={article}
 									isSelected={article.id === selectedId}
-									onSelect={onSelect}
+									onSelect={stableSelect}
 									onPrefetch={onPrefetch ? stablePrefetch : undefined}
 									onToggleSaved={onToggleSaved ? stableToggleSaved : undefined}
 									savedActionsDisabled={savedActionsDisabled}
 									density={density}
-									style={{ height: `${rowHeight}px` }}
+									style={rowStyle}
 								/>
 							</div>
 						);
@@ -267,7 +293,7 @@ export function ArticleList({
 			</div>
 		</div>
 	);
-}
+});
 
 function ArticleRowImpl({
 	article,
@@ -281,7 +307,7 @@ function ArticleRowImpl({
 }: {
 	article: ArticleListItemData;
 	isSelected: boolean;
-	onSelect: (id: string) => void;
+	onSelect: (event: React.MouseEvent<HTMLButtonElement>) => void;
 	onPrefetch?: (event: React.FocusEvent<HTMLElement> | React.PointerEvent<HTMLElement>) => void;
 	onToggleSaved?: (event: React.MouseEvent<HTMLButtonElement>) => void;
 	savedActionsDisabled: boolean;
@@ -302,7 +328,7 @@ function ArticleRowImpl({
 		>
 			<button
 				type="button"
-				onClick={() => onSelect(article.id)}
+				onClick={onSelect}
 				onFocus={onPrefetch}
 				onPointerEnter={onPrefetch}
 				data-article-id={article.id}

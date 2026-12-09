@@ -1,6 +1,6 @@
 import type { CategoryWithCounts, FeedWithCounts } from '@self-feed/shared';
 import { Download, FolderPlus, Radio, Upload } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import type { CategoryReorderHandler } from './sidebar-reorder';
 import { SidebarTree } from './sidebar-tree';
@@ -42,7 +42,9 @@ interface SidebarBodyProps {
 	onDeleteFeed: (feed: FeedWithCounts) => void;
 }
 
-export function SidebarBody({
+const NOOP = () => {};
+
+export const SidebarBody = memo(function SidebarBody({
 	totalUnread,
 	feeds,
 	hasCategories,
@@ -56,7 +58,7 @@ export function SidebarBody({
 	categoryFeedMap,
 	exportError,
 	onSelectAll,
-	onSelectSaved = () => {},
+	onSelectSaved = NOOP,
 	onSelectFeed,
 	onSelectCategory,
 	onToggleCategory,
@@ -156,7 +158,7 @@ export function SidebarBody({
 			/>
 		</>
 	);
-}
+});
 
 function SidebarAction({
 	label,

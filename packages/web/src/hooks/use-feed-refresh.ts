@@ -20,7 +20,7 @@ import {
 	readLastFeedRefreshRequestId,
 	rememberFeedRefreshRequestId,
 } from '@/lib/feed-sync-status';
-import { useAppState } from '@/providers/app-state';
+import { useAppStateActions, useFeedSyncState } from '@/providers/app-state';
 
 interface RefreshOptions {
 	force?: boolean;
@@ -59,7 +59,8 @@ export function useFeedRefresh(categoryId?: string) {
 		enabled: false,
 		staleTime: Number.POSITIVE_INFINITY,
 	});
-	const { feedSyncError, setFeedSyncError, setSyncingFeedId, syncingFeedId } = useAppState();
+	const { feedSyncError, syncingFeedId } = useFeedSyncState();
+	const { setFeedSyncError, setSyncingFeedId } = useAppStateActions();
 	const [localRefreshQueuedAt, setLocalRefreshQueuedAt] = useState(0);
 	const [untimedStatusActiveSince, setUntimedStatusActiveSince] = useState(0);
 	const {

@@ -183,20 +183,16 @@ export function updateCategoryUnreadCount(
 }
 
 export function applyUnreadCountDelta(qc: QueryClient, feedId: string, delta: number) {
+	if (delta === 0) return;
 	const feed = findCachedFeed(qc, feedId);
 
 	qc.setQueriesData({ queryKey: ['feeds'] }, (value) =>
 		updateFeedUnreadCount(value, feedId, delta),
 	);
-	qc.setQueriesData({ queryKey: ['categories'] }, (value) =>
-		updateCategoryTreeFeedUnreadCount(value, feedId, (current) => current + delta),
-	);
-
-	if (feed) {
-		qc.setQueriesData({ queryKey: ['categories'] }, (value) =>
-			updateCategoryUnreadCount(value, feed.categoryId, delta),
-		);
-	}
+	qc.setQueriesData({ queryKey: ['categories'] }, (value) => {
+		const withFeed = updateCategoryTreeFeedUnreadCount(value, feedId, (current) => current + delta);
+		return feed ? updateCategoryUnreadCount(withFeed, feed.categoryId, delta) : withFeed;
+	});
 }
 
 export function applyStatsDelta(qc: QueryClient, unreadDelta: number, readDelta: number) {

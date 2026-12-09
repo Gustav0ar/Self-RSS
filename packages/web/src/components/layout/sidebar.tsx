@@ -1,5 +1,5 @@
-import type { FeedWithCounts } from '@self-feed/shared';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import type { CategoryWithCounts, FeedWithCounts } from '@self-feed/shared';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { SidebarErrorFallback } from '@/components/error-fallbacks';
 import { QueryFailure } from '@/components/query-failure';
@@ -28,12 +28,15 @@ interface SidebarProps {
 	variant?: 'pane' | 'drawer';
 }
 
+const EMPTY_CATEGORIES: CategoryWithCounts[] = [];
+const NOOP = () => {};
+
 function SidebarContent({
 	selectedFeedId,
 	selectedCategoryId,
 	savedOnly,
 	onSelectAll,
-	onSelectSaved = () => {},
+	onSelectSaved = NOOP,
 	onSelectFeed,
 	onSelectCategory,
 	variant = 'pane',
@@ -46,7 +49,7 @@ function SidebarContent({
 		isLoading: categoriesLoading,
 		refetch: refetchCategories,
 	} = useCategories();
-	const categoryTree = categories ?? [];
+	const categoryTree = categories ?? EMPTY_CATEGORIES;
 	const flatCategories = useMemo(() => flattenCategories(categoryTree), [categoryTree]);
 	const feeds = useMemo(() => flattenCategoryFeeds(categoryTree), [categoryTree]);
 	const deleteCategory = useDeleteCategory();
@@ -81,8 +84,11 @@ function SidebarContent({
 		saveExpandedToStorage(expandedCategories, uncategorizedExpanded);
 	}, [expandedCategories, uncategorizedExpanded]);
 
-	const totalUnread = feeds.reduce((sum, feed) => sum + (feed.unreadCount ?? 0), 0);
-	const uncategorizedFeeds = feeds.filter((feed) => !feed.categoryId);
+	const totalUnread = useMemo(
+		() => feeds.reduce((sum, feed) => sum + (feed.unreadCount ?? 0), 0),
+		[feeds],
+	);
+	const uncategorizedFeeds = useMemo(() => feeds.filter((feed) => !feed.categoryId), [feeds]);
 	const hasCategories = flatCategories.length > 0;
 
 	const categoryFeedMap = useMemo(() => {
@@ -121,7 +127,7 @@ function SidebarContent({
 		});
 	}, [activeCategoryId, categoryTree]);
 
-	function toggleCategory(id: string) {
+	const toggleCategory = useCallback((id: string) => {
 		setExpandedCategories((prev) => {
 			const next = new Set(prev);
 			if (next.has(id)) {
@@ -131,22 +137,69 @@ function SidebarContent({
 			}
 			return next;
 		});
-	}
+	}, []);
+	const toggleUncategorized = useCallback(() => setUncategorizedExpanded((prev) => !prev), []);
+	const handleDragEnd = useCallback(() => {
+		setDraggingId(null);
+		setDragOverId(null);
+	}, []);
+	const handleDragLeave = useCallback((id: string) => {
+		setDragOverId((current) => (current === id ? null : current));
+	}, []);
+	const handleAddFeed = useCallback(
+		() => setDialogState({ kind: 'feed-create', defaultCategoryId: selectedCategoryId }),
+		[selectedCategoryId],
+	);
+	const handleAddCategory = useCallback(
+		() =>
+			setDialogState({
+				kind: 'category-create',
+				defaultParentCategoryId: selectedCategoryId,
+			}),
+		[selectedCategoryId],
+	);
+	const handleImportOpml = useCallback(() => setDialogState({ kind: 'import-opml' }), []);
+	const handleEditCategory = useCallback(
+		(category: CategoryWithCounts) => setDialogState({ kind: 'category-edit', category }),
+		[],
+	);
+	const handleDeleteCategory = useCallback((category: CategoryWithCounts) => {
+		setDeleteError(null);
+		setDialogState({ kind: 'delete-category', category });
+	}, []);
+	const handleEditFeed = useCallback(
+		(feed: FeedWithCounts) => setDialogState({ kind: 'feed-edit', feed }),
+		[],
+	);
+	const handleDeleteFeed = useCallback((feed: FeedWithCounts) => {
+		setDeleteError(null);
+		setDialogState({ kind: 'delete-feed', feed });
+	}, []);
+	const handleCloseDialog = useCallback(() => {
+		setDeleteError(null);
+		setDialogState(null);
+	}, []);
 
-	async function handleCategoryDrop(sourceId: string, targetId: string | null) {
-		const updates = computeCategoryReorderUpdates(flatCategories, sourceId, targetId);
-		if (updates.length === 0) return false;
+	const flatCategoriesRef = useRef(flatCategories);
+	flatCategoriesRef.current = flatCategories;
+	const reorderMutateAsync = reorderCategories.mutateAsync;
+	const handleCategoryDrop = useCallback(
+		async (sourceId: string, targetId: string | null) => {
+			const updates = computeCategoryReorderUpdates(flatCategoriesRef.current, sourceId, targetId);
+			if (updates.length === 0) return false;
 
-		try {
-			await reorderCategories.mutateAsync({ updates });
-			return true;
-		} catch {
-			// Leave the current cache untouched on failure. The next
-			// successful server-backed refresh will repaint from the last
-			// committed order.
-			return false;
-		}
-	}
+			try {
+				await reorderMutateAsync({ updates });
+				return true;
+			} catch {
+				// Leave the current cache untouched on failure. The next
+				// successful server-backed refresh will repaint from the last
+				// committed order.
+				return false;
+			}
+		},
+		[reorderMutateAsync],
+	);
 
 	async function confirmDelete() {
 		if (dialogState?.kind !== 'delete-feed' && dialogState?.kind !== 'delete-category') return;
@@ -170,16 +223,19 @@ function SidebarContent({
 		}
 	}
 
-	async function handleExportOpml() {
+	const feedsCountRef = useRef(feeds.length);
+	feedsCountRef.current = feeds.length;
+	const exportMutateAsync = exportOpml.mutateAsync;
+	const handleExportOpml = useCallback(async () => {
 		setExportError(null);
 
-		if (feeds.length === 0) {
+		if (feedsCountRef.current === 0) {
 			setExportError('No feeds to export');
 			return;
 		}
 
 		try {
-			const result = await exportOpml.mutateAsync();
+			const result = await exportMutateAsync();
 			const fileUrl = URL.createObjectURL(result.blob);
 			const link = document.createElement('a');
 			link.href = fileUrl;
@@ -191,7 +247,10 @@ function SidebarContent({
 		} catch (error) {
 			setExportError(error instanceof Error ? error.message : 'Export failed');
 		}
-	}
+	}, [exportMutateAsync]);
+	const handleExportOpmlClick = useCallback(() => {
+		void handleExportOpml();
+	}, [handleExportOpml]);
 
 	const sidebarBody = (
 		<SidebarBody
@@ -212,39 +271,23 @@ function SidebarContent({
 			onSelectFeed={onSelectFeed}
 			onSelectCategory={onSelectCategory}
 			onToggleCategory={toggleCategory}
-			onToggleUncategorized={() => setUncategorizedExpanded((prev) => !prev)}
+			onToggleUncategorized={toggleUncategorized}
 			onReorderCategory={handleCategoryDrop}
 			draggingCategoryId={draggingId}
 			dragOverCategoryId={dragOverId}
 			onCategoryDragStart={setDraggingId}
-			onCategoryDragEnd={() => {
-				setDraggingId(null);
-				setDragOverId(null);
-			}}
+			onCategoryDragEnd={handleDragEnd}
 			onCategoryDragOver={setDragOverId}
-			onCategoryDragLeave={(id) => setDragOverId((current) => (current === id ? null : current))}
-			onAddFeed={() =>
-				setDialogState({ kind: 'feed-create', defaultCategoryId: selectedCategoryId })
-			}
-			onAddCategory={() =>
-				setDialogState({
-					kind: 'category-create',
-					defaultParentCategoryId: selectedCategoryId,
-				})
-			}
-			onImportOpml={() => setDialogState({ kind: 'import-opml' })}
-			onExportOpml={() => void handleExportOpml()}
+			onCategoryDragLeave={handleDragLeave}
+			onAddFeed={handleAddFeed}
+			onAddCategory={handleAddCategory}
+			onImportOpml={handleImportOpml}
+			onExportOpml={handleExportOpmlClick}
 			isExporting={exportOpml.isPending}
-			onEditCategory={(category) => setDialogState({ kind: 'category-edit', category })}
-			onDeleteCategory={(category) => {
-				setDeleteError(null);
-				setDialogState({ kind: 'delete-category', category });
-			}}
-			onEditFeed={(feed) => setDialogState({ kind: 'feed-edit', feed })}
-			onDeleteFeed={(feed) => {
-				setDeleteError(null);
-				setDialogState({ kind: 'delete-feed', feed });
-			}}
+			onEditCategory={handleEditCategory}
+			onDeleteCategory={handleDeleteCategory}
+			onEditFeed={handleEditFeed}
+			onDeleteFeed={handleDeleteFeed}
 		/>
 	);
 	const body =
@@ -297,19 +340,16 @@ function SidebarContent({
 				deleteError={deleteError}
 				deletePending={deleteFeed.isPending || deleteCategory.isPending}
 				onConfirmDelete={confirmDelete}
-				onClose={() => {
-					setDeleteError(null);
-					setDialogState(null);
-				}}
+				onClose={handleCloseDialog}
 			/>
 		</>
 	);
 }
 
-export function Sidebar(props: SidebarProps) {
+export const Sidebar = memo(function Sidebar(props: SidebarProps) {
 	return (
 		<ErrorBoundary fallback={SidebarErrorFallback}>
 			<SidebarContent {...props} />
 		</ErrorBoundary>
 	);
-}
+});

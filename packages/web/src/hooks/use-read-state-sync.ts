@@ -58,6 +58,9 @@ export async function reconcileRealtimeEvent(
 	event: RealtimeEvent,
 	options: { clientId: string },
 ) {
+	if ('clientId' in event && event.clientId && event.clientId === options.clientId) {
+		return;
+	}
 	if (event.type === 'article.read_state_changed' || event.type === 'article.saved_state_changed') {
 		const kind = event.type === 'article.read_state_changed' ? 'read' : 'saved';
 		const state = event.type === 'article.read_state_changed' ? event.isRead : event.isSaved;

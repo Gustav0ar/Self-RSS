@@ -10,12 +10,17 @@ import {
 	useState,
 } from 'react';
 
-interface AppStateValue {
+interface FeedScopeState {
 	selectedFeedId?: string;
 	selectedCategoryId?: string;
-	selectedArticleId: string | null;
+}
+
+interface FeedSyncState {
 	syncingFeedId: string | null;
 	feedSyncError: string | null;
+}
+
+interface AppStateActions {
 	setSelectedFeedId: (feedId?: string) => void;
 	setSelectedCategoryId: (categoryId?: string) => void;
 	setSelectedArticleId: (articleId: string | null) => void;
@@ -31,6 +36,13 @@ interface AppStateValue {
 	selectCategory: (categoryId: string) => void;
 }
 
+interface AppStateValue extends FeedScopeState, FeedSyncState, AppStateActions {
+	selectedArticleId: string | null;
+}
+
+const FeedScopeContext = createContext<FeedScopeState | null>(null);
+const FeedSyncContext = createContext<FeedSyncState | null>(null);
+const AppStateActionsContext = createContext<AppStateActions | null>(null);
 const AppStateContext = createContext<AppStateValue | null>(null);
 
 export function AppStateProvider({
@@ -102,13 +114,16 @@ function AppStateStore({ children }: { children: ReactNode }) {
 		[applySelection],
 	);
 
-	const value = useMemo<AppStateValue>(
+	const scopeValue = useMemo<FeedScopeState>(
+		() => ({ selectedFeedId, selectedCategoryId }),
+		[selectedFeedId, selectedCategoryId],
+	);
+	const syncValue = useMemo<FeedSyncState>(
+		() => ({ syncingFeedId, feedSyncError }),
+		[syncingFeedId, feedSyncError],
+	);
+	const actionsValue = useMemo<AppStateActions>(
 		() => ({
-			selectedFeedId,
-			selectedCategoryId,
-			selectedArticleId,
-			syncingFeedId,
-			feedSyncError,
 			setSelectedFeedId,
 			setSelectedCategoryId,
 			setSelectedArticleId,
@@ -119,20 +134,48 @@ function AppStateStore({ children }: { children: ReactNode }) {
 			selectFeed,
 			selectCategory,
 		}),
-		[
-			applySelection,
-			feedSyncError,
-			selectAllFeeds,
-			selectCategory,
-			selectFeed,
+		[applySelection, selectAllFeeds, selectCategory, selectFeed],
+	);
+	const value = useMemo<AppStateValue>(
+		() => ({
+			...scopeValue,
+			...syncValue,
+			...actionsValue,
 			selectedArticleId,
-			selectedCategoryId,
-			selectedFeedId,
-			syncingFeedId,
-		],
+		}),
+		[actionsValue, scopeValue, selectedArticleId, syncValue],
 	);
 
-	return <AppStateContext.Provider value={value}>{children}</AppStateContext.Provider>;
+	return (
+		<AppStateActionsContext.Provider value={actionsValue}>
+			<FeedScopeContext.Provider value={scopeValue}>
+				<FeedSyncContext.Provider value={syncValue}>
+					<AppStateContext.Provider value={value}>{children}</AppStateContext.Provider>
+				</FeedSyncContext.Provider>
+			</FeedScopeContext.Provider>
+		</AppStateActionsContext.Provider>
+	);
+}
+
+/** Subscribe only to feed/category scope changes (skips article selection updates). */
+export function useFeedScopeState(): FeedScopeState {
+	const context = useContext(FeedScopeContext);
+	if (!context) throw new Error('useFeedScopeState must be used within AppStateProvider');
+	return context;
+}
+
+/** Subscribe only to feed sync state/error changes. */
+export function useFeedSyncState(): FeedSyncState {
+	const context = useContext(FeedSyncContext);
+	if (!context) throw new Error('useFeedSyncState must be used within AppStateProvider');
+	return context;
+}
+
+/** Referentially stable app state mutators that never trigger consumer re-renders. */
+export function useAppStateActions(): AppStateActions {
+	const context = useContext(AppStateActionsContext);
+	if (!context) throw new Error('useAppStateActions must be used within AppStateProvider');
+	return context;
 }
 
 export function useAppState() {

@@ -1,6 +1,15 @@
 const listeners = new Set<(cacheChanged: boolean) => void>();
+const crossTabListeners = new Set<() => void>();
 let channel: BroadcastChannel | null = null;
 const rejectedCounts = new Map<string, number>();
+
+/** Subscribe to storage notifications originating from other tabs. */
+export function onCrossTabOfflineChange(listener: () => void) {
+	crossTabListeners.add(listener);
+	return () => {
+		crossTabListeners.delete(listener);
+	};
+}
 
 export function offlineRejectionCount(userId: string) {
 	return rejectedCounts.get(userId) ?? 0;
@@ -42,6 +51,7 @@ export function subscribeOfflineChanges(listener: (cacheChanged: boolean) => voi
 				else if (data.kind === 'dismissed') rejectedCounts.delete(data.userId);
 				else return;
 			} else if (typeof data !== 'boolean') return;
+			for (const listener of crossTabListeners) listener();
 			for (const notify of listeners) notify(data === true);
 		};
 	}

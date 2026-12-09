@@ -49,6 +49,10 @@ vi.mock('../../src/lib/offline-store', async (importOriginal) => ({
 	clearOfflineState: (...args: unknown[]) => clearOfflineStateMock(...args),
 	flushOfflineArticleMutations: vi.fn(async () => []),
 	isSignedOutLocally: vi.fn(async () => false),
+	loadBootstrapOfflineState: async () => ({
+		signedOut: false,
+		user: await loadOfflineUserMock(),
+	}),
 	loadOfflineUser: () => loadOfflineUserMock(),
 	persistQueryClient: vi.fn(async () => undefined),
 	restoreQueryClient: (...args: unknown[]) => restoreQueryClientMock(...args),

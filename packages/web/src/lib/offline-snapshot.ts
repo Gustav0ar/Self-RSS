@@ -11,10 +11,11 @@ export function readOfflineRecords(
 	database: IDBDatabase,
 	cacheKey: string | null,
 	outboxKey: string,
+	closeOnFinish = true,
 ) {
 	return new Promise<{ cache: unknown; outbox: unknown } | null>((resolve) => {
 		const finish = (value: { cache: unknown; outbox: unknown } | null) => {
-			database.close();
+			if (closeOnFinish) database.close();
 			resolve(value);
 		};
 		try {
