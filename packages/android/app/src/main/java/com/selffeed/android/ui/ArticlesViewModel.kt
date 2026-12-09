@@ -410,6 +410,9 @@ class ArticlesViewModel @Inject constructor(
                 )?.withReadState(knownArticleReadStates()[id])
         if (optimisticArticle != null) {
             selectArticle(optimisticArticle)
+            if (!optimisticArticle.contentHtml.isNullOrBlank() || !optimisticArticle.contentText.isNullOrBlank()) {
+                articleWarmingManager.warmAdjacentArticles(id, _state.value.readerQueue)
+            }
             if (
                 current.autoMarkReadMode == AutoMarkReadPreference.ON_NAVIGATE &&
                 !optimisticArticle.isRead
@@ -429,7 +432,9 @@ class ArticlesViewModel @Inject constructor(
                     if (openRequestId != openArticleSequence.get()) return@launch
                     publishReaderDetails(listOf(result.data), isCurrent = { openRequestId == openArticleSequence.get() }) { details ->
                         val article = details.single()
-                        selectArticle(article)
+                        if (_state.value.selectedArticle != article) {
+                            selectArticle(article)
+                        }
                         enrichmentManager.maybeEnrichSelectedArticle(article)
                         articleWarmingManager.warmAdjacentArticles(id, _state.value.readerQueue)
                     }

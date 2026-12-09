@@ -258,16 +258,18 @@ class RssRepository @Inject constructor(
         }
         check(hasRefreshCookie || hasAccessToken) { "No saved session" }
         val user = try {
-            if (!hasAccessToken && hasRefreshCookie) {
-                when (sessionRefreshCoordinator.refresh(session)) {
-                    is SessionRefreshResult.Success -> Unit
+            val refreshedUser = if (!hasAccessToken && hasRefreshCookie) {
+                when (val refreshed = sessionRefreshCoordinator.refresh(session)) {
+                    is SessionRefreshResult.Success -> refreshed.user
                     SessionRefreshResult.Rejected -> throw AuthenticationLostException()
                     is SessionRefreshResult.Unavailable -> throw IllegalStateException(
                         "Unable to refresh session. Please check your connection.",
                     )
                 }
-            }
-            withRetry(session) { authRemote.me(session) }
+            } else null
+            // Reuse the verified user from POST /auth/refresh when present, eliminating
+            // a redundant serial GET /auth/me round-trip on cold startup.
+            refreshedUser ?: withRetry(session) { authRemote.me(session) }
         } catch (error: Exception) {
             return@safeCall restoreOfflineSession(session, error)
         }
@@ -389,7 +391,7 @@ class RssRepository @Inject constructor(
         categoryCacheMutex.withLock {
             runtime.getCached<List<CategoryWithCounts>>("categories")?.let { cached ->
                 runtime.recordCacheHit()
-                val version = localStore.librarySnapshotVersion()
+                val version = localStore.categoriesSnapshotVersion()
                 if (offlineReadStore === localStore &&
                     libraryCacheKeyVersions["categories"] == version &&
                     sessionStore.isCurrentSession(session)
@@ -397,7 +399,7 @@ class RssRepository @Inject constructor(
                     return@safeReadCall cached
                 }
                 return@safeReadCall account.commit(session) {
-                    val currentVersion = localStore.librarySnapshotVersion()
+                    val currentVersion = localStore.categoriesSnapshotVersion()
                     offlineReadStore.readCategories().also { fresh ->
                         if (offlineReadStore === localStore) {
                             runtime.putCached("categories", CATEGORIES_TTL_MS, fresh)
@@ -408,7 +410,7 @@ class RssRepository @Inject constructor(
             }
 
             val (cachedCategories, snapshotVersion) = account.commit(session) {
-                val version = localStore.librarySnapshotVersion()
+                val version = localStore.categoriesSnapshotVersion()
                 offlineReadStore.readCategories() to version
             }
             if (cachedCategories.isNotEmpty()) {
@@ -444,7 +446,7 @@ class RssRepository @Inject constructor(
                 account.commit(session) {
                     if (revision != libraryMetadataRevision.get()) null else {
                         localStore.writeRemoteCategories(categories, ticket).also {
-                            val version = localStore.librarySnapshotVersion()
+                            val version = localStore.categoriesSnapshotVersion()
                             runtime.putCached("categories", CATEGORIES_TTL_MS, it)
                             libraryCacheKeyVersions["categories"] = version
                         }
@@ -493,14 +495,14 @@ class RssRepository @Inject constructor(
         val key = "feeds:${categoryId.orEmpty()}"
         runtime.getCached<List<FeedWithCounts>>(key)?.let { cached ->
             runtime.recordCacheHit()
-            val version = localStore.librarySnapshotVersion()
+            val version = localStore.feedsSnapshotVersion()
             if (offlineReadStore === localStore &&
                 libraryCacheKeyVersions[key] == version &&
                 sessionStore.isCurrentSession(session)
             ) {
                 return@safeReadCall cached
             }
-            val currentVersion = localStore.librarySnapshotVersion()
+            val currentVersion = localStore.feedsSnapshotVersion()
             val fresh = filterCachedFeeds(account.commit(session) { offlineReadStore.readFeeds() }, categoryId, session)
             if (offlineReadStore === localStore) {
                 account.commit(session) {
@@ -512,7 +514,7 @@ class RssRepository @Inject constructor(
         }
 
         val (cachedFeeds, snapshotVersion) = account.commit(session) {
-            val version = localStore.librarySnapshotVersion()
+            val version = localStore.feedsSnapshotVersion()
             offlineReadStore.readFeeds() to version
         }
         if (cachedFeeds.isNotEmpty()) {
@@ -535,6 +537,12 @@ class RssRepository @Inject constructor(
             }
         } catch (e: Exception) {
             requireSessionForCachedRead(session, e)
+            if (offlineReadStore === localStore &&
+                cachedFeeds.isEmpty() &&
+                localStore.feedsSnapshotVersion() == snapshotVersion
+            ) {
+                throw e
+            }
             val cached = account.commit(session) { offlineReadStore.readFeeds() }
             val filtered = filterCachedFeeds(cached, categoryId, session)
             filtered.takeIf { it.isNotEmpty() } ?: throw e
@@ -686,7 +694,7 @@ class RssRepository @Inject constructor(
                                         },
                                     ) { payload ->
                                         val effective = localStore.writeArticleRemotePage(queryKey, payload, clearExisting)
-                                        effective.forEach { projectCachedArticleState(it.id) }
+                                        effective.forEach(::applyProjectedStateToCachedDetail)
                                         payload
                                     }.also { payload ->
                                         if (clearExisting && payload.data.isNotEmpty()) scheduleOfflineContentSync()
@@ -1976,7 +1984,7 @@ class RssRepository @Inject constructor(
                 if (revision != libraryMetadataRevision.get()) null else {
                     localStore.writeRemoteFeeds(feeds, ticket, merge = categoryId != null).also {
                         val key = "feeds:${categoryId.orEmpty()}"
-                        val version = localStore.librarySnapshotVersion()
+                        val version = localStore.feedsSnapshotVersion()
                         runtime.putCached(key, FEEDS_TTL_MS, it)
                         libraryCacheKeyVersions[key] = version
                     }

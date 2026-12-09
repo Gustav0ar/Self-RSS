@@ -58,6 +58,7 @@ data class AccessTokenOnly(
 @Serializable
 data class RefreshData(
     val tokens: AccessTokenOnly,
+    val user: User? = null,
 )
 
 @Serializable

@@ -680,23 +680,75 @@ private val READER_DOC_SCRIPT_BODY_AND_CLOSE = """'
 """.trimIndent()
 
 internal fun sanitizeReaderHtml(html: String): String {
-    if (!html.contains('<')) return html
+    val len = html.length
+    var hasLt = false
+    var hasUnsafeTag = false
+    var hasEventAttr = false
+    var hasUnsafeScheme = false
+    var hasIframe = false
+
+    // Single linear scan detects whether any sanitization regex pass is actually needed.
+    var i = 0
+    while (i < len) {
+        when (html[i]) {
+            '<' -> {
+                hasLt = true
+                if (!hasUnsafeTag || !hasIframe) {
+                    var j = i + 1
+                    while (j < len && html[j].isWhitespace()) j += 1
+                    if (j < len) {
+                        val first = html[j].lowercaseChar()
+                        if (!hasIframe && first == 'i' && html.regionMatches(j, "iframe", 0, 6, ignoreCase = true) &&
+                            (j + 6 >= len || !html[j + 6].isTagNameChar())
+                        ) {
+                            hasIframe = true
+                        } else if (!hasUnsafeTag && matchesUnsafeTagName(html, j, first)) {
+                            hasUnsafeTag = true
+                        }
+                    }
+                }
+            }
+            ':' -> {
+                if (!hasUnsafeScheme) {
+                    if ((i >= 10 && html.regionMatches(i - 10, "javascript:", 0, 11, ignoreCase = true)) ||
+                        (i >= 8 && html.regionMatches(i - 8, "vbscript:", 0, 9, ignoreCase = true)) ||
+                        (i >= 4 && html.regionMatches(i - 4, "data:text/html", 0, 14, ignoreCase = true))
+                    ) {
+                        hasUnsafeScheme = true
+                    }
+                }
+            }
+            'o', 'O' -> {
+                if (!hasEventAttr && i > 0 && html[i - 1].isWhitespace() && i + 2 < len &&
+                    (html[i + 1] == 'n' || html[i + 1] == 'N') && html[i + 2].isAsciiLetter()
+                ) {
+                    var k = i + 3
+                    while (k < len && html[k].isAsciiLetter()) k += 1
+                    while (k < len && html[k].isWhitespace()) k += 1
+                    if (k < len && html[k] == '=') {
+                        hasEventAttr = true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if (!hasLt) return html
+    if (!hasUnsafeTag && !hasEventAttr && !hasUnsafeScheme && !hasIframe) return html
 
     var result = html
-    if (UNSAFE_TAG_HINT_REGEX.containsMatchIn(result)) {
+    if (hasUnsafeTag) {
         result = UNSAFE_BLOCK_TAG_REGEX.replace(result, "")
         result = UNSAFE_VOID_TAG_REGEX.replace(result, "")
     }
-    if (UNSAFE_EVENT_HINT_REGEX.containsMatchIn(result)) {
+    if (hasEventAttr) {
         result = UNSAFE_EVENT_ATTRIBUTE_REGEX.replace(result, "")
     }
-    if (result.contains("javascript:", ignoreCase = true) ||
-        result.contains("vbscript:", ignoreCase = true) ||
-        result.contains("data:text/html", ignoreCase = true)
-    ) {
+    if (hasUnsafeScheme) {
         result = UNSAFE_URL_ATTRIBUTE_REGEX.replace(result, "")
     }
-    if (result.contains("<iframe", ignoreCase = true)) {
+    if (hasIframe) {
         result = IFRAME_TAG_REGEX.replace(result) { match ->
             val src = SRC_ATTRIBUTE_REGEX.find(match.value)
                 ?.groups
@@ -707,6 +759,29 @@ internal fun sanitizeReaderHtml(html: String): String {
         }
     }
     return result
+}
+
+private fun Char.isAsciiLetter(): Boolean = (this in 'a'..'z') || (this in 'A'..'Z')
+
+private fun Char.isTagNameChar(): Boolean =
+    (this in 'a'..'z') || (this in 'A'..'Z') || (this in '0'..'9') || this == '_'
+
+private fun matchesUnsafeTagName(html: String, start: Int, firstLower: Char): Boolean {
+    val len = html.length
+    fun eqTag(tag: String): Boolean =
+        html.regionMatches(start, tag, 0, tag.length, ignoreCase = true) &&
+            (start + tag.length >= len || !html[start + tag.length].isTagNameChar())
+    return when (firstLower) {
+        's' -> eqTag("script") || eqTag("style") || eqTag("select")
+        't' -> eqTag("template") || eqTag("textarea")
+        'o' -> eqTag("object")
+        'e' -> eqTag("embed")
+        'a' -> eqTag("applet")
+        'f' -> eqTag("form")
+        'i' -> eqTag("input")
+        'b' -> eqTag("button")
+        else -> false
+    }
 }
 
 internal const val DefaultReaderDocumentBaseUrl = "https://self-feed.local/"
@@ -726,16 +801,6 @@ internal fun readerDocumentBaseUrl(vararg candidates: String?): String {
 
 private fun Color.toCssHex(): String =
     String.format(Locale.US, "#%06X", 0xFFFFFF and toArgb())
-
-private val UNSAFE_TAG_HINT_REGEX = Regex(
-    """<\s*(?:script|style|template|object|embed|applet|form|input|button|textarea|select)\b""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val UNSAFE_EVENT_HINT_REGEX = Regex(
-    """\son[a-zA-Z]+\s*=""",
-    RegexOption.IGNORE_CASE,
-)
 
 private val UNSAFE_BLOCK_TAG_REGEX = Regex(
     """<\s*(script|style|template|object|embed|applet|form|textarea|select)\b[^>]*>.*?<\s*/\s*\1\s*>""",

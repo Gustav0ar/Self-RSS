@@ -91,24 +91,36 @@ class ArticleWarmingManager @Inject constructor(
         warmingJobs.filterKeys { it !in needed }.values.toList().forEach(Job::cancel)
 
         val cached = candidates.mapNotNull { repository.cachedArticleDetail(it.id) }
+        val cachedIds = cached.mapTo(mutableSetOf()) { it.id }
 
         val activeScope = scope ?: return
+        // Publish already-cached adjacent articles in a single state update instead of
+        // spawning N per-article coroutines and N individual UI state emissions.
+        if (cached.isNotEmpty()) {
+            activeScope.launch {
+                val stillNeeded = cached.filter { it.id in neededIds }
+                if (stillNeeded.isNotEmpty()) {
+                    publishWarmed(stillNeeded)
+                }
+            }
+        }
+
         candidates.forEach { article ->
+            if (article.id in cachedIds) return@forEach
             if (warmingJobs[article.id]?.isActive == true) return@forEach
 
             val job = activeScope.launch(start = CoroutineStart.LAZY) {
                 try {
                     permits.withPermit {
                         if (article.id !in neededIds) return@withPermit
-                        val cachedDetail = cached.firstOrNull { it.id == article.id }
-                        val detail = cachedDetail ?: when (val prefetched = repository.prefetchArticle(article.id)) {
+                        val detail = when (val prefetched = repository.prefetchArticle(article.id)) {
                             is AppResult.Success -> prefetched.data
                             is AppResult.Error -> null
                         }
                         coroutineContext.ensureActive()
                         if (detail != null) {
                             publishWarmed(listOf(detail))
-                            if (cachedDetail == null && detail.contentStatus == "enrichment_pending") {
+                            if (detail.contentStatus == "enrichment_pending") {
                                 repository.enrichArticle(detail.id, invalidateCaches = false)
                             }
                         }

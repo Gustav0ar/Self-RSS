@@ -81,6 +81,7 @@ class OfflineMediaCache(
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val recentFailures = ConcurrentHashMap<String, Long>()
     private val urlToKeyCache = ConcurrentHashMap<String, String>()
+    private val lastTouchedAtMs = ConcurrentHashMap<String, Long>()
     private val backgroundPrefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val backgroundPrefetchSemaphore = Semaphore(BACKGROUND_PREFETCH_CONCURRENCY)
     private val writesSincePrune = AtomicInteger(0)
@@ -102,8 +103,12 @@ class OfflineMediaCache(
         return key
     }
 
-    private fun touchIfStale(file: File) {
+    private fun touchIfStale(key: String, file: File) {
         val now = System.currentTimeMillis()
+        val last = lastTouchedAtMs[key]
+        if (last != null && now - last < TOUCH_THROTTLE_MS) return
+        if (lastTouchedAtMs.size >= MAX_KEY_CACHE_ENTRIES) lastTouchedAtMs.clear()
+        lastTouchedAtMs[key] = now
         if (now - file.lastModified() >= TOUCH_THROTTLE_MS) {
             file.setLastModified(now)
         }
@@ -137,7 +142,7 @@ class OfflineMediaCache(
         val key = cacheKey(normalized)
         val existing = dataFile(key)
         if (existing.isFile && metaFile(key).isFile) {
-            touchIfStale(existing)
+            touchIfStale(key, existing)
             return@withContext 0L
         }
         if (isRecentlyFailed(normalized)) return@withContext 0L
@@ -154,7 +159,7 @@ class OfflineMediaCache(
             // Re-check disk after claiming the in-flight slot in case a previous
             // caller finished and removed its entry before putIfAbsent ran.
             if (existing.isFile && metaFile(key).isFile) {
-                touchIfStale(existing)
+                touchIfStale(key, existing)
                 mine.complete(true)
                 return@withContext 0L
             }
@@ -265,7 +270,7 @@ class OfflineMediaCache(
             ?: return null
         return runCatching {
             val stream: InputStream = FileInputStream(data)
-            touchIfStale(data)
+            touchIfStale(key, data)
             WebResourceResponse(
                 mimeType,
                 null,
@@ -285,7 +290,7 @@ class OfflineMediaCache(
         val key = keyForRawUrl(url) ?: return null
         val data = dataFile(key)
         if (!data.isFile || !metaFile(key).isFile) return null
-        touchIfStale(data)
+        touchIfStale(key, data)
         return data
     }
 
@@ -303,6 +308,7 @@ class OfflineMediaCache(
 
     suspend fun clearAll() = withContext(Dispatchers.IO) {
         recentFailures.clear()
+        lastTouchedAtMs.clear()
         synchronized(pruneLock) {
             rootDir.listFiles()?.forEach { it.delete() }
         }
@@ -569,21 +575,37 @@ internal fun extractArticleMediaUrls(
 
     val html = detail.contentHtml
     if (!html.isNullOrBlank() && urls.size < maxUrlsPerArticle) {
-        MEDIA_TAG_REGEX.findAll(html).forEach { match ->
-            if (urls.size >= maxUrlsPerArticle) return@forEach
-            val tag = match.value
-            val tagName = match.groupValues[1].lowercase(Locale.US)
-            when (tagName) {
-                "img" -> {
+        val len = html.length
+        var pos = 0
+        while (pos < len && urls.size < maxUrlsPerArticle) {
+            val lt = html.indexOf('<', pos)
+            if (lt < 0) break
+            var nameStart = lt + 1
+            while (nameStart < len && html[nameStart].isWhitespace()) nameStart += 1
+            if (nameStart >= len) break
+            val first = html[nameStart].lowercaseChar()
+            val tagKind = when (first) {
+                'i' -> if (matchesTagPrefix(html, nameStart, "img")) 1 else 0
+                's' -> if (matchesTagPrefix(html, nameStart, "source")) 2 else 0
+                'v' -> if (matchesTagPrefix(html, nameStart, "video")) 3 else 0
+                else -> 0
+            }
+            val gt = html.indexOf('>', nameStart)
+            if (gt < 0) break
+            pos = gt + 1
+            if (tagKind == 0) continue
+            val tag = html.substring(lt, gt + 1)
+            when (tagKind) {
+                1 -> {
                     extractAttribute(tag, ATTR_SRC_REGEX)?.let(::add)
                     extractAttribute(tag, ATTR_DATA_SRC_REGEX)?.let(::add)
                     extractAttribute(tag, ATTR_SRCSET_REGEX)?.let { selectBestSrcsetUrl(it) }?.let(::add)
                 }
-                "source" -> {
+                2 -> {
                     extractAttribute(tag, ATTR_SRC_REGEX)?.let(::add)
                     extractAttribute(tag, ATTR_SRCSET_REGEX)?.let { selectBestSrcsetUrl(it) }?.let(::add)
                 }
-                "video" -> {
+                3 -> {
                     extractAttribute(tag, ATTR_POSTER_REGEX)?.let(::add)
                 }
             }
@@ -591,6 +613,16 @@ internal fun extractArticleMediaUrls(
     }
 
     return urls.toList()
+}
+
+private fun matchesTagPrefix(html: String, start: Int, tag: String): Boolean {
+    val end = start + tag.length
+    if (end > html.length || !html.regionMatches(start, tag, 0, tag.length, ignoreCase = true)) {
+        return false
+    }
+    if (end == html.length) return true
+    val next = html[end]
+    return !((next in 'a'..'z') || (next in 'A'..'Z') || (next in '0'..'9') || next == '_')
 }
 
 private fun extractAttribute(tag: String, regex: Regex): String? {
@@ -642,8 +674,3 @@ internal fun selectBestSrcsetUrl(srcset: String): String? {
 
 private const val DEFAULT_MAX_MEDIA_PER_ARTICLE = 16
 private val SRCSET_WHITESPACE_REGEX = Regex("\\s+")
-
-private val MEDIA_TAG_REGEX = Regex(
-    """<\s*(img|source|video)\b[^>]*>""",
-    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-)

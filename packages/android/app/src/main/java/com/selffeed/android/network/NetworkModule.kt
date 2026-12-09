@@ -55,7 +55,7 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import java.util.concurrent.TimeUnit
 
 sealed interface SessionRefreshResult {
-    data class Success(val accessToken: String) : SessionRefreshResult
+    data class Success(val accessToken: String, val user: User? = null) : SessionRefreshResult
     data object Rejected : SessionRefreshResult
     data class Unavailable(val error: Throwable? = null) : SessionRefreshResult
 }
@@ -118,7 +118,7 @@ class SessionRefreshCoordinator(
                                     val token = parsed.data.tokens.accessToken
                                     if (!sessionStore.setAccessTokenIfCurrent(session, token)) return@use staleSession()
                                     lastRejection = null
-                                    SessionRefreshResult.Success(token)
+                                    SessionRefreshResult.Success(token, parsed.data.user)
                                 }
                             }
                         }

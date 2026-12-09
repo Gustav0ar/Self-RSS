@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.UUID
 
@@ -101,7 +102,9 @@ class LocalStore internal constructor(
     val invalidations = _invalidations.asSharedFlow()
     private val invalidationSeq = AtomicLong(0)
     private val articleStateEpoch = AtomicLong(0)
-    private val librarySnapshotVersion = AtomicLong(0)
+    private val categoriesSnapshotVersion = AtomicLong(0)
+    private val feedsSnapshotVersion = AtomicLong(0)
+    private val mayHaveReadOverrides = AtomicBoolean(true)
     private val readableTextCache = ConcurrentHashMap<String, ReadableTextEntry>()
     private val detailTextGeneration = MutableStateFlow(0L)
     // Accessed only inside Room transactions. A collector owns its references until cancellation cleanup.
@@ -109,8 +112,19 @@ class LocalStore internal constructor(
 
     val articleStateRetentionEpoch: Long get() = articleStateEpoch.get()
 
+    /** Monotonic version incremented whenever cached categories or unread counts change. */
+    fun categoriesSnapshotVersion(): Long = categoriesSnapshotVersion.get()
+
+    /** Monotonic version incremented whenever cached feeds or unread counts change. */
+    fun feedsSnapshotVersion(): Long = feedsSnapshotVersion.get()
+
     /** Monotonic version incremented whenever cached categories, feeds, or unread counts change. */
-    fun librarySnapshotVersion(): Long = librarySnapshotVersion.get()
+    fun librarySnapshotVersion(): Long = categoriesSnapshotVersion.get() + feedsSnapshotVersion.get()
+
+    private fun bumpBothLibrarySnapshots() {
+        categoriesSnapshotVersion.incrementAndGet()
+        feedsSnapshotVersion.incrementAndGet()
+    }
 
     /** Reject responses started before watermark eviction or explicit article-context invalidation. */
     suspend fun <T : Any> acceptArticleSnapshot(epoch: Long, block: suspend () -> T): T? =
@@ -367,7 +381,7 @@ class LocalStore internal constructor(
 
             if (confirmedReadChanged) {
                 counts.invalidateCountSnapshot()
-                librarySnapshotVersion.incrementAndGet()
+                bumpBothLibrarySnapshots()
             }
             if (dirtyRevisions.isNotEmpty()) {
                 dao.upsertArticleStateRevisions(dirtyRevisions.map { revisionsById.getValue(it) })
@@ -392,9 +406,10 @@ class LocalStore internal constructor(
             }
             if (overridesToUpsert.isNotEmpty()) {
                 val now = System.currentTimeMillis()
+                mayHaveReadOverrides.set(true)
                 dao.upsertArticleReadOverrides(overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) })
             }
-            if (overridesToDelete.isNotEmpty()) {
+            if (overridesToDelete.isNotEmpty() && mayHaveReadOverrides.get()) {
                 overridesToDelete.chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleReadOverrides(it) }
             }
             patchCachedDetailsBatch(detailReadPatches, detailSavedPatches)
@@ -448,7 +463,8 @@ class LocalStore internal constructor(
             previous != null
         }
         if (replaced) {
-            librarySnapshotVersion.incrementAndGet()
+            bumpBothLibrarySnapshots()
+            mayHaveReadOverrides.set(true)
             notifyInvalidation("all")
         }
         return replaced
@@ -461,7 +477,7 @@ class LocalStore internal constructor(
                 dao.upsertCategories(categories.mapIndexed { index, category -> category.toEntity(index) })
             }
         }
-        librarySnapshotVersion.incrementAndGet()
+        categoriesSnapshotVersion.incrementAndGet()
         notifyInvalidation(TABLE_CATEGORIES)
     }
 
@@ -484,7 +500,7 @@ class LocalStore internal constructor(
                 dao.upsertFeeds(feeds.mapIndexed { index, feed -> feed.toEntity(index) })
             }
         }
-        librarySnapshotVersion.incrementAndGet()
+        feedsSnapshotVersion.incrementAndGet()
         notifyInvalidation(TABLE_FEEDS)
     }
 
@@ -525,7 +541,7 @@ class LocalStore internal constructor(
             counts.forgetFeedScope(feedId)
             counts.invalidateCountSnapshot()
         }
-        librarySnapshotVersion.incrementAndGet()
+        bumpBothLibrarySnapshots()
         notifyInvalidation(TABLE_FEEDS)
         notifyInvalidation(TABLE_CATEGORIES)
     }
@@ -604,16 +620,24 @@ class LocalStore internal constructor(
         clearExisting: Boolean,
     ): List<ArticleListItem> {
         val articles = database.withTransaction {
-            val effective = mergeArticleSnapshots(payload.data)
+            val existingArticlesById = mutableMapOf<String, ArticleEntity>()
+            if (payload.data.isNotEmpty()) {
+                payload.data.map { it.id }.distinct().chunked(SQL_BATCH_SIZE).forEach { batch ->
+                    dao.readArticlesByIds(batch).forEach { existingArticlesById[it.id] = it }
+                }
+            }
+            val effective = mergeArticleSnapshots(payload.data, existingArticlesById)
             if (clearExisting) {
                 dao.clearArticleQueryEntries(queryKey)
-                dao.clearArticleRemoteKey(queryKey)
             }
             if (payload.data.isNotEmpty()) {
                 val entities = effective.map { it.toEntity() }
-                dao.upsertArticles(entities)
-                indexArticleMetadata(entities)
-                val startPosition = dao.maxArticleQueryPosition(queryKey) + 1
+                val changedEntities = entities.filter { existingArticlesById[it.id] != it }
+                if (changedEntities.isNotEmpty()) {
+                    dao.upsertArticles(changedEntities)
+                    indexArticleMetadata(changedEntities)
+                }
+                val startPosition = if (clearExisting) 0 else dao.maxArticleQueryPosition(queryKey) + 1
                 dao.upsertArticleQueryEntries(
                     payload.data.mapIndexed { index, article ->
                         ArticleQueryEntryEntity(
@@ -632,8 +656,9 @@ class LocalStore internal constructor(
                     updatedAt = System.currentTimeMillis(),
                 ),
             )
-            dao.pruneArticleRemoteKeys(MAX_CACHED_ARTICLE_QUERIES)
-            dao.pruneArticleQueryEntries()
+            if (dao.pruneArticleRemoteKeys(MAX_CACHED_ARTICLE_QUERIES) > 0) {
+                dao.pruneArticleQueryEntries()
+            }
             pruneOrphanArticlesAndSearch()
             pruneArticleStateHistory()
             effective
@@ -654,10 +679,17 @@ class LocalStore internal constructor(
     suspend fun upsertOfflineArticles(articles: List<ArticleListItem>): List<ArticleListItem> {
         if (articles.isEmpty()) return emptyList()
         val effective = database.withTransaction {
-            val merged = mergeArticleSnapshots(articles)
+            val existingArticlesById = mutableMapOf<String, ArticleEntity>()
+            articles.map { it.id }.distinct().chunked(SQL_BATCH_SIZE).forEach { batch ->
+                dao.readArticlesByIds(batch).forEach { existingArticlesById[it.id] = it }
+            }
+            val merged = mergeArticleSnapshots(articles, existingArticlesById)
             val entities = merged.map { it.toEntity() }
-            dao.upsertArticles(entities)
-            indexArticleMetadata(entities)
+            val changedEntities = entities.filter { existingArticlesById[it.id] != it }
+            if (changedEntities.isNotEmpty()) {
+                dao.upsertArticles(changedEntities)
+                indexArticleMetadata(changedEntities)
+            }
             pruneArticleStateHistory()
             merged
         }
@@ -665,7 +697,10 @@ class LocalStore internal constructor(
         return effective
     }
 
-    private suspend fun mergeArticleSnapshots(articles: List<ArticleListItem>): List<ArticleListItem> {
+    private suspend fun mergeArticleSnapshots(
+        articles: List<ArticleListItem>,
+        preloadedArticlesById: Map<String, ArticleEntity>? = null,
+    ): List<ArticleListItem> {
         if (articles.isEmpty()) return emptyList()
         val allIds = articles.map { it.id }.distinct()
         val revisionsById = mutableMapOf<String, ArticleStateRevisionEntity>()
@@ -680,8 +715,12 @@ class LocalStore internal constructor(
         val existingArticlesById = mutableMapOf<String, ArticleEntity>()
         val recoveredDetailsById = mutableMapOf<String, ArticleDetail>()
         if (missingIds.isNotEmpty()) {
-            missingIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
-                dao.readArticlesByIds(batch).forEach { existingArticlesById[it.id] = it }
+            if (preloadedArticlesById != null) {
+                missingIds.forEach { id -> preloadedArticlesById[id]?.let { existingArticlesById[id] = it } }
+            } else {
+                missingIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
+                    dao.readArticlesByIds(batch).forEach { existingArticlesById[it.id] = it }
+                }
             }
             val needDetailIds = missingIds.filter { id ->
                 id !in existingArticlesById && (id !in pendingReadsById || id !in pendingSavesById)
@@ -790,7 +829,7 @@ class LocalStore internal constructor(
 
         if (confirmedReadChanged) {
             counts.invalidateCountSnapshot()
-            librarySnapshotVersion.incrementAndGet()
+            bumpBothLibrarySnapshots()
         }
         if (dirtyRevisions.isNotEmpty()) {
             dao.upsertArticleStateRevisions(dirtyRevisions.map { revisionsById.getValue(it) })
@@ -915,7 +954,7 @@ class LocalStore internal constructor(
         val confirmed = ConfirmedArticleState(existing.confirmedReadState, existing.readRevision).merge(read, revision)
         if (confirmed != ConfirmedArticleState(existing.confirmedReadState, existing.readRevision)) {
             counts.invalidateCountSnapshot()
-            librarySnapshotVersion.incrementAndGet()
+            bumpBothLibrarySnapshots()
         }
         dao.upsertArticleStateRevision(existing.copy(readRevision = confirmed.revision, confirmedReadState = confirmed.value))
         val pending = dao.readPendingReadStateMutation(articleId)
@@ -931,8 +970,12 @@ class LocalStore internal constructor(
                 }
             }
         }
-        if (pending != null) dao.upsertArticleReadOverride(articleId.toReadOverride(pending.read))
-        else dao.deleteArticleReadOverride(articleId)
+        if (pending != null) {
+            mayHaveReadOverrides.set(true)
+            dao.upsertArticleReadOverride(articleId.toReadOverride(pending.read))
+        } else if (mayHaveReadOverrides.get()) {
+            dao.deleteArticleReadOverride(articleId)
+        }
         return visible
     }
 
@@ -964,7 +1007,7 @@ class LocalStore internal constructor(
         val queued = database.withTransaction {
             queueReadStateInTransaction(articleId, read, source).also { pruneArticleStateHistory() }
         }
-        librarySnapshotVersion.incrementAndGet()
+        bumpBothLibrarySnapshots()
         notifyInvalidation(TABLE_ARTICLE_READ_OVERRIDES)
         return queued
     }
@@ -1061,6 +1104,7 @@ class LocalStore internal constructor(
                 countChanges += Triple(queued.countScopeJson, previous?.read ?: state.confirmedReadState, true)
             }
 
+            mayHaveReadOverrides.set(true)
             dao.upsertArticleReadOverrides(overrides)
             unreadIds.chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesReadState(it, true) }
             if (updatedDetails.isNotEmpty()) dao.upsertArticleDetails(updatedDetails)
@@ -1071,7 +1115,7 @@ class LocalStore internal constructor(
             unreadIds
         }
         if (marked.isNotEmpty()) {
-            librarySnapshotVersion.incrementAndGet()
+            bumpBothLibrarySnapshots()
         }
         notifyInvalidation(TABLE_ARTICLE_READ_OVERRIDES)
         return marked
@@ -1095,6 +1139,7 @@ class LocalStore internal constructor(
             updatedAt = System.currentTimeMillis(),
             countScopeJson = if (previous == null && state.confirmedReadState != null) counts.captureReadScope(articleFeedId(articleId)) else previous?.countScopeJson,
         )
+        mayHaveReadOverrides.set(true)
         dao.upsertArticleReadOverride(articleId.toReadOverride(read))
         dao.updateArticleReadState(articleId, read)
         if (detailEntity != null && detail != null) {
@@ -1218,10 +1263,11 @@ class LocalStore internal constructor(
                 if (visible == false && feedId != null) unreadArticleFeeds[state.articleId] = feedId
             }
             dao.upsertArticleStateRevisions(states)
+            if (overrides.isNotEmpty()) mayHaveReadOverrides.set(true)
             dao.upsertArticleReadOverrides(overrides)
             BulkReadReconciliation(unreadArticleFeeds, affectedArticleIds)
         }
-        librarySnapshotVersion.incrementAndGet()
+        bumpBothLibrarySnapshots()
         notifyInvalidation(TABLE_ARTICLE_READ_OVERRIDES)
         return result
     }
@@ -1269,7 +1315,7 @@ class LocalStore internal constructor(
             pruneArticleStateHistory()
             ArticleStateMutationResult(removed, effective)
         }
-        librarySnapshotVersion.incrementAndGet()
+        bumpBothLibrarySnapshots()
         notifyInvalidation(TABLE_ARTICLE_READ_OVERRIDES)
         return result
     }
@@ -1339,7 +1385,7 @@ class LocalStore internal constructor(
             pruneArticleStateHistory()
             if (removed) RejectedArticleMutation(state.lastReadMutationId ?: mutation.mutationId, state.confirmedReadState) else null
         }
-        librarySnapshotVersion.incrementAndGet()
+        bumpBothLibrarySnapshots()
         notifyInvalidation(TABLE_ARTICLE_READ_OVERRIDES)
         return result
     }
@@ -1531,7 +1577,7 @@ class LocalStore internal constructor(
                     existingFts.excerpt != excerpt ||
                     existingFts.contentText != boundedBody
                 ) {
-                    ftsToDelete += stored.id
+                    if (existingFts != null) ftsToDelete += stored.id
                     ftsToInsert += ArticleSearchFtsEntity(
                         articleId = stored.id,
                         title = stored.title,
@@ -1544,7 +1590,7 @@ class LocalStore internal constructor(
 
             if (confirmedReadChanged) {
                 counts.invalidateCountSnapshot()
-                librarySnapshotVersion.incrementAndGet()
+                bumpBothLibrarySnapshots()
             }
             if (dirtyRevisions.isNotEmpty()) {
                 dao.upsertArticleStateRevisions(dirtyRevisions.map { revisionsById.getValue(it) })
@@ -1567,14 +1613,17 @@ class LocalStore internal constructor(
             if (remainingSavedTrue.isNotEmpty()) remainingSavedTrue.chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesSavedState(it, true) }
             if (remainingSavedFalse.isNotEmpty()) remainingSavedFalse.chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesSavedState(it, false) }
             if (overridesToUpsert.isNotEmpty()) {
+                mayHaveReadOverrides.set(true)
                 dao.upsertArticleReadOverrides(overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) })
             }
-            if (overridesToDelete.isNotEmpty()) {
+            if (overridesToDelete.isNotEmpty() && mayHaveReadOverrides.get()) {
                 overridesToDelete.chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleReadOverrides(it) }
             }
             dao.upsertArticleDetails(detailEntities)
             if (ftsToInsert.isNotEmpty()) {
-                ftsToDelete.distinct().chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleSearchFtsByIds(it) }
+                if (ftsToDelete.isNotEmpty()) {
+                    ftsToDelete.distinct().chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleSearchFtsByIds(it) }
+                }
                 dao.insertArticleSearchFts(ftsToInsert)
             }
 
@@ -1837,8 +1886,12 @@ class LocalStore internal constructor(
                     existing.excerpt != article.excerpt.orEmpty()
             }
             if (changed.isEmpty()) continue
-            val changedIds = changed.map { it.id }
-            dao.deleteArticleSearchFtsByIds(changedIds)
+            val changedExistingIds = changed.mapNotNull { article ->
+                if (existingById.containsKey(article.id)) article.id else null
+            }
+            if (changedExistingIds.isNotEmpty()) {
+                dao.deleteArticleSearchFtsByIds(changedExistingIds)
+            }
             dao.insertArticleSearchFts(
                 changed.map { article ->
                     ArticleSearchFtsEntity(
@@ -1880,37 +1933,47 @@ class LocalStore internal constructor(
      * The caller owns a Room transaction so eviction and its response epoch change are indivisible.
      */
     private suspend fun pruneArticleStateHistory() {
-        var beforeRowId: Long? = null
-        var retainedOrphans = 0
         var evicted = false
-        do {
-            val batch = dao.readOrphanArticleStates(beforeRowId, ARTICLE_STATE_PRUNE_BATCH_SIZE)
-            val expired = batch.mapNotNull { row ->
-                if (row.articleId in observedArticleReferences) null
-                else row.articleId.takeIf { ++retainedOrphans > MAX_ORPHAN_ARTICLE_STATES }
-            }
-            if (expired.isNotEmpty()) {
-                evicted = dao.deleteArticleStateRevisions(expired) > 0 || evicted
-                dao.deleteArticleReadOverrides(expired)
-            }
-            beforeRowId = batch.lastOrNull()?.writeOrder
-        } while (beforeRowId != null)
+        // Skip the multi-subquery orphan scan when total revisions fit within the grace budget.
+        if (dao.countArticleStateRevisions() > MAX_ORPHAN_ARTICLE_STATES) {
+            var beforeRowId: Long? = null
+            var retainedOrphans = 0
+            do {
+                val batch = dao.readOrphanArticleStates(beforeRowId, ARTICLE_STATE_PRUNE_BATCH_SIZE)
+                val expired = batch.mapNotNull { row ->
+                    if (row.articleId in observedArticleReferences) null
+                    else row.articleId.takeIf { ++retainedOrphans > MAX_ORPHAN_ARTICLE_STATES }
+                }
+                if (expired.isNotEmpty()) {
+                    evicted = dao.deleteArticleStateRevisions(expired) > 0 || evicted
+                    dao.deleteArticleReadOverrides(expired)
+                }
+                beforeRowId = batch.lastOrNull()?.writeOrder
+            } while (beforeRowId != null)
+        }
 
         // Old bulk receipts may have left overrides even without a revision. They are presentation
         // state for retained articles, not a second history of every article ever encountered.
-        beforeRowId = null
-        do {
-            val batch = dao.readOrphanArticleReadOverrides(beforeRowId, ARTICLE_STATE_PRUNE_BATCH_SIZE)
-            val expired = batch.mapNotNull { row -> row.articleId.takeUnless { it in observedArticleReferences } }
-            if (expired.isNotEmpty()) dao.deleteArticleReadOverrides(expired)
-            beforeRowId = batch.lastOrNull()?.writeOrder
-        } while (beforeRowId != null)
+        if (mayHaveReadOverrides.get()) {
+            if (dao.countArticleReadOverrides() == 0) {
+                mayHaveReadOverrides.set(false)
+            } else {
+                var beforeRowId: Long? = null
+                do {
+                    val batch = dao.readOrphanArticleReadOverrides(beforeRowId, ARTICLE_STATE_PRUNE_BATCH_SIZE)
+                    val expired = batch.mapNotNull { row -> row.articleId.takeUnless { it in observedArticleReferences } }
+                    if (expired.isNotEmpty()) dao.deleteArticleReadOverrides(expired)
+                    beforeRowId = batch.lastOrNull()?.writeOrder
+                } while (beforeRowId != null)
+            }
+        }
         if (evicted) articleStateEpoch.incrementAndGet()
     }
 
     private suspend fun clearActiveSnapshot() {
         articleStateEpoch.incrementAndGet()
-        librarySnapshotVersion.incrementAndGet()
+        bumpBothLibrarySnapshots()
+        mayHaveReadOverrides.set(false)
         readableTextCache.clear()
         detailTextGeneration.update { it + 1 }
         dao.clearCategories()
@@ -1955,11 +2018,11 @@ class LocalStore internal constructor(
             when (table) {
                 TABLE_CATEGORIES -> {
                     dao.clearCategories()
-                    librarySnapshotVersion.incrementAndGet()
+                    categoriesSnapshotVersion.incrementAndGet()
                 }
                 TABLE_FEEDS -> {
                     dao.clearFeeds()
-                    librarySnapshotVersion.incrementAndGet()
+                    feedsSnapshotVersion.incrementAndGet()
                 }
                 TABLE_ARTICLES -> {
                     dao.clearArticles()
@@ -1973,7 +2036,10 @@ class LocalStore internal constructor(
                     readableTextCache.clear()
                     detailTextGeneration.update { it + 1 }
                 }
-                TABLE_ARTICLE_READ_OVERRIDES -> dao.clearArticleReadOverrides()
+                TABLE_ARTICLE_READ_OVERRIDES -> {
+                    dao.clearArticleReadOverrides()
+                    mayHaveReadOverrides.set(false)
+                }
                 else -> return@withTransaction
             }
             pruneOrphanArticlesAndSearch()

@@ -577,6 +577,12 @@ interface LocalStoreDao {
     @Query("SELECT * FROM article_state_revisions WHERE articleId IN (:articleIds)")
     suspend fun readArticleStateRevisions(articleIds: List<String>): List<ArticleStateRevisionEntity>
 
+    @Query("SELECT COUNT(*) FROM article_state_revisions")
+    suspend fun countArticleStateRevisions(): Int
+
+    @Query("SELECT COUNT(*) FROM article_read_overrides")
+    suspend fun countArticleReadOverrides(): Int
+
     @Query("""
         SELECT articleId, rowid AS writeOrder FROM article_state_revisions
         WHERE (:beforeRowId IS NULL OR rowid < :beforeRowId)
@@ -728,7 +734,7 @@ interface LocalStoreDao {
         )
         """,
     )
-    suspend fun pruneArticleRemoteKeys(maxQueries: Int)
+    suspend fun pruneArticleRemoteKeys(maxQueries: Int): Int
 
     @Query("DELETE FROM article_query_entries WHERE queryKey NOT IN (SELECT queryKey FROM article_remote_keys)")
     suspend fun pruneArticleQueryEntries()

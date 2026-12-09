@@ -360,6 +360,30 @@ fun ArticlesTab(
                     ArticlePlaceholderRow()
                 } else {
                     val displayedArticle = article.withArticleFlags(state.articleStates[article.id])
+                    val onRowClick = remember(article.id, actions, pagedArticles) {
+                        {
+                            actions.onOpenArticleFromQueue(
+                                article.id,
+                                readerQueueForTappedArticle(
+                                    snapshot = pagedArticles.itemSnapshotList.items,
+                                    tappedArticle = article,
+                                ),
+                            )
+                        }
+                    }
+                    val onRowToggleRead = remember(article.id, actions, pagedArticles) {
+                        { read: Boolean ->
+                            actions.onArticleSnapshot(pagedArticles.itemSnapshotList.items)
+                            actions.onToggleRead(article.id, read)
+                            if (shouldOfferUnreadUndo(read)) actions.onMarkedUnread(article.id)
+                        }
+                    }
+                    val onRowToggleSaved = remember(displayedArticle, actions, pagedArticles) {
+                        {
+                            actions.onArticleSnapshot(pagedArticles.itemSnapshotList.items)
+                            actions.onToggleSaved(displayedArticle, !displayedArticle.isSaved)
+                        }
+                    }
                     ArticleListRow(
                         modifier = if (index == 0) {
                             // Stable keys distinguish a new leading article
@@ -374,24 +398,9 @@ fun ArticlesTab(
                         article = displayedArticle,
                         isRead = displayedArticle.isRead,
                         selected = state.selectedArticleId == article.id,
-                        onClick = {
-                            actions.onOpenArticleFromQueue(
-                                article.id,
-                                readerQueueForTappedArticle(
-                                    snapshot = pagedArticles.itemSnapshotList.items,
-                                    tappedArticle = article,
-                                ),
-                            )
-                        },
-                        onToggleRead = { read ->
-                            actions.onArticleSnapshot(pagedArticles.itemSnapshotList.items)
-                            actions.onToggleRead(article.id, read)
-                            if (shouldOfferUnreadUndo(read)) actions.onMarkedUnread(article.id)
-                        },
-                        onToggleSaved = {
-                            actions.onArticleSnapshot(pagedArticles.itemSnapshotList.items)
-                            actions.onToggleSaved(displayedArticle, !displayedArticle.isSaved)
-                        },
+                        onClick = onRowClick,
+                        onToggleRead = onRowToggleRead,
+                        onToggleSaved = onRowToggleSaved,
                         density = state.density,
                     )
                 }

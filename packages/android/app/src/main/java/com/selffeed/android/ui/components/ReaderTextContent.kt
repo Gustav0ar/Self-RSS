@@ -253,7 +253,9 @@ private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTe
     if (READER_MEDIA_OR_NON_TEXT_HINT_REGEX.containsMatchIn(mediaFreeHtml)) {
         mediaFreeHtml = READER_MEDIA_CONTAINER_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
         mediaFreeHtml = READER_MEDIA_TAG_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
-        mediaFreeHtml = READER_NON_TEXT_CONTAINER_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
+        if (READER_NON_TEXT_HINT_REGEX.containsMatchIn(mediaFreeHtml)) {
+            mediaFreeHtml = READER_NON_TEXT_CONTAINER_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
+        }
     }
 
     // Single pass converts headings, list items, line breaks, and block wrappers to structural markers.
@@ -330,19 +332,100 @@ private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTe
 private fun extractInlineBlock(rawHtml: String, baseUri: URI?): Pair<String, String?>? {
     val sanitized = sanitizeReaderInlineHtml(rawHtml, baseUri)
     if (sanitized.isEmpty()) return null
-    val hasInlineTags = sanitized.contains('<') && READER_INLINE_TAG_PRESENT_REGEX.containsMatchIn(sanitized)
-    val plainText = if (!hasInlineTags && !sanitized.contains('&') && !sanitized.contains('<')) {
-        sanitized.replace('\uFFFC'.toString(), "").normalizeReaderText()
-    } else {
-        HtmlCompat.fromHtml(sanitized, HtmlCompat.FROM_HTML_MODE_LEGACY)
-            .toString()
-            .replace('\uFFFC'.toString(), "")
-            .normalizeReaderText()
-    }
+    val hasLt = sanitized.contains('<')
+    val hasInlineTags = hasLt && READER_INLINE_TAG_PRESENT_REGEX.containsMatchIn(sanitized)
+    val plainText = stripInlineTagsAndDecodeEntities(sanitized, hasLt).normalizeReaderText()
     if (plainText.isBlank()) return null
     val inlineHtml = if (hasInlineTags) sanitized else null
     return plainText to inlineHtml
 }
+
+/**
+ * Strips the small allowlisted inline tags emitted by [sanitizeReaderInlineHtml]
+ * and decodes HTML entities directly without spinning up TagSoup / Spannable.
+ */
+private fun stripInlineTagsAndDecodeEntities(html: String, hasLt: Boolean): String {
+    val hasAmp = html.contains('&')
+    if (!hasLt && !hasAmp) {
+        return if (html.contains('\uFFFC')) html.replace("\uFFFC", "") else html
+    }
+    val len = html.length
+    val sb = StringBuilder(len)
+    var i = 0
+    var inTag = false
+    while (i < len) {
+        val ch = html[i]
+        if (inTag) {
+            if (ch == '>') inTag = false
+            i += 1
+            continue
+        }
+        if (hasLt && ch == '<') {
+            inTag = true
+            i += 1
+            continue
+        }
+        if (hasAmp && ch == '&') {
+            val semi = html.indexOf(';', i + 1)
+            if (semi in (i + 2)..(i + 12)) {
+                val decoded = decodeHtmlEntity(html, i + 1, semi)
+                if (decoded != null) {
+                    if (decoded != "\uFFFC") sb.append(decoded)
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        if (ch != '\uFFFC') sb.append(ch)
+        i += 1
+    }
+    return sb.toString()
+}
+
+private fun decodeHtmlEntity(source: String, start: Int, end: Int): String? {
+    if (source[start] == '#') {
+        val codePoint = if (start + 1 < end && (source[start + 1] == 'x' || source[start + 1] == 'X')) {
+            source.substring(start + 2, end).toIntOrNull(16)
+        } else {
+            source.substring(start + 1, end).toIntOrNull(10)
+        } ?: return null
+        if (codePoint == 0xA0) return " "
+        return if (Character.isValidCodePoint(codePoint)) String(Character.toChars(codePoint)) else null
+    }
+    val name = source.substring(start, end)
+    return COMMON_HTML_ENTITIES[name] ?: COMMON_HTML_ENTITIES[name.lowercase()] ?: run {
+        val fallback = HtmlCompat.fromHtml("&$name;", HtmlCompat.FROM_HTML_MODE_LEGACY).toString()
+        if (fallback == "&$name;") null else fallback
+    }
+}
+
+private val COMMON_HTML_ENTITIES = mapOf(
+    "amp" to "&",
+    "lt" to "<",
+    "gt" to ">",
+    "quot" to "\"",
+    "apos" to "'",
+    "nbsp" to " ",
+    "ndash" to "\u2013",
+    "mdash" to "\u2014",
+    "lsquo" to "\u2018",
+    "rsquo" to "\u2019",
+    "ldquo" to "\u201C",
+    "rdquo" to "\u201D",
+    "hellip" to "\u2026",
+    "copy" to "\u00A9",
+    "reg" to "\u00AE",
+    "trade" to "\u2122",
+    "bull" to "\u2022",
+    "middot" to "\u00B7",
+    "times" to "\u00D7",
+    "minus" to "\u2212",
+    "laquo" to "\u00AB",
+    "raquo" to "\u00BB",
+    "ensp" to " ",
+    "emsp" to " ",
+    "thinsp" to " ",
+)
 
 /**
  * Retains only safe inline formatting and resolved http/https links so
@@ -528,6 +611,11 @@ private val READER_MEDIA_CONTAINER_REGEX = Regex(
 
 private val READER_MEDIA_TAG_REGEX = Regex(
     """<\s*/?\s*(?:img|source|track|video|audio|iframe|object|embed|picture|figure|svg|canvas)\b[^>]*>""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val READER_NON_TEXT_HINT_REGEX = Regex(
+    """<\s*(?:script|style|template|noscript)\b""",
     RegexOption.IGNORE_CASE,
 )
 
