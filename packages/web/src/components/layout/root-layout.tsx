@@ -1,9 +1,8 @@
-import { Outlet, useRouter, useRouterState } from '@tanstack/react-router';
 import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
-import { isTopmostDialog } from '@/components/ui/dialog';
 import { usePreferences } from '@/hooks/queries';
 import { useReadStateSync } from '@/hooks/use-read-state-sync';
+import { isTopmostDialog } from '@/lib/dialog-stack';
 import { canUseAppShortcut } from '@/lib/keyboard-shortcuts';
 import {
 	ACCENT_COLOR_OPTIONS,
@@ -15,11 +14,8 @@ import { useFeedScopeState } from '@/providers/app-state';
 import { useAuth } from '@/providers/auth';
 import { OfflineStatusProvider } from '@/providers/offline-status';
 import { useTheme } from '@/providers/theme';
-import {
-	buildArticleRouteSearch,
-	type SearchScope,
-	validateArticleRouteSearch,
-} from '@/routes/article-route-search';
+import { buildArticleRouteSearch, type SearchScope } from '@/routes/article-route-search';
+import { Outlet, useArticleRouteSearch, useRouter } from '@/routes/history-router';
 import { Sidebar } from './sidebar';
 import { SyncStatusLine } from './sync-status-line';
 import { TopBar } from './top-bar';
@@ -57,10 +53,7 @@ const KeyboardHelpTrigger = memo(function KeyboardHelpTrigger() {
 
 export function RootLayout() {
 	const router = useRouter();
-	const routeSearch = useRouterState({
-		select: (state) => validateArticleRouteSearch(state.location.search as Record<string, unknown>),
-		structuralSharing: true,
-	});
+	const routeSearch = useArticleRouteSearch();
 	const { isAuthenticated, isLoading, isOffline, user } = useAuth();
 	const { selectedFeedId, selectedCategoryId } = useFeedScopeState();
 	const [sidebarOpen, setSidebarOpen] = useState(false);

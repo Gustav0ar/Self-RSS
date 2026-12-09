@@ -1,18 +1,17 @@
-import {
-	createRootRoute,
-	createRoute,
-	createRouter,
-	Link,
-	useParams,
-	useRouter,
-	useSearch,
-} from '@tanstack/react-router';
 import { lazy, Suspense, useCallback, useEffect } from 'react';
 import { FeedViewCore, type ReaderSlotProps } from '@/components/articles/feed-view-core';
 import { ReaderEmptyState } from '@/components/articles/reader-empty-state';
 import { RootLayout } from '@/components/layout/root-layout';
 import { useAppStateActions } from '@/providers/app-state';
-import { buildArticleRouteSearch, validateArticleRouteSearch } from './article-route-search';
+import { buildArticleRouteSearch } from './article-route-search';
+import {
+	AppRouterShell,
+	appRouter,
+	Link,
+	useArticleRouteSearch,
+	useRouter,
+	useRouterPathname,
+} from './history-router';
 
 let readerChunkPromise: Promise<typeof import('@/components/articles/reader-pane')> | null = null;
 function loadReaderPaneModule() {
@@ -52,17 +51,17 @@ function renderLazyReader(props: ReaderSlotProps) {
 	);
 }
 
-function RoutedFeedLayout() {
+function RoutedFeedLayout({ articleId }: { articleId: string | null }) {
 	const router = useRouter();
 	const { applySelection } = useAppStateActions();
-	const params = useParams({ strict: false }) as { articleId?: string };
-	const search = useSearch({ from: feedLayoutRoute.id });
-	const articleId = params.articleId ?? null;
+	const search = useArticleRouteSearch();
 	const { feedId, categoryId, savedOnly, q, searchScope } = search;
 
+	// Sync only feed/category scope to AppStateStore so article-only j/k transitions
+	// never trigger an extra root AppStateStore commit.
 	useEffect(() => {
-		applySelection({ feedId, categoryId, articleId });
-	}, [applySelection, articleId, categoryId, feedId]);
+		applySelection({ feedId, categoryId, articleId: null });
+	}, [applySelection, categoryId, feedId]);
 
 	// Preload ReaderPane + DOMPurify chunk after initial list paint so opening an article is instant.
 	useEffect(() => {
@@ -87,14 +86,14 @@ function RoutedFeedLayout() {
 	const handleSelectArticle = useCallback(
 		(nextArticleId: string | null) => {
 			if (nextArticleId == null) {
-				void router.navigate({
+				router.navigate({
 					to: '/',
 					search: buildArticleRouteSearch({ feedId, categoryId, savedOnly, q, searchScope }),
 				});
 				return;
 			}
 			void loadReaderPaneModule();
-			void router.navigate({
+			router.navigate({
 				to: '/articles/$articleId',
 				params: { articleId: nextArticleId },
 				search: buildArticleRouteSearch({ feedId, categoryId, savedOnly, q, searchScope }),
@@ -119,31 +118,6 @@ function RoutedFeedLayout() {
 	);
 }
 
-const rootRoute = createRootRoute({
-	component: RootLayout,
-});
-
-// Pathless feed layout keeps FeedViewCore and the virtualized ArticleList mounted
-// across `/` <-> `/articles/$articleId` transitions instead of remounting the list.
-const feedLayoutRoute = createRoute({
-	getParentRoute: () => rootRoute,
-	id: '_feed',
-	validateSearch: validateArticleRouteSearch,
-	component: RoutedFeedLayout,
-});
-
-const indexRoute = createRoute({
-	getParentRoute: () => feedLayoutRoute,
-	path: '/',
-	component: () => null,
-});
-
-const articleRoute = createRoute({
-	getParentRoute: () => feedLayoutRoute,
-	path: '/articles/$articleId',
-	component: () => null,
-});
-
 function RouteNotFound() {
 	return (
 		<div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
@@ -159,10 +133,25 @@ function RouteNotFound() {
 	);
 }
 
-const statsRoute = createRoute({
-	getParentRoute: () => rootRoute,
-	path: '/stats',
-	component: function Stats() {
+function matchArticleId(pathname: string): string | null | undefined {
+	if (pathname === '/' || pathname === '') return null;
+	const match = /^\/articles\/([^/?#]+)$/.exec(pathname);
+	if (!match?.[1]) return undefined;
+	try {
+		return decodeURIComponent(match[1]);
+	} catch {
+		return match[1];
+	}
+}
+
+function ActiveRouteOutlet() {
+	const pathname = useRouterPathname();
+	const matchedArticleId = matchArticleId(pathname);
+
+	if (matchedArticleId !== undefined) {
+		return <RoutedFeedLayout articleId={matchedArticleId} />;
+	}
+	if (pathname === '/stats') {
 		return (
 			<div className="motion-enter h-full overflow-auto">
 				<Suspense fallback={<RouteLoadingFallback />}>
@@ -170,35 +159,21 @@ const statsRoute = createRoute({
 				</Suspense>
 			</div>
 		);
-	},
-});
-
-const adminRoute = createRoute({
-	getParentRoute: () => rootRoute,
-	path: '/admin',
-	component: function Admin() {
+	}
+	if (pathname === '/admin') {
 		return (
 			<Suspense fallback={<RouteLoadingFallback />}>
 				<LazyAdminPanel />
 			</Suspense>
 		);
-	},
-});
-
-const routeTree = rootRoute.addChildren([
-	feedLayoutRoute.addChildren([indexRoute, articleRoute]),
-	statsRoute,
-	adminRoute,
-]);
-
-export const router = createRouter({
-	routeTree,
-	defaultPreload: 'intent',
-	defaultNotFoundComponent: RouteNotFound,
-});
-
-declare module '@tanstack/react-router' {
-	interface Register {
-		router: typeof router;
 	}
+	return <RouteNotFound />;
+}
+
+export function AppRouterRoot() {
+	return (
+		<AppRouterShell router={appRouter} outlet={<ActiveRouteOutlet />}>
+			<RootLayout />
+		</AppRouterShell>
+	);
 }

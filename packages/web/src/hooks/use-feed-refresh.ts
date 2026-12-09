@@ -1,3 +1,4 @@
+import type { FeedWithCounts } from '@self-feed/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -44,14 +45,21 @@ export function shouldAutoSyncSelectedFeed(
 	);
 }
 
-export function useFeedRefresh(categoryId?: string) {
+export function useFeedRefresh(categoryId?: string, providedFeeds?: FeedWithCounts[]) {
 	const qc = useQueryClient();
 	const accountKey = getFeedRefreshAccountKey();
-	const { data: feeds } = useFeeds();
+	const { data: fetchedFeeds } = useFeeds(undefined, { enabled: providedFeeds === undefined });
+	const feeds = providedFeeds ?? fetchedFeeds;
 	const syncAllFeeds = useSyncAllFeeds();
 	const [trackedRequestId, setTrackedRequestId] = useState<string | null>(() =>
 		readLastFeedRefreshRequestId(accountKey),
 	);
+	const [untrackedStatusReady, setUntrackedStatusReady] = useState(() => trackedRequestId !== null);
+	useEffect(() => {
+		if (trackedRequestId !== null || untrackedStatusReady) return;
+		const timer = globalThis.setTimeout(() => setUntrackedStatusReady(true), 450);
+		return () => globalThis.clearTimeout(timer);
+	}, [trackedRequestId, untrackedStatusReady]);
 	const { data: isRealtimeConnected = false } = useQuery<boolean>({
 		queryKey: ['realtime', 'connected'],
 		queryFn: () => false,
@@ -67,7 +75,12 @@ export function useFeedRefresh(categoryId?: string) {
 		data: allFeedsSyncStatus,
 		dataUpdatedAt: allFeedsSyncStatusUpdatedAt,
 		refetch: refetchAllFeedsSyncStatus,
-	} = useSyncAllFeedsStatus(trackedRequestId, isRealtimeConnected, untimedStatusActiveSince);
+	} = useSyncAllFeedsStatus(
+		trackedRequestId,
+		isRealtimeConnected,
+		untimedStatusActiveSince,
+		trackedRequestId !== null || untrackedStatusReady,
+	);
 	const [, setRefreshClock] = useState(0);
 	const wasRefreshing = useRef(false);
 	const lastAutoSyncAttemptRef = useRef(new Map<string, number>());

@@ -21,24 +21,63 @@ export function compareArticlesBySortOrder(
 	return sort === 'oldest' ? idDelta : -idDelta;
 }
 
+/**
+ * True when `s` is a canonical 24-char UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:mm:ss.sssZ`).
+ * For canonical UTC ISO strings, lexicographical comparison matches chronological order.
+ */
+function isCanonicalIsoUtc(s: string): boolean {
+	if (s.length !== 24) return false;
+	if (
+		s.charCodeAt(4) !== 45 ||
+		s.charCodeAt(7) !== 45 ||
+		s.charCodeAt(10) !== 84 ||
+		s.charCodeAt(13) !== 58 ||
+		s.charCodeAt(16) !== 58 ||
+		s.charCodeAt(19) !== 46 ||
+		s.charCodeAt(23) !== 90
+	) {
+		return false;
+	}
+	for (let i = 0; i < 23; i += 1) {
+		if (i === 4 || i === 7 || i === 10 || i === 13 || i === 16 || i === 19) continue;
+		const c = s.charCodeAt(i);
+		if (c < 48 || c > 57) return false;
+	}
+	return true;
+}
+
 function isAlreadyOrdered(articles: readonly ArticleListItem[], sort: SortOrder): boolean {
 	if (articles.length <= 1) return true;
 	const oldest = sort === 'oldest';
 	let prevRaw = articles[0]!.displayedAt || articles[0]!.publishedAt || '';
-	let prevTime = prevRaw ? Date.parse(prevRaw) : 0;
-	if (!Number.isFinite(prevTime)) prevTime = 0;
+	let prevIso = isCanonicalIsoUtc(prevRaw);
+	let prevTime = prevIso ? 0 : prevRaw ? Date.parse(prevRaw) : 0;
+	if (!prevIso && !Number.isFinite(prevTime)) prevTime = 0;
 	let prevId = articles[0]!.id;
 
 	for (let i = 1; i < articles.length; i += 1) {
 		const article = articles[i]!;
 		const raw = article.displayedAt || article.publishedAt || '';
-		let time: number;
 		if (raw === prevRaw) {
-			time = prevTime;
-		} else {
-			time = raw ? Date.parse(raw) : 0;
-			if (!Number.isFinite(time)) time = 0;
+			const idCmp = prevId.localeCompare(article.id);
+			if (oldest ? idCmp > 0 : idCmp < 0) return false;
+			prevId = article.id;
+			continue;
 		}
+		const iso = isCanonicalIsoUtc(raw);
+		if (iso && prevIso) {
+			if (oldest ? raw < prevRaw : raw > prevRaw) return false;
+			prevRaw = raw;
+			prevId = article.id;
+			continue;
+		}
+		if (prevIso) {
+			prevTime = Date.parse(prevRaw);
+			if (!Number.isFinite(prevTime)) prevTime = 0;
+			prevIso = false;
+		}
+		let time = raw ? Date.parse(raw) : 0;
+		if (!Number.isFinite(time)) time = 0;
 		if (time !== prevTime) {
 			if (oldest ? time < prevTime : time > prevTime) return false;
 		} else {
@@ -47,6 +86,7 @@ function isAlreadyOrdered(articles: readonly ArticleListItem[], sort: SortOrder)
 		}
 		prevRaw = raw;
 		prevTime = time;
+		prevIso = iso;
 		prevId = article.id;
 	}
 	return true;

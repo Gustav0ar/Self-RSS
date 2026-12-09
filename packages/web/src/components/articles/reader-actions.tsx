@@ -8,7 +8,7 @@ import {
 	Plus,
 	Type,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { FONT_FAMILY_OPTIONS } from '@/lib/preferences';
 
 const MIN_READER_TEXT_SIZE = 12;
@@ -130,7 +130,7 @@ function ReaderTypographyControl({
 	);
 }
 
-export function ReaderPrimaryActions({
+export const ReaderPrimaryActions = memo(function ReaderPrimaryActions({
 	canonicalUrl,
 	isRead,
 	isSaved,
@@ -177,9 +177,9 @@ export function ReaderPrimaryActions({
 			{typography ? <ReaderTypographyControl {...typography} /> : null}
 		</div>
 	);
-}
+});
 
-export function ReaderCompactActions({
+export const ReaderCompactActions = memo(function ReaderCompactActions({
 	canonicalUrl,
 	isRead,
 	isSaved,
@@ -227,4 +227,4 @@ export function ReaderCompactActions({
 			)}
 		</div>
 	);
-}
+});

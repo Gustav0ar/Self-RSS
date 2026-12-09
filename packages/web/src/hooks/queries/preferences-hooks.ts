@@ -2,6 +2,7 @@ import type { ApiResponse, AuthSession, AuthSessionsResponse } from '@self-feed/
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
+import { writeArticleListPrefHint } from '@/lib/preferences';
 
 // --- Preferences ---
 
@@ -33,7 +34,10 @@ export function usePreferences() {
 	return useQuery({
 		queryKey: ['preferences'],
 		queryFn: ({ signal }) =>
-			apiFetch<ApiResponse<Preferences>>('/preferences', { signal }).then((r) => r.data),
+			apiFetch<ApiResponse<Preferences>>('/preferences', { signal }).then((r) => {
+				writeArticleListPrefHint(r.data);
+				return r.data;
+			}),
 	});
 }
 
@@ -59,6 +63,7 @@ export function useUpdatePreferences() {
 			}
 		},
 		onSuccess: (preferences) => {
+			writeArticleListPrefHint(preferences);
 			qc.setQueryData(['preferences'], preferences);
 		},
 	});

@@ -49,12 +49,34 @@ function formatDistancePhrase(absMs: number): string {
 	return `almost ${years + 1} years`;
 }
 
+const RELATIVE_TIME_BUCKET_MS = 30_000;
+const MAX_RELATIVE_TIME_CACHE = 512;
+let relativeTimeBucket = -1;
+const relativeTimeCache = new Map<string, string | null>();
+
 /** Format an ISO timestamp as relative time, returning null for missing or invalid dates. */
 export function formatRelativeTime(value: string | null | undefined): string | null {
 	if (!value) return null;
+	const now = Date.now();
+	const bucket = Math.floor(now / RELATIVE_TIME_BUCKET_MS);
+	if (bucket !== relativeTimeBucket) {
+		relativeTimeBucket = bucket;
+		relativeTimeCache.clear();
+	} else {
+		const cached = relativeTimeCache.get(value);
+		if (cached !== undefined) return cached;
+	}
 	const timestamp = Date.parse(value);
-	if (Number.isNaN(timestamp)) return null;
-	const diffMs = Date.now() - timestamp;
-	const phrase = formatDistancePhrase(Math.abs(diffMs));
-	return diffMs >= 0 ? `${phrase} ago` : `in ${phrase}`;
+	const formatted = Number.isNaN(timestamp)
+		? null
+		: (() => {
+				const diffMs = now - timestamp;
+				const phrase = formatDistancePhrase(Math.abs(diffMs));
+				return diffMs >= 0 ? `${phrase} ago` : `in ${phrase}`;
+			})();
+	if (relativeTimeCache.size >= MAX_RELATIVE_TIME_CACHE) {
+		relativeTimeCache.clear();
+	}
+	relativeTimeCache.set(value, formatted);
+	return formatted;
 }

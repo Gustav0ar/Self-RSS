@@ -8,7 +8,7 @@ const logoutMock = vi.fn();
 let logoutErrorMock: string | null = null;
 let isLoggingOutMock = false;
 
-vi.mock('@tanstack/react-router', () => ({
+vi.mock('../../src/routes/history-router', () => ({
 	Link: ({ children, to, ...rest }: { children: React.ReactNode; to: string }) => (
 		<a href={to} {...rest}>
 			{children}

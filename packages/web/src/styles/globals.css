@@ -119,7 +119,7 @@ body {
 	background: #000000;
 }
 
-button,
+button:not(.article-row-btn),
 input,
 select,
 textarea {

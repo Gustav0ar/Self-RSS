@@ -18,13 +18,13 @@ let appStateMock = {
 	selectedCategoryId: undefined as string | undefined,
 };
 
-vi.mock('@tanstack/react-router', () => ({
+vi.mock('../../src/routes/history-router', () => ({
 	Outlet: () => <div data-testid="outlet" />,
 	useRouter: () => ({ navigate: navigateMock }),
-	useRouterState: (options: {
-		select: (state: { location: { search: Record<string, unknown> } }) => unknown;
-	}) => options.select({ location: { search: routeSearchMock } }),
+	useArticleRouteSearch: () => validateArticleRouteSearch(routeSearchMock),
 }));
+
+import { validateArticleRouteSearch } from '../../src/routes/article-route-search';
 
 vi.mock('../../src/providers/auth', () => ({
 	useAuth: () => ({

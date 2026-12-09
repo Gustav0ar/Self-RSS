@@ -1,9 +1,19 @@
 import 'fake-indexeddb/auto';
-import type { ApiListResponse, ArticleListItem } from '@self-feed/shared';
+import type {
+	ApiListResponse,
+	ArticleDetail,
+	ArticleListItem,
+	FeedWithCounts,
+} from '@self-feed/shared';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useMarkRead, useSetArticleSaved } from '../../src/hooks/queries';
+import {
+	useArticle,
+	useMarkRead,
+	useSetArticleSaved,
+	useWarmVisibleArticles,
+} from '../../src/hooks/queries';
 import * as offlineStore from '../../src/lib/offline-store';
 import {
 	clearOfflineState,
@@ -320,6 +330,219 @@ describe('article mutation reconciliation', () => {
 			isSaved: rejectedKind === 'saved',
 		});
 		expect(fetchMock).toHaveBeenCalledTimes(2);
+		unmount();
+		client.clear();
+	});
+
+	it('does not let stale warmed article details clobber optimistic read state or double-decrement unread counts', async () => {
+		setOfflineSessionUser('reconciliation-reader');
+		const client = new QueryClient();
+		client.setQueryData(listKey, { data: [article(false, false)], cursor: null, hasMore: false });
+		client.setQueryData<FeedWithCounts[]>(
+			['feeds'],
+			[
+				{
+					id: 'feed-1',
+					userId: 'reconciliation-reader',
+					categoryId: 'cat-1',
+					title: 'Feed',
+					siteUrl: null,
+					feedUrl: 'https://example.com/rss.xml',
+					faviconUrl: null,
+					description: null,
+					pollingIntervalMinutes: 15,
+					lastSyncedAt: null,
+					lastSyncError: null,
+					lastSyncErrorAt: null,
+					syncStatus: 'idle',
+					createdAt: '2026-09-01T00:00:00.000Z',
+					updatedAt: '2026-09-01T00:00:00.000Z',
+					unreadCount: 35,
+				},
+			],
+		);
+
+		let releaseWarm = () => {};
+		const warmGate = new Promise<void>((resolve) => {
+			releaseWarm = resolve;
+		});
+		let releaseRead = () => {};
+		const readGate = new Promise<void>((resolve) => {
+			releaseRead = resolve;
+		});
+
+		const staleDetail: ArticleDetail = {
+			...article(false, false),
+			guid: 'guid-1',
+			contentHtml: '<p>Body</p>',
+			contentText: 'Body',
+			fetchedAt: '2026-09-01T00:00:00.000Z',
+			hash: 'hash-1',
+			feedSiteUrl: null,
+			enrichmentQueuedAt: null,
+			enrichmentAttemptedAt: null,
+			enrichedAt: null,
+			enrichmentError: null,
+			media: [],
+			isEnriched: false,
+		};
+
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+			const url = String(input);
+			if (url.includes('/articles/detail')) {
+				await warmGate;
+				return new Response(JSON.stringify({ data: staleDetail }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' },
+				});
+			}
+			await readGate;
+			return new Response(
+				JSON.stringify({
+					data: {
+						success: true,
+						applied: true,
+						conflict: false,
+						duplicate: false,
+						read: true,
+						revision: 2,
+					},
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
+			);
+		});
+
+		const { result, unmount } = renderHook(
+			() => ({ warm: useWarmVisibleArticles(), markRead: useMarkRead() }),
+			{
+				wrapper: ({ children }) => (
+					<QueryClientProvider client={client}>{children}</QueryClientProvider>
+				),
+			},
+		);
+
+		await act(async () => {
+			result.current.warm([{ id: 'article-1', heroImageUrl: null }]);
+			const markPromise = result.current.markRead.mutateAsync({
+				articleId: 'article-1',
+				read: true,
+			});
+			// Warm response with stale isRead: false arrives while markRead is in flight.
+			releaseWarm();
+			await Promise.resolve();
+			await Promise.resolve();
+			releaseRead();
+			await markPromise;
+		});
+
+		expect(client.getQueryData<ArticleDetail>(['article', 'article-1'])?.isRead).toBe(true);
+		expect(client.getQueryData<FeedWithCounts[]>(['feeds'])?.[0]?.unreadCount).toBe(34);
+		unmount();
+		client.clear();
+	});
+
+	it('projects optimistic read state onto overlapping useArticle GET responses without double-decrementing', async () => {
+		setOfflineSessionUser('reconciliation-reader');
+		const client = new QueryClient();
+		client.setQueryData(listKey, { data: [article(false, false)], cursor: null, hasMore: false });
+		client.setQueryData<FeedWithCounts[]>(
+			['feeds'],
+			[
+				{
+					id: 'feed-1',
+					userId: 'reconciliation-reader',
+					categoryId: 'cat-1',
+					title: 'Feed',
+					siteUrl: null,
+					feedUrl: 'https://example.com/rss.xml',
+					faviconUrl: null,
+					description: null,
+					pollingIntervalMinutes: 15,
+					lastSyncedAt: null,
+					lastSyncError: null,
+					lastSyncErrorAt: null,
+					syncStatus: 'idle',
+					createdAt: '2026-09-01T00:00:00.000Z',
+					updatedAt: '2026-09-01T00:00:00.000Z',
+					unreadCount: 35,
+				},
+			],
+		);
+
+		let releaseRead = () => {};
+		const readGate = new Promise<void>((resolve) => {
+			releaseRead = resolve;
+		});
+
+		const staleDetail: ArticleDetail = {
+			...article(false, false),
+			guid: 'guid-1',
+			contentHtml: '<p>Body</p>',
+			contentText: 'Body',
+			fetchedAt: '2026-09-01T00:00:00.000Z',
+			hash: 'hash-1',
+			feedSiteUrl: null,
+			enrichmentQueuedAt: null,
+			enrichmentAttemptedAt: null,
+			enrichedAt: null,
+			enrichmentError: null,
+			media: [],
+			isEnriched: false,
+		};
+
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+			const url = String(input);
+			if (url.includes('/articles/detail')) {
+				return new Response(JSON.stringify({ data: staleDetail }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' },
+				});
+			}
+			await readGate;
+			return new Response(
+				JSON.stringify({
+					data: {
+						success: true,
+						applied: true,
+						conflict: false,
+						duplicate: false,
+						read: true,
+						revision: 2,
+					},
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } },
+			);
+		});
+
+		const { result, rerender, unmount } = renderHook(
+			({ selectedId }: { selectedId: string | null }) => ({
+				markRead: useMarkRead(),
+				articleQuery: useArticle(selectedId),
+			}),
+			{
+				initialProps: { selectedId: null as string | null },
+				wrapper: ({ children }) => (
+					<QueryClientProvider client={client}>{children}</QueryClientProvider>
+				),
+			},
+		);
+
+		await act(async () => {
+			const markPromise = result.current.markRead.mutateAsync({
+				articleId: 'article-1',
+				read: true,
+			});
+			// Trigger GET /articles/detail while PATCH /read is still in flight
+			rerender({ selectedId: 'article-1' });
+			await vi.waitFor(() =>
+				expect(client.getQueryData<ArticleDetail>(['article', 'article-1'])).toBeDefined(),
+			);
+			releaseRead();
+			await markPromise;
+		});
+
+		expect(client.getQueryData<ArticleDetail>(['article', 'article-1'])?.isRead).toBe(true);
+		expect(client.getQueryData<FeedWithCounts[]>(['feeds'])?.[0]?.unreadCount).toBe(34);
 		unmount();
 		client.clear();
 	});

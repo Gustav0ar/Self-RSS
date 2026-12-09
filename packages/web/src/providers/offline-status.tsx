@@ -78,13 +78,21 @@ export function OfflineStatusProvider({
 		let disposed = false;
 		let refreshing = false;
 		let requested = false;
+		let refreshScheduled = false;
+		let syncingRevealTimer: ReturnType<typeof setTimeout> | null = null;
+		let syncingRevealReady = false;
 		let cacheDirty = true;
 		let previous: OfflineSnapshot | null = null;
-		async function refresh(cacheChanged: boolean) {
-			setOnline(navigator.onLine);
-			cacheDirty ||= cacheChanged;
-			requested = true;
-			if (!userId || refreshing) return;
+		const clearSyncingRevealTimer = () => {
+			if (syncingRevealTimer !== null) {
+				clearTimeout(syncingRevealTimer);
+				syncingRevealTimer = null;
+			}
+			syncingRevealReady = false;
+		};
+		async function runRefresh() {
+			refreshScheduled = false;
+			if (disposed || !userId || refreshing) return;
 			refreshing = true;
 			while (requested && !disposed) {
 				requested = false;
@@ -98,6 +106,27 @@ export function OfflineStatusProvider({
 						? previous.articleIds
 						: next.articleIds;
 				const stabilized = nextIds === next.articleIds ? next : { ...next, articleIds: nextIds };
+				// Avoid flickering the footer for fast (<150ms) online mutations that start and finish cleanly.
+				if (
+					!syncingRevealReady &&
+					previous &&
+					previous.pendingCount === 0 &&
+					previous.rejectedCount === stabilized.rejectedCount &&
+					previous.storageAvailable === stabilized.storageAvailable &&
+					previous.articleIds === stabilized.articleIds &&
+					stabilized.syncing &&
+					stabilized.pendingCount > 0
+				) {
+					if (syncingRevealTimer === null) {
+						syncingRevealTimer = setTimeout(() => {
+							syncingRevealTimer = null;
+							syncingRevealReady = true;
+							if (!disposed) refresh(false);
+						}, 150);
+					}
+					continue;
+				}
+				clearSyncingRevealTimer();
 				if (!snapshotsEqual(previous, stabilized)) {
 					previous = stabilized;
 					setSnapshot(stabilized);
@@ -105,6 +134,14 @@ export function OfflineStatusProvider({
 				}
 			}
 			refreshing = false;
+		}
+		function refresh(cacheChanged: boolean) {
+			setOnline(navigator.onLine);
+			cacheDirty ||= cacheChanged;
+			requested = true;
+			if (!userId || refreshing || refreshScheduled) return;
+			refreshScheduled = true;
+			queueMicrotask(() => void runRefresh());
 		}
 		const update = () => void refresh(true);
 		const updateOnVisible = () => {
@@ -118,6 +155,7 @@ export function OfflineStatusProvider({
 		update();
 		return () => {
 			disposed = true;
+			clearSyncingRevealTimer();
 			currentUser.current = null;
 			unsubscribe();
 			window.removeEventListener('online', update);

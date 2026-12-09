@@ -54,12 +54,18 @@ export function setProductAnalyticsUser(userId: string | null) {
 	activeUserId = userId;
 }
 
-export function queueProductAnalyticsEvent(type: ProductAnalyticsEventType, userId = activeUserId) {
+export function queueProductAnalyticsEvent(
+	type: ProductAnalyticsEventType,
+	userId = activeUserId,
+	options: { deferFlush?: boolean } = {},
+) {
 	if (!userId) return;
 	const pending = loadPendingEvents();
 	pending.push({ id: crypto.randomUUID(), type, occurredOn: utcToday(), userId });
 	savePendingEvents(pending);
-	void flushProductAnalyticsEvents();
+	if (!options.deferFlush) {
+		void flushProductAnalyticsEvents();
+	}
 }
 
 export function trackProductAnalyticsAppOpen(userId = activeUserId) {
@@ -67,7 +73,8 @@ export function trackProductAnalyticsAppOpen(userId = activeUserId) {
 	const key = userId ? `${userId}:${occurredOn}` : null;
 	if (!userId || !key || openedAccounts.has(key)) return;
 	openedAccounts.add(key);
-	queueProductAnalyticsEvent('app_opened', userId);
+	// Leave flush to AuthProvider's idle callback so cold boot avoids competing analytics traffic.
+	queueProductAnalyticsEvent('app_opened', userId, { deferFlush: true });
 }
 
 export function trackArticleCompletion(articleId: string) {

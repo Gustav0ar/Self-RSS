@@ -67,13 +67,24 @@ export function useReaderScrollProgress(
 	const scrollerRef = useRef<HTMLDivElement | null>(null);
 	const scrollProgressRef = useRef<HTMLDivElement | null>(null);
 	const scrollProgressFrame = useRef<number | null>(null);
+	const activeArticleIdRef = useRef<string | null>(articleId);
+	const onCompletedRef = useRef(onCompleted);
+	const completionStateRef = useRef({
+		minimumReadTimeReached: false,
+		completionRecorded: false,
+		completionRatio: 0,
+	});
+	activeArticleIdRef.current = articleId;
+	onCompletedRef.current = onCompleted;
 
 	useLayoutEffect(() => {
 		if (!articleId) return;
 		const node = scrollerRef.current;
 		if (!node) return;
 
-		node.scrollTop = 0;
+		if (node.scrollTop !== 0) {
+			node.scrollTop = 0;
+		}
 		if (scrollProgressFrame.current != null) {
 			if (typeof window.cancelAnimationFrame === 'function') {
 				window.cancelAnimationFrame(scrollProgressFrame.current);
@@ -85,33 +96,34 @@ export function useReaderScrollProgress(
 		}
 	}, [articleId]);
 
+	// Keep one scroll listener and one ResizeObserver for the lifetime of the
+	// mounted scroller instead of tearing down and triggering a forced layout on every j/k switch.
+	const hasArticle = articleId !== null;
 	useEffect(() => {
-		if (!articleId) return;
+		if (!hasArticle) return;
 		const node = scrollerRef.current;
 		if (!node) return;
-		let minimumReadTimeReached = false;
-		let completionRecorded = false;
-		let completionRatio = 0;
+
 		const recordCompletion = () => {
-			if (completionRecorded || !minimumReadTimeReached || completionRatio < 0.9) return;
-			completionRecorded = true;
-			onCompleted?.(articleId);
+			const state = completionStateRef.current;
+			const currentId = activeArticleIdRef.current;
+			if (
+				!currentId ||
+				state.completionRecorded ||
+				!state.minimumReadTimeReached ||
+				state.completionRatio < 0.9
+			) {
+				return;
+			}
+			state.completionRecorded = true;
+			onCompletedRef.current?.(currentId);
 		};
-		const readCompletionRatio = () => {
-			const max = node.scrollHeight - node.clientHeight;
-			const ratio = max <= 0 ? 0 : Math.min(1, Math.max(0, node.scrollTop / max));
-			completionRatio = max <= 0 ? 1 : ratio;
-			return ratio;
-		};
-		const minimumReadTimer = window.setTimeout(() => {
-			minimumReadTimeReached = true;
-			readCompletionRatio();
-			recordCompletion();
-		}, 5_000);
 
 		const updateProgress = () => {
 			scrollProgressFrame.current = null;
-			const ratio = readCompletionRatio();
+			const max = node.scrollHeight - node.clientHeight;
+			const ratio = max <= 0 ? 0 : Math.min(1, Math.max(0, node.scrollTop / max));
+			completionStateRef.current.completionRatio = max <= 0 ? 1 : ratio;
 			if (scrollProgressRef.current) {
 				scrollProgressRef.current.style.transform = `scaleX(${ratio})`;
 			}
@@ -119,9 +131,7 @@ export function useReaderScrollProgress(
 		};
 
 		const scheduleProgressUpdate = () => {
-			if (scrollProgressFrame.current != null) {
-				return;
-			}
+			if (scrollProgressFrame.current != null) return;
 			if (typeof window.requestAnimationFrame !== 'function') {
 				updateProgress();
 				return;
@@ -129,14 +139,20 @@ export function useReaderScrollProgress(
 			scrollProgressFrame.current = window.requestAnimationFrame(updateProgress);
 		};
 
-		// Avoid a forced synchronous layout right after article innerHTML commit;
-		// useLayoutEffect already reset scaleX(0) and ResizeObserver/scroll update asynchronously.
+		let ignoreInitialResize = true;
+		const handleResize = () => {
+			if (ignoreInitialResize) {
+				ignoreInitialResize = false;
+				return;
+			}
+			scheduleProgressUpdate();
+		};
+
 		node.addEventListener('scroll', scheduleProgressUpdate, { passive: true });
 		const observer =
-			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleProgressUpdate) : null;
+			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
 		observer?.observe(node);
 		return () => {
-			window.clearTimeout(minimumReadTimer);
 			node.removeEventListener('scroll', scheduleProgressUpdate);
 			if (scrollProgressFrame.current != null) {
 				if (typeof window.cancelAnimationFrame === 'function') {
@@ -146,7 +162,29 @@ export function useReaderScrollProgress(
 			}
 			observer?.disconnect();
 		};
-	}, [articleId, onCompleted]);
+	}, [hasArticle]);
+
+	useEffect(() => {
+		if (!articleId) return;
+		completionStateRef.current = {
+			minimumReadTimeReached: false,
+			completionRecorded: false,
+			completionRatio: 0,
+		};
+		const timer = window.setTimeout(() => {
+			const node = scrollerRef.current;
+			if (!node || activeArticleIdRef.current !== articleId) return;
+			const state = completionStateRef.current;
+			state.minimumReadTimeReached = true;
+			const max = node.scrollHeight - node.clientHeight;
+			state.completionRatio = max <= 0 ? 1 : Math.min(1, Math.max(0, node.scrollTop / max));
+			if (!state.completionRecorded && state.completionRatio >= 0.9) {
+				state.completionRecorded = true;
+				onCompletedRef.current?.(articleId);
+			}
+		}, 5_000);
+		return () => window.clearTimeout(timer);
+	}, [articleId]);
 
 	return { scrollerRef, scrollProgressRef };
 }

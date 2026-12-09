@@ -1,4 +1,3 @@
-import { Link } from '@tanstack/react-router';
 import {
 	BarChart3,
 	LogOut,
@@ -11,16 +10,16 @@ import {
 	Sun,
 	WifiOff,
 } from 'lucide-react';
-import { lazy, memo, Suspense, useCallback, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { TopBarErrorFallback } from '@/components/error-fallbacks';
 import { SearchBar } from '@/components/search/search-bar';
-import { Dialog } from '@/components/ui/dialog';
 import { useUpdatePreferences } from '@/hooks/queries';
 import { useAuth } from '@/providers/auth';
 import { useTheme } from '@/providers/theme';
 import type { SearchScope } from '@/routes/article-route-search';
+import { Link } from '@/routes/history-router';
 
 const LazyPreferencesPanel = lazy(() =>
 	import('@/components/preferences/preferences-panel').then((module) => ({
@@ -43,18 +42,35 @@ function PreferencesTrigger({ disabled, onClick }: { disabled?: boolean; onClick
 }
 
 function PreferencesLoadingFallback({ onCancel }: { onCancel: () => void }) {
+	useEffect(() => {
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				onCancel();
+			}
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	}, [onCancel]);
+
 	return (
 		<>
 			<PreferencesTrigger disabled />
 			{createPortal(
-				<Dialog
-					onClose={onCancel}
-					ariaLabel="Loading preferences"
+				<div
+					role="dialog"
+					aria-modal="true"
+					aria-label="Loading preferences"
+					tabIndex={-1}
+					onMouseDown={(event) => {
+						if (event.target === event.currentTarget) onCancel();
+					}}
 					className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/60 px-4 py-6"
-					panelClassName="surface-card motion-scale w-full max-w-sm rounded-[1.75rem] p-6 text-sm text-muted-foreground shadow-2xl"
 				>
-					Loading...
-				</Dialog>,
+					<div className="surface-card motion-scale relative w-full max-w-sm rounded-[1.75rem] p-6 text-sm text-muted-foreground shadow-2xl">
+						Loading...
+					</div>
+				</div>,
 				document.body,
 			)}
 		</>

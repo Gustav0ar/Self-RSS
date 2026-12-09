@@ -1,9 +1,9 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Bookmark, BookmarkCheck, Circle, CircleDot } from 'lucide-react';
+import { Bookmark, BookmarkCheck, Circle, CircleDot, Download } from 'lucide-react';
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef } from 'react';
 import type { DisplayDensityPreference } from '@/lib/preferences';
 import { cn, formatRelativeTime } from '@/lib/utils';
-import { OfflineTextStatus } from './offline-text-status';
+import { useOfflineArticleIds } from '@/providers/offline-status';
 
 interface ArticleListItemData {
 	id: string;
@@ -38,6 +38,8 @@ interface ArticleListProps {
 	emptyAction?: ReactNode;
 }
 
+type OfflineBadgeStatus = 'checking' | 'available' | 'missing';
+
 const ROW_HEIGHT_PX = {
 	comfortable: 102,
 	compact: 76,
@@ -47,7 +49,8 @@ const ROW_STYLES = {
 	compact: { height: `${ROW_HEIGHT_PX.compact}px` },
 } as const;
 const ROW_GAP_PX = 6; // matches `space-y-1.5`
-const ROW_OVERSCAN = 6;
+const ROW_OVERSCAN = 5;
+const VISIBLE_WARM_DEBOUNCE_MS = 150;
 const SKELETON_IDS = Array.from({ length: 8 }, (_, i) => `skeleton-${i}`);
 
 export const ArticleList = memo(function ArticleList({
@@ -69,6 +72,7 @@ export const ArticleList = memo(function ArticleList({
 }: ArticleListProps) {
 	const scrollRef = useRef<HTMLDivElement | null>(null);
 	const lastScrolledSelectedIdRef = useRef<string | null>(null);
+	const offlineArticleIds = useOfflineArticleIds();
 
 	const rowHeight = ROW_HEIGHT_PX[density];
 	const rowStyle = ROW_STYLES[density];
@@ -96,8 +100,6 @@ export const ArticleList = memo(function ArticleList({
 		onLoadMore();
 	}, [hasMore, loadingMore, onLoadMore]);
 
-	// Stable callbacks for `onSelect` / `onPrefetch` so the memoized ArticleRow
-	// never receives fresh closures on parent renders.
 	const stableSelect = useCallback(
 		(event: React.MouseEvent<HTMLButtonElement>) => {
 			const id = event.currentTarget.getAttribute('data-article-id');
@@ -123,9 +125,6 @@ export const ArticleList = memo(function ArticleList({
 		[onToggleSaved],
 	);
 
-	// Trigger `loadMore` when the last virtual item is within ~2 viewports
-	// of the visible window. This replaces the IntersectionObserver-based
-	// trigger from the non-virtualized version.
 	const virtualItems = virtualizer.getVirtualItems();
 	const lastVisibleIndex = virtualItems[virtualItems.length - 1]?.index ?? 0;
 	const visibleArticles: ArticleListItemData[] = [];
@@ -146,7 +145,11 @@ export const ArticleList = memo(function ArticleList({
 	visibleArticlesRef.current = visibleArticles;
 	useEffect(() => {
 		if (!onVisible || !visibleArticlesKey) return;
-		onVisible(visibleArticlesRef.current);
+		// Debounce visible-row warming so rapid scrolling skips transient intermediate rows.
+		const timer = globalThis.setTimeout(() => {
+			onVisible(visibleArticlesRef.current);
+		}, VISIBLE_WARM_DEBOUNCE_MS);
+		return () => globalThis.clearTimeout(timer);
 	}, [onVisible, visibleArticlesKey]);
 	useEffect(() => {
 		if (!hasMore || loadingMore) return;
@@ -157,31 +160,7 @@ export const ArticleList = memo(function ArticleList({
 		}
 	}, [articles.length, hasMore, lastVisibleIndex, loadingMore, maybeLoadMore]);
 
-	// When the list height changes (e.g. search shrinks the list), the
-	// last visible item may now expose the bottom sentinel. The virtualizer
-	// updates its own size on ResizeObserver, so this is a safety net for
-	// environments without ResizeObserver.
-	useEffect(() => {
-		const root = scrollRef.current;
-		if (!root || !hasMore || loadingMore || typeof ResizeObserver === 'undefined') {
-			return;
-		}
-
-		const check = () => {
-			const remaining = root.scrollHeight - root.scrollTop - root.clientHeight;
-			if (remaining <= 240) {
-				maybeLoadMore();
-			}
-		};
-
-		check();
-		const observer = new ResizeObserver(check);
-		observer.observe(root);
-		return () => observer.disconnect();
-	}, [hasMore, loadingMore, maybeLoadMore]);
-
-	// Scroll the selected row into view (lazy — only when the selection
-	// actually changes, not on every article-list update).
+	// Scroll the selected row into view only when the selection actually changes.
 	useEffect(() => {
 		if (!selectedId) {
 			lastScrolledSelectedIdRef.current = null;
@@ -254,6 +233,11 @@ export const ArticleList = memo(function ArticleList({
 					{virtualItems.map((virtualRow) => {
 						const article = articles[virtualRow.index];
 						if (!article) return null;
+						const offlineStatus: OfflineBadgeStatus = !offlineArticleIds
+							? 'checking'
+							: offlineArticleIds.has(article.id)
+								? 'available'
+								: 'missing';
 						return (
 							<div
 								key={virtualRow.key}
@@ -263,13 +247,15 @@ export const ArticleList = memo(function ArticleList({
 									top: 0,
 									left: 0,
 									width: '100%',
-									contain: 'layout style paint',
+									height: `${rowHeight}px`,
+									contain: 'strict',
 									transform: `translateY(${virtualRow.start}px)`,
 								}}
 							>
 								<ArticleRow
 									article={article}
 									isSelected={article.id === selectedId}
+									offlineStatus={offlineStatus}
 									onSelect={stableSelect}
 									onPrefetch={onPrefetch ? stablePrefetch : undefined}
 									onToggleSaved={onToggleSaved ? stableToggleSaved : undefined}
@@ -295,9 +281,16 @@ export const ArticleList = memo(function ArticleList({
 	);
 });
 
+const OFFLINE_STATUS_LABEL: Record<OfflineBadgeStatus, string> = {
+	checking: 'Checking offline text',
+	available: 'Text available offline',
+	missing: 'Text not downloaded',
+};
+
 function ArticleRowImpl({
 	article,
 	isSelected,
+	offlineStatus,
 	onSelect,
 	onPrefetch,
 	onToggleSaved,
@@ -307,6 +300,7 @@ function ArticleRowImpl({
 }: {
 	article: ArticleListItemData;
 	isSelected: boolean;
+	offlineStatus: OfflineBadgeStatus;
 	onSelect: (event: React.MouseEvent<HTMLButtonElement>) => void;
 	onPrefetch?: (event: React.FocusEvent<HTMLElement> | React.PointerEvent<HTMLElement>) => void;
 	onToggleSaved?: (event: React.MouseEvent<HTMLButtonElement>) => void;
@@ -333,7 +327,7 @@ function ArticleRowImpl({
 				onPointerEnter={onPrefetch}
 				data-article-id={article.id}
 				aria-current={isSelected ? 'true' : undefined}
-				className="flex min-w-0 flex-1 gap-2.5 text-left focus-visible:outline-none"
+				className="article-row-btn flex min-w-0 flex-1 gap-2.5 text-left focus-visible:outline-none"
 			>
 				<div className="mt-1 shrink-0">
 					{isSelected ? (
@@ -379,7 +373,10 @@ function ArticleRowImpl({
 					>
 						{article.title}
 					</p>
-					<OfflineTextStatus articleId={article.id} />
+					<span className="mt-1 flex items-center gap-1 text-xs leading-4 text-muted-foreground">
+						<Download aria-hidden="true" className="h-3 w-3 shrink-0" />
+						{OFFLINE_STATUS_LABEL[offlineStatus]}
+					</span>
 				</div>
 			</button>
 			<button
@@ -391,7 +388,7 @@ function ArticleRowImpl({
 				aria-label={article.isSaved ? 'Remove from saved' : 'Save article'}
 				aria-pressed={article.isSaved}
 				className={cn(
-					'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40',
+					'article-row-btn inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40',
 					article.isSaved ? 'text-primary' : 'text-muted-foreground',
 				)}
 			>
@@ -401,14 +398,11 @@ function ArticleRowImpl({
 	);
 }
 
-// Memoize the row so a parent re-render (selection, cache update,
-// scroll) doesn't re-render every visible row. The `onSelect` and
-// `onPrefetch` callbacks are still expected to be stable from the
-// parent — if they aren't, wrap them in `useCallback` at the call site.
 const ArticleRow = memo(ArticleRowImpl, (prev, next) => {
 	return (
 		prev.article === next.article &&
 		prev.isSelected === next.isSelected &&
+		prev.offlineStatus === next.offlineStatus &&
 		prev.onSelect === next.onSelect &&
 		prev.onPrefetch === next.onPrefetch &&
 		prev.onToggleSaved === next.onToggleSaved &&

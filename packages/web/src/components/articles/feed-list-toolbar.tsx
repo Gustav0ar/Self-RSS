@@ -1,5 +1,6 @@
 import type { SortOrder } from '@self-feed/shared';
 import { ArrowDownUp, CheckCheck, Filter, RefreshCw } from 'lucide-react';
+import { memo } from 'react';
 import { FeedToolbarButton as ToolbarButton } from './feed-toolbar-button';
 
 interface FeedListToolbarProps {
@@ -17,7 +18,7 @@ interface FeedListToolbarProps {
 	onRefresh: () => void;
 }
 
-export function FeedListToolbar({
+export const FeedListToolbar = memo(function FeedListToolbar({
 	unreadOnly,
 	savedOnly,
 	sort,
@@ -62,4 +63,4 @@ export function FeedListToolbar({
 			</ToolbarButton>
 		</div>
 	);
-}
+});

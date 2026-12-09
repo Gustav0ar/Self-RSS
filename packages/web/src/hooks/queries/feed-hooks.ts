@@ -17,9 +17,10 @@ import { invalidateReaderQueries } from './cache-utils';
 
 // --- Feeds ---
 
-export function useFeeds(categoryId?: string) {
+export function useFeeds(categoryId?: string, options?: { enabled?: boolean }) {
 	return useQuery({
 		queryKey: ['feeds', categoryId],
+		enabled: options?.enabled ?? true,
 		// Realtime feed.health.updated events patch this cache. Focus/reconnect
 		// reconciliation covers events missed while the browser was offline.
 		staleTime: 60_000,
@@ -185,9 +186,11 @@ export function useSyncAllFeedsStatus(
 	requestId?: string | null,
 	realtimeConnected = false,
 	firstObservedAt = 0,
+	enabled = true,
 ) {
 	return useQuery({
 		queryKey: requestId ? ['feeds', 'sync', 'status', requestId] : ['feeds', 'sync', 'status'],
+		enabled,
 		queryFn: ({ signal }) =>
 			apiFetch<ApiResponse<FeedSyncAllStatus>>(
 				`/feeds/sync/status${requestId ? `?requestId=${encodeURIComponent(requestId)}` : ''}`,

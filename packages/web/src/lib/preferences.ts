@@ -66,3 +66,48 @@ export function fontFamilyCss(value?: string | null) {
 	const escaped = family.replaceAll('"', '\\"');
 	return `"${escaped}", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
 }
+
+const ARTICLE_LIST_PREF_HINT_KEY = 'self-feed-article-list-pref-hint-v1';
+
+export interface ArticleListPrefHint {
+	hideRead: boolean;
+	defaultSort: SortPreference;
+}
+
+/** Synchronous local hint so cold boot can fetch `/articles` in parallel with `/preferences`. */
+export function readArticleListPrefHint(): ArticleListPrefHint {
+	try {
+		const raw = localStorage.getItem(ARTICLE_LIST_PREF_HINT_KEY);
+		if (raw) {
+			const parsed = JSON.parse(raw) as { hideRead?: unknown; defaultSort?: unknown };
+			return {
+				hideRead: parsed.hideRead === true,
+				defaultSort: normalizeSortPreference(
+					typeof parsed.defaultSort === 'string' ? parsed.defaultSort : null,
+				),
+			};
+		}
+	} catch {
+		// Ignore unavailable storage and fall back to server defaults.
+	}
+	return { hideRead: false, defaultSort: 'latest' };
+}
+
+export function writeArticleListPrefHint(prefs: {
+	hideRead?: boolean;
+	defaultSort?: string | null;
+}): void {
+	try {
+		const current = readArticleListPrefHint();
+		const next: ArticleListPrefHint = {
+			hideRead: prefs.hideRead ?? current.hideRead,
+			defaultSort:
+				prefs.defaultSort !== undefined
+					? normalizeSortPreference(prefs.defaultSort)
+					: current.defaultSort,
+		};
+		localStorage.setItem(ARTICLE_LIST_PREF_HINT_KEY, JSON.stringify(next));
+	} catch {
+		// Best-effort hint.
+	}
+}

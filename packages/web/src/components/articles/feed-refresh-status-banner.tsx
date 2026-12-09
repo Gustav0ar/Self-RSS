@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, RefreshCw } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { REFRESH_INTERVALS } from '@/lib/constants';
 import {
 	type AllFeedsRefreshActivity,
@@ -16,7 +16,7 @@ interface FeedRefreshStatusBannerProps {
 	isRefreshingCurrentSelection: boolean;
 }
 
-export function FeedRefreshStatusBanner({
+export const FeedRefreshStatusBanner = memo(function FeedRefreshStatusBanner({
 	feedId,
 	categoryId,
 	allFeedsRefreshActivity,
@@ -108,7 +108,7 @@ export function FeedRefreshStatusBanner({
 			</div>
 		</div>
 	);
-}
+});
 
 function buildRefreshCounts(status: FeedSyncAllStatus | undefined) {
 	if (!status) return '';

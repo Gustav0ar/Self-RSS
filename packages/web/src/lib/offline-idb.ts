@@ -39,6 +39,14 @@ export const memoryFallbackStore = new Map<string, unknown>();
 let pooledDb: IDBDatabase | null = null;
 let pooledDbOpenFn: typeof indexedDB.open | null = null;
 let pooledDbPromise: Promise<IDBDatabase | null> | null = null;
+const dbResetListeners = new Set<() => void>();
+
+export function onOfflineDatabaseReset(listener: () => void) {
+	dbResetListeners.add(listener);
+	return () => {
+		dbResetListeners.delete(listener);
+	};
+}
 
 export function offlineNamespace() {
 	return globalThis.location?.origin ?? 'self-feed';
@@ -48,11 +56,38 @@ export function offlineCacheKey(userId: string) {
 	return `${offlineNamespace()}:query-cache:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
 }
 
+export function offlineUserKey() {
+	return `${offlineNamespace()}:last-user:v${OFFLINE_SCHEMA_VERSION}`;
+}
+
+export function offlineSignedOutKey() {
+	return `${offlineNamespace()}:signed-out:v${OFFLINE_SCHEMA_VERSION}`;
+}
+
+export function offlineOutboxKey(userId: string) {
+	return `${offlineNamespace()}:outbox:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
+}
+
+export function offlineRevisionsKey(userId: string) {
+	return `${offlineNamespace()}:article-revisions:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
+}
+
+export async function withOfflineStoreLock<T>(
+	name: string,
+	operation: () => Promise<T>,
+): Promise<T> {
+	if (typeof navigator !== 'undefined' && 'locks' in navigator) {
+		return navigator.locks.request(`self-feed:${offlineNamespace()}:${name}`, operation);
+	}
+	return operation();
+}
+
 export function resetPooledDb(target?: IDBDatabase | null) {
 	if (!target || pooledDb === target) {
 		pooledDb = null;
 		pooledDbOpenFn = null;
 		pooledDbPromise = null;
+		for (const listener of dbResetListeners) listener();
 	}
 }
 
@@ -331,6 +366,56 @@ export async function updateOfflineValue<T>(
 				reject(error);
 			}
 		};
+		transaction.oncomplete = () => {
+			if (notify) notifyOfflineChange(key.includes(':query-cache:'));
+			resolve(true);
+		};
+		transaction.onerror = () => resolve(false);
+		transaction.onabort = transaction.onerror;
+	});
+}
+
+/** Directly writes a precomputed value without a preceding `store.get` inside the transaction. */
+export async function putOfflineValue<T>(
+	key: string,
+	value: T,
+	durability: WriteDurability = 'relaxed',
+	signal?: AbortSignal,
+	notify = true,
+): Promise<boolean> {
+	if (signal?.aborted) return false;
+	const database = await openOfflineDatabase();
+	if (signal?.aborted) return false;
+	if (!database) {
+		if ('indexedDB' in globalThis) return false;
+		memoryFallbackStore.set(key, value);
+		if (notify) notifyOfflineChange(key.includes(':query-cache:'));
+		return true;
+	}
+	return new Promise((resolve) => {
+		if (signal?.aborted) {
+			resolve(false);
+			return;
+		}
+		let transaction: IDBTransaction;
+		try {
+			transaction = writeOfflineTransaction(database, durability);
+		} catch {
+			resetPooledDb(database);
+			resolve(false);
+			return;
+		}
+		try {
+			transaction.objectStore(OFFLINE_STORE_NAME).put(value, key);
+		} catch {
+			try {
+				transaction.abort();
+			} catch {
+				// Ignore secondary abort failure.
+			}
+			resolve(false);
+			return;
+		}
 		transaction.oncomplete = () => {
 			if (notify) notifyOfflineChange(key.includes(':query-cache:'));
 			resolve(true);

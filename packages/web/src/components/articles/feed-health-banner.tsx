@@ -1,9 +1,10 @@
 import type { FeedWithCounts } from '@self-feed/shared';
+import { memo } from 'react';
 import type { FeedHealthIssue } from '@/lib/feed-health';
 import { presentFeedLifecycle } from '@/lib/feed-lifecycle';
 import { cn } from '@/lib/utils';
 
-export function FeedHealthBanner({
+export const FeedHealthBanner = memo(function FeedHealthBanner({
 	appError,
 	sourceIssue,
 	feed,
@@ -93,4 +94,4 @@ export function FeedHealthBanner({
 			<p className="mt-0.5 text-xs leading-5">{sourceIssue.detail}</p>
 		</div>
 	);
-}
+});

@@ -55,7 +55,7 @@ const setSavedMutate = vi.fn();
 const trackArticleCompletion = vi.fn();
 const router = { history: { back: vi.fn() }, navigate: vi.fn() };
 
-vi.mock('@tanstack/react-router', () => ({
+vi.mock('../../src/routes/history-router', () => ({
 	useRouter: () => router,
 }));
 

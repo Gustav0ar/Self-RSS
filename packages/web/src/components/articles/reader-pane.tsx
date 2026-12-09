@@ -1,4 +1,3 @@
-import { useRouter } from '@tanstack/react-router';
 import { ArrowLeft, ArrowRight, RefreshCw, Sparkles } from 'lucide-react';
 import type { MouseEvent, RefObject } from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -14,12 +13,14 @@ import { normalizeAutoMarkReadPreference } from '@/lib/preferences';
 import { trackArticleCompletion } from '@/lib/product-analytics';
 import { sanitizeArticleHtml } from '@/lib/sanitize-article';
 import { formatRelativeTime, toSafeExternalUrl } from '@/lib/utils';
+import { useRouter } from '@/routes/history-router';
 import { OfflineTextStatus } from './offline-text-status';
 import { ReaderCompactActions, ReaderPrimaryActions } from './reader-actions';
 import {
 	estimateReadingMinutes,
 	MetadataLine,
 	QueueButton,
+	ReaderContentBody,
 	ReaderImageLightbox,
 	ReaderSkeleton,
 } from './reader-chrome';
@@ -34,26 +35,6 @@ import { getReaderPanelMedia, ReaderMediaPanel } from './reader-media-panel';
 
 // Register client-side HTML sanitizer for idle warming once the reader chunk loads.
 registerArticleHtmlPrewarmer(sanitizeArticleHtml);
-
-const ReaderContentBody = memo(function ReaderContentBody({
-	html,
-	onClick,
-}: {
-	html: string;
-	onClick: (event: MouseEvent<HTMLDivElement>) => void;
-}) {
-	const markup = useMemo(() => ({ __html: html }), [html]);
-	return (
-		// biome-ignore lint/a11y/noStaticElementInteractions: Delegated click-to-zoom for sanitized article images
-		// biome-ignore lint/a11y/useKeyWithClickEvents: Delegated image click handler
-		<div
-			onClick={onClick}
-			className="reader-content motion-enter mt-5 max-w-[82ch] border-t border-border/70 pt-5"
-			// biome-ignore lint/security/noDangerouslySetInnerHtml: Sanitized content from API
-			dangerouslySetInnerHTML={markup}
-		/>
-	);
-});
 
 export interface ReaderPaneProps {
 	articleId: string | null;
@@ -156,7 +137,7 @@ export const ReaderPane = memo(function ReaderPane({
 		() => toSafeExternalUrl(article?.canonicalUrl),
 		[article?.canonicalUrl],
 	);
-	const hasContent = useMemo(() => Boolean(readerHtml.trim()), [readerHtml]);
+	const hasContent = useMemo(() => readerHtml.length > 0 && /\S/.test(readerHtml), [readerHtml]);
 	const articleIndexById = useMemo(() => {
 		const map = new Map<string, number>();
 		for (let i = 0; i < articles.length; i += 1) {
@@ -198,21 +179,25 @@ export const ReaderPane = memo(function ReaderPane({
 	}, [isWideViewport, articles, article]);
 	const autoMarkReadMode = normalizeAutoMarkReadPreference(prefs?.autoMarkReadMode);
 
+	const loadedArticleId = article?.id ?? null;
+
 	useEffect(() => {
 		if (!articleId) return;
 		performance.mark(`article-open-${articleId}`);
 	}, [articleId]);
 
 	useEffect(() => {
-		if (!article || article.id !== articleId) return;
-		const start = `article-open-${article.id}`;
-		const measure = `article-detail-ready-${article.id}`;
+		if (!loadedArticleId || loadedArticleId !== articleId) return;
+		const start = `article-open-${loadedArticleId}`;
+		const measure = `article-detail-ready-${loadedArticleId}`;
 		try {
 			performance.measure(measure, start);
+			performance.clearMarks(start);
+			performance.clearMeasures(measure);
 		} catch {
 			// The start mark may have been evicted; telemetry must never affect reading.
 		}
-	}, [article, articleId]);
+	}, [loadedArticleId, articleId]);
 
 	useEffect(() => {
 		if (!articleId) {

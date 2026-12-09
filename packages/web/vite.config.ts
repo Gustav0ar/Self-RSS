@@ -253,9 +253,6 @@ export default defineConfig({
 					if (/node_modules[\\/]@tanstack[\\/]/.test(id)) {
 						return 'tanstack';
 					}
-					if (/node_modules[\\/]lucide-react[\\/]/.test(id)) {
-						return 'icons';
-					}
 					if (
 						/node_modules[\\/](?:react|react-dom|scheduler)[\\/]/.test(id) ||
 						/\.bun[\\/](?:react|react-dom|scheduler)@/.test(id)

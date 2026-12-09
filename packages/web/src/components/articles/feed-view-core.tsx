@@ -31,6 +31,7 @@ import {
 	useWarmNextArticles,
 	useWarmVisibleArticles,
 } from '@/hooks/queries';
+import { infiniteArticleQueryKey } from '@/hooks/queries/cache-query-helpers';
 import { useDebouncedSearchTerm } from '@/hooks/search-queries';
 import { useFeedLifecycleActions } from '@/hooks/use-feed-lifecycle-actions';
 import { useFeedRefresh } from '@/hooks/use-feed-refresh';
@@ -40,6 +41,7 @@ import {
 	normalizeAutoMarkReadPreference,
 	normalizeDensityPreference,
 	normalizeSortPreference,
+	readArticleListPrefHint,
 } from '@/lib/preferences';
 import { toSafeExternalUrl } from '@/lib/utils';
 import { useFeedSyncState } from '@/providers/app-state';
@@ -88,16 +90,26 @@ export function FeedViewCore({
 	const [externalShortcutStatus, setExternalShortcutStatus] = useState<string | null>(null);
 	const readerFocusRef = useRef<HTMLDivElement | null>(null);
 	const qc = useQueryClient();
+	const [prefHint] = useState(readArticleListPrefHint);
 	const preferencesQuery = usePreferences();
 	const { data: prefs } = preferencesQuery;
 	const preferencesReady = prefs != null;
-	const unreadOnly = unreadOnlyOverride ?? prefs?.hideRead ?? false;
-	const sort = sortOverride ?? normalizeSortPreference(prefs?.defaultSort);
+	const unreadOnly = unreadOnlyOverride ?? prefs?.hideRead ?? prefHint.hideRead;
+	const sort =
+		sortOverride ?? (prefs ? normalizeSortPreference(prefs.defaultSort) : prefHint.defaultSort);
 	const updatePrefs = useUpdatePreferences();
 	const setArticleSaved = useSetArticleSaved();
 	const setArticleSavedMutate = setArticleSaved.mutate;
 	const { isOffline } = useAuth();
 	const { feedSyncError } = useFeedSyncState();
+	const categoriesQuery = useCategories();
+	const { data: categories } = categoriesQuery;
+	const categoryTree = categories ?? EMPTY_CATEGORY_TREE;
+	const { emptyState, flatFeeds, scopeUnreadCount, selectedFeed, selectedFeedHealth, viewTitle } =
+		useMemo(
+			() => buildFeedViewModel({ categoryId, categoryTree, feedId, unreadOnly }),
+			[categoryId, categoryTree, feedId, unreadOnly],
+		);
 	const {
 		allFeedsRefreshActivity,
 		allFeedsSyncStatus,
@@ -105,7 +117,7 @@ export function FeedViewCore({
 		isRefreshingFeed,
 		isRefreshBlockedByActiveRequest,
 		refreshFeed,
-	} = useFeedRefresh(categoryId);
+	} = useFeedRefresh(categoryId, flatFeeds);
 	const isSyncingSelectedFeed = isRefreshingFeed(feedId);
 	const isRefreshingCurrentSelection = feedId ? isSyncingSelectedFeed : isRefreshingAllFeeds;
 	const prefetchArticleBase = usePrefetchArticle();
@@ -118,11 +130,14 @@ export function FeedViewCore({
 	);
 	const warmNextArticles = useWarmNextArticles();
 	const warmVisibleArticles = useWarmVisibleArticles();
-	const categoriesQuery = useCategories();
-	const { data: categories } = categoriesQuery;
 
 	const articleQueryParams = { feedId, categoryId, unreadOnly, savedOnly, sort, limit: 30 };
-	const articlesQuery = useInfiniteArticles(articleQueryParams, { enabled: preferencesReady });
+	const hasPrefetchedArticles =
+		typeof qc.getQueryState === 'function' &&
+		qc.getQueryState(infiniteArticleQueryKey(articleQueryParams)) !== undefined;
+	const articlesQuery = useInfiniteArticles(articleQueryParams, {
+		enabled: preferencesReady || hasPrefetchedArticles,
+	});
 	const { data, isFetching, isFetchingNextPage, isLoading, fetchNextPage, hasNextPage } =
 		articlesQuery;
 	const searchTerm = useDebouncedSearchTerm(searchQuery);
@@ -135,11 +150,6 @@ export function FeedViewCore({
 	const markRead = useMarkRead();
 	const markReadMutate = markRead.mutate;
 	const fetchedArticles = useMemo(() => dedupeArticlePages(data?.pages), [data?.pages]);
-	const categoryTree = categories ?? EMPTY_CATEGORY_TREE;
-	const { emptyState, scopeUnreadCount, selectedFeed, selectedFeedHealth, viewTitle } = useMemo(
-		() => buildFeedViewModel({ categoryId, categoryTree, feedId, unreadOnly }),
-		[categoryId, categoryTree, feedId, unreadOnly],
-	);
 	const displayedTitle = savedOnly ? 'Saved' : viewTitle;
 	const displayedEmptyState =
 		savedOnly && !unreadOnly
@@ -167,15 +177,48 @@ export function FeedViewCore({
 	});
 	const searchArticles = useMemo(() => dedupeArticlePages(searchData?.pages), [searchData?.pages]);
 	const readingQueue = searchTerm && searchArticles.length > 0 ? searchArticles : articles;
-	const articleIds = useMemo(() => readingQueue.map((a) => a.id), [readingQueue]);
+	const prevArticleIdsRef = useRef<string[]>([]);
+	const articleIds = useMemo(() => {
+		const prev = prevArticleIdsRef.current;
+		if (prev.length === readingQueue.length) {
+			let same = true;
+			for (let i = 0; i < prev.length; i += 1) {
+				if (prev[i] !== readingQueue[i]!.id) {
+					same = false;
+					break;
+				}
+			}
+			if (same) return prev;
+		}
+		const next = readingQueue.map((a) => a.id);
+		prevArticleIdsRef.current = next;
+		return next;
+	}, [readingQueue]);
 	const queueIndexById = useMemo(() => {
 		const map = new Map<string, number>();
-		for (let i = 0; i < readingQueue.length; i += 1) {
-			map.set(readingQueue[i]!.id, i);
+		for (let i = 0; i < articleIds.length; i += 1) {
+			map.set(articleIds[i]!, i);
 		}
 		return map;
-	}, [readingQueue]);
-	const articleIdsSet = useMemo(() => new Set(articles.map((a) => a.id)), [articles]);
+	}, [articleIds]);
+	const prevArticleIdsSetRef = useRef<{ ids: string[]; set: Set<string> } | null>(null);
+	const articleIdsSet = useMemo(() => {
+		const prev = prevArticleIdsSetRef.current;
+		if (prev && prev.ids.length === articles.length) {
+			let same = true;
+			for (let i = 0; i < prev.ids.length; i += 1) {
+				if (prev.ids[i] !== articles[i]!.id) {
+					same = false;
+					break;
+				}
+			}
+			if (same) return prev.set;
+		}
+		const ids = articles.map((a) => a.id);
+		const set = new Set(ids);
+		prevArticleIdsSetRef.current = { ids, set };
+		return set;
+	}, [articles]);
 	const articleIsInLoadedList = selectedArticleId ? articleIdsSet.has(selectedArticleId) : false;
 	const effectiveArticleId = resolveEffectiveArticleId({
 		articleIds: articleIdsSet,
@@ -217,7 +260,13 @@ export function FeedViewCore({
 			selectedIndex >= 0
 				? articleIds.slice(selectedIndex + 1, selectedIndex + 6)
 				: articleIds.slice(0, 5);
-		warmNextArticles(idsToWarm);
+		if (selectedArticleId) {
+			warmNextArticles(idsToWarm);
+			return;
+		}
+		// Defer speculative detail warming on initial unselected list paint so first-screen boot stays fast.
+		const timer = globalThis.setTimeout(() => warmNextArticles(idsToWarm), 400);
+		return () => globalThis.clearTimeout(timer);
 	}, [articleIds, queueIndexById, selectedArticleId, warmNextArticles]);
 
 	useEffect(() => {
@@ -343,6 +392,17 @@ export function FeedViewCore({
 		],
 	);
 
+	const handleOpenMarkAllDialog = useCallback(() => setMarkAllDialogOpen(true), []);
+	const handleCloseMarkAllDialog = useCallback(() => setMarkAllDialogOpen(false), []);
+	const handleSelectCandidateStable = useCallback(
+		(candidateId: string) => void handleSelectCandidate(candidateId),
+		[handleSelectCandidate],
+	);
+	const handleCancelReplacementStable = useCallback(
+		() => void handleCancelReplacement(),
+		[handleCancelReplacement],
+	);
+
 	return (
 		<div
 			data-article-selected={Boolean(effectiveArticleId)}
@@ -353,8 +413,8 @@ export function FeedViewCore({
 					appError={lifecycleActionError ?? feedSyncError}
 					sourceIssue={selectedFeedHealth}
 					feed={selectedFeed}
-					onSelectCandidate={(candidateId) => void handleSelectCandidate(candidateId)}
-					onCancelReplacement={() => void handleCancelReplacement()}
+					onSelectCandidate={handleSelectCandidateStable}
+					onCancelReplacement={handleCancelReplacementStable}
 					isActionPending={lifecycleActionPending}
 				/>
 				<ExternalShortcutStatus message={externalShortcutStatus} />
@@ -376,7 +436,7 @@ export function FeedViewCore({
 						refreshGuidance={selectedLifecycle?.refreshGuidance ?? undefined}
 						onUnreadToggle={handleUnreadOnlyToggle}
 						onSortToggle={handleSortToggle}
-						onMarkAllRead={() => setMarkAllDialogOpen(true)}
+						onMarkAllRead={handleOpenMarkAllDialog}
 						onRefresh={handleRefresh}
 					/>
 
@@ -431,7 +491,7 @@ export function FeedViewCore({
 					categoryTitle={categoryId ? displayedTitle : undefined}
 					unreadCount={unreadBadgeCount}
 					onSuccess={resetRetainedReadArticles}
-					onClose={() => setMarkAllDialogOpen(false)}
+					onClose={handleCloseMarkAllDialog}
 				/>
 			) : null}
 		</div>

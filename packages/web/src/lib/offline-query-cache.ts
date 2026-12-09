@@ -1,6 +1,6 @@
 import type { DehydratedState } from '@tanstack/react-query';
 
-const MAX_CACHE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_CACHE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PERSISTED_QUERIES = 600;
 const MAX_PERSISTED_BYTES = 10 * 1024 * 1024;
 const textEncoder = new TextEncoder();
@@ -102,22 +102,159 @@ export function mergeQuerySnapshots(
 export function cachedArticleIds(queries: DehydratedState['queries']) {
 	const ids = new Set<string>();
 	for (const query of queries) {
-		const [root, id] = query.queryKey;
-		const data: unknown = query.state.data;
-		if (
-			root === 'article' &&
-			typeof id === 'string' &&
-			data &&
-			typeof data === 'object' &&
-			'id' in data &&
-			data.id === id &&
-			'contentHtml' in data &&
-			typeof data.contentHtml === 'string' &&
-			hasReadableHtml(data.contentHtml)
-		)
-			ids.add(id);
+		const id = readableArticleId(query);
+		if (id !== null) ids.add(id);
 	}
 	return ids;
+}
+
+export function readableArticleId(query: DehydratedState['queries'][number]): string | null {
+	const [root, id] = query.queryKey;
+	const data: unknown = query.state.data;
+	if (
+		root === 'article' &&
+		typeof id === 'string' &&
+		data &&
+		typeof data === 'object' &&
+		'id' in data &&
+		data.id === id &&
+		'contentHtml' in data &&
+		typeof data.contentHtml === 'string' &&
+		hasReadableHtml(data.contentHtml)
+	) {
+		return id;
+	}
+	return null;
+}
+
+export interface MirroredQueryEntry {
+	query: DehydratedState['queries'][number];
+	dataUpdatedAt: number;
+	dataRef: unknown;
+	bytes: number;
+	readableId: string | null;
+}
+
+export interface KnownCacheMirror {
+	origin: string;
+	entriesByHash: Map<string, MirroredQueryEntry>;
+	articleIds: ReadonlySet<string>;
+	earliestUpdatedAt: number;
+	storageAvailable: boolean;
+}
+
+export function isCacheMirrorCurrent(
+	mirror: KnownCacheMirror,
+	origin: string,
+	now = Date.now(),
+): boolean {
+	return mirror.origin === origin && now - mirror.earliestUpdatedAt < MAX_CACHE_AGE_MS;
+}
+
+export function buildCacheMirror(
+	origin: string,
+	queries: DehydratedState['queries'],
+	storageAvailable: boolean,
+): KnownCacheMirror {
+	const entriesByHash = new Map<string, MirroredQueryEntry>();
+	const articleIds = new Set<string>();
+	let earliestUpdatedAt = Number.POSITIVE_INFINITY;
+	for (const query of queries) {
+		const updatedAt = query.state.dataUpdatedAt;
+		if (updatedAt < earliestUpdatedAt) earliestUpdatedAt = updatedAt;
+		const readableId = readableArticleId(query);
+		if (readableId !== null) articleIds.add(readableId);
+		entriesByHash.set(query.queryHash, {
+			query,
+			dataUpdatedAt: updatedAt,
+			dataRef: query.state.data,
+			bytes: byteSize(query),
+			readableId,
+		});
+	}
+	return { origin, entriesByHash, articleIds, earliestUpdatedAt, storageAvailable };
+}
+
+export function hasQueryCacheChanges(
+	mirror: KnownCacheMirror,
+	liveQueries: readonly {
+		queryHash: string;
+		queryKey: readonly unknown[];
+		state: { status: string; dataUpdatedAt: number; data: unknown };
+	}[],
+): boolean {
+	for (let i = 0; i < liveQueries.length; i += 1) {
+		const query = liveQueries[i]!;
+		if (query.state.status !== 'success' || !shouldPersistQuery(query.queryKey)) continue;
+		const existing = mirror.entriesByHash.get(query.queryHash);
+		if (
+			!existing ||
+			query.state.dataUpdatedAt > existing.dataUpdatedAt ||
+			(query.state.dataUpdatedAt === existing.dataUpdatedAt &&
+				!Object.is(existing.dataRef, query.state.data))
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Merge dehydrated updates into an in-memory mirror, reusing cached byte sizes and readability checks. */
+export function mergeIntoCacheMirror(
+	mirror: KnownCacheMirror,
+	current: DehydratedState,
+): { state: DehydratedState; mirror: KnownCacheMirror } {
+	const merged = new Map(mirror.entriesByHash);
+	for (const query of current.queries) {
+		const existing = merged.get(query.queryHash);
+		if (
+			existing &&
+			query.state.dataUpdatedAt === existing.dataUpdatedAt &&
+			Object.is(existing.dataRef, query.state.data)
+		) {
+			continue;
+		}
+		if (!existing || query.state.dataUpdatedAt >= existing.dataUpdatedAt) {
+			merged.set(query.queryHash, {
+				query,
+				dataUpdatedAt: query.state.dataUpdatedAt,
+				dataRef: query.state.data,
+				bytes: byteSize(query),
+				readableId: readableArticleId(query),
+			});
+		}
+	}
+	const cutoff = Date.now() - MAX_CACHE_AGE_MS;
+	const candidates: MirroredQueryEntry[] = [];
+	for (const entry of merged.values()) {
+		if (entry.dataUpdatedAt >= cutoff) candidates.push(entry);
+	}
+	candidates.sort((left, right) => right.dataUpdatedAt - left.dataUpdatedAt);
+	const limit = Math.min(candidates.length, MAX_PERSISTED_QUERIES);
+	const queries: DehydratedState['queries'] = [];
+	const entriesByHash = new Map<string, MirroredQueryEntry>();
+	const articleIds = new Set<string>();
+	let bytes = 0;
+	let earliestUpdatedAt = Number.POSITIVE_INFINITY;
+	for (let i = 0; i < limit; i += 1) {
+		const entry = candidates[i]!;
+		if (entry.bytes > MAX_PERSISTED_BYTES || bytes + entry.bytes > MAX_PERSISTED_BYTES) continue;
+		queries.push(entry.query);
+		entriesByHash.set(entry.query.queryHash, entry);
+		if (entry.readableId !== null) articleIds.add(entry.readableId);
+		if (entry.dataUpdatedAt < earliestUpdatedAt) earliestUpdatedAt = entry.dataUpdatedAt;
+		bytes += entry.bytes;
+	}
+	return {
+		state: { mutations: [], queries },
+		mirror: {
+			origin: mirror.origin,
+			entriesByHash,
+			articleIds,
+			earliestUpdatedAt,
+			storageAvailable: mirror.storageAvailable,
+		},
+	};
 }
 
 /**
@@ -146,6 +283,15 @@ function hasReadableHtml(html: string): boolean {
 	}
 	readableHtmlCache.set(html, readable);
 	return readable;
+}
+
+export function createPersistedQueryCache(
+	schemaVersion: number,
+	ownerId: string,
+	namespace: string,
+	state: DehydratedState,
+): PersistedQueryCache {
+	return { schemaVersion, ownerId, namespace, persistedAt: Date.now(), bounded: true, state };
 }
 
 export function isPersistedQueryCache(

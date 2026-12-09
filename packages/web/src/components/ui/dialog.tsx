@@ -1,15 +1,11 @@
 import { type ReactNode, useEffect, useRef } from 'react';
+import { isTopmostDialog } from '@/lib/dialog-stack';
 import { cn } from '@/lib/utils';
+
+export { isTopmostDialog };
 
 const focusableSelector =
 	'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-/** Return true when `element` is the last mounted modal dialog in DOM order. */
-export function isTopmostDialog(element: HTMLElement | null): boolean {
-	if (!element) return false;
-	const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]');
-	return dialogs.length > 0 && dialogs[dialogs.length - 1] === element;
-}
 
 interface DialogProps {
 	children: ReactNode;

@@ -25,6 +25,7 @@ export interface FeedViewModel {
 	emptyState: FeedViewEmptyState;
 	selectedFeedHealth: FeedHealthIssue | null;
 	selectedFeed: FeedWithCounts | null;
+	flatFeeds: FeedWithCounts[];
 }
 
 export function dedupeArticlePages(pages: readonly ApiListResponse<ArticleListItem>[] | undefined) {
@@ -79,6 +80,7 @@ export function buildFeedViewModel({
 		emptyState: buildEmptyState({ categoryId, feedId, unreadOnly }),
 		selectedFeedHealth: selectedFeed ? feedHealthIssue(selectedFeed) : null,
 		selectedFeed: selectedFeed ?? null,
+		flatFeeds,
 	};
 }
 

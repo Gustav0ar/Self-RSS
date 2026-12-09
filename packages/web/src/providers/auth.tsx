@@ -235,11 +235,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 				void flushOfflineArticleMutations().then((results) => {
 					if (results.length > 0) void queryClient.invalidateQueries();
 				});
-				if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-					window.requestIdleCallback(() => void flushProductAnalyticsEvents(), { timeout: 2_000 });
-				} else {
-					setTimeout(() => void flushProductAnalyticsEvents(), 0);
-				}
+				setTimeout(() => void flushProductAnalyticsEvents(), 1_000);
 			} catch (error) {
 				if (cancelled) return;
 				if (offlineUser && isUnavailable(error)) {

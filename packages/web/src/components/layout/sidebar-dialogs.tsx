@@ -1,10 +1,10 @@
 import type { CategoryWithCounts, FeedWithCounts } from '@self-feed/shared';
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
+import { ConfirmDialog } from '@/components/management/confirm-dialog';
 import {
 	getCategoryDeleteDescription,
 	shouldWarnOnCategoryDelete,
 } from '@/components/management/management-utils';
-import { Dialog } from '@/components/ui/dialog';
 
 const LazyFeedDialog = lazy(() =>
 	import('@/components/management/feed-dialog').then((module) => ({
@@ -19,11 +19,6 @@ const LazyCategoryDialog = lazy(() =>
 const LazyOpmlImportDialog = lazy(() =>
 	import('@/components/management/opml-import-dialog').then((module) => ({
 		default: module.OpmlImportDialog,
-	})),
-);
-const LazyConfirmDialog = lazy(() =>
-	import('@/components/management/confirm-dialog').then((module) => ({
-		default: module.ConfirmDialog,
 	})),
 );
 
@@ -47,15 +42,32 @@ interface SidebarDialogsProps {
 }
 
 function SidebarDialogLoadingFallback({ onClose }: { onClose: () => void }) {
+	useEffect(() => {
+		const onKey = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				onClose();
+			}
+		};
+		window.addEventListener('keydown', onKey);
+		return () => window.removeEventListener('keydown', onKey);
+	}, [onClose]);
+
 	return (
-		<Dialog
-			onClose={onClose}
-			ariaLabel="Loading dialog"
+		<div
+			role="dialog"
+			aria-modal="true"
+			aria-label="Loading dialog"
+			tabIndex={-1}
+			onMouseDown={(event) => {
+				if (event.target === event.currentTarget) onClose();
+			}}
 			className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 px-4 py-6"
-			panelClassName="surface-card motion-scale w-full max-w-sm rounded-[1.75rem] p-6 text-sm text-muted-foreground shadow-2xl"
 		>
-			Loading...
-		</Dialog>
+			<div className="surface-card motion-scale relative w-full max-w-sm rounded-[1.75rem] p-6 text-sm text-muted-foreground shadow-2xl">
+				Loading...
+			</div>
+		</div>
 	);
 }
 
@@ -113,7 +125,7 @@ export function SidebarDialogs({
 			{dialogState.kind === 'import-opml' ? <LazyOpmlImportDialog onClose={onClose} /> : null}
 
 			{dialogState.kind === 'delete-feed' || dialogState.kind === 'delete-category' ? (
-				<LazyConfirmDialog
+				<ConfirmDialog
 					title={dialogState.kind === 'delete-feed' ? 'Delete feed' : 'Delete category'}
 					description={
 						dialogState.kind === 'delete-feed'

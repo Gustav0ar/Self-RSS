@@ -93,14 +93,33 @@ function SidebarContent({
 
 	const categoryFeedMap = useMemo(() => {
 		const map = new Map<string, FeedWithCounts[]>();
+		const grouped = new Map<string, FeedWithCounts[]>();
 		for (const feed of feeds) {
 			if (!feed.categoryId) continue;
-			const current = map.get(feed.categoryId) ?? [];
-			current.push(feed);
-			map.set(feed.categoryId, current);
+			const current = grouped.get(feed.categoryId);
+			if (current) current.push(feed);
+			else grouped.set(feed.categoryId, [feed]);
+		}
+		for (const category of flatCategories) {
+			const group = grouped.get(category.id);
+			if (!group) continue;
+			// Reuse the category's existing feeds array reference when identical so unchanged CategoryTreeRows skip re-render.
+			const direct = category.feeds;
+			if (
+				direct &&
+				direct.length === group.length &&
+				direct.every((item, idx) => item === group[idx])
+			) {
+				map.set(category.id, direct);
+			} else {
+				map.set(category.id, group);
+			}
+		}
+		for (const [catId, group] of grouped) {
+			if (!map.has(catId)) map.set(catId, group);
 		}
 		return map;
-	}, [feeds]);
+	}, [feeds, flatCategories]);
 	const selectedFeedCategoryId = useMemo(
 		() => feeds.find((feed) => feed.id === selectedFeedId)?.categoryId,
 		[feeds, selectedFeedId],

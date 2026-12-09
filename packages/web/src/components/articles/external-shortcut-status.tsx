@@ -1,4 +1,10 @@
-export function ExternalShortcutStatus({ message }: { message: string | null }) {
+import { memo } from 'react';
+
+export const ExternalShortcutStatus = memo(function ExternalShortcutStatus({
+	message,
+}: {
+	message: string | null;
+}) {
 	if (!message) return null;
 	return (
 		<p
@@ -8,4 +14,4 @@ export function ExternalShortcutStatus({ message }: { message: string | null }) 
 			{message}
 		</p>
 	);
-}
+});

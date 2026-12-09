@@ -4,9 +4,7 @@ import type {
 	ArticleDetail,
 	ArticleListItem,
 	CategoryWithCounts,
-	FeedWithCounts,
 } from '@self-feed/shared';
-import { RouterProvider } from '@tanstack/react-router';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -18,11 +16,11 @@ import {
 import type { Preferences } from './hooks/queries/preferences-hooks';
 import { apiFetch, refreshAccessToken } from './lib/api';
 import { isSignedOutHintSet, warmOfflineBootstrap } from './lib/offline-store';
-import { normalizeSortPreference } from './lib/preferences';
+import { readArticleListPrefHint, writeArticleListPrefHint } from './lib/preferences';
 import { registerServiceWorker } from './lib/service-worker';
 import { AppStateProvider, AuthProvider, QueryProvider, ThemeProvider, useAuth } from './providers';
 import { createAppQueryClient } from './providers/query';
-import { router } from './routes/router';
+import { AppRouterRoot } from './routes/router';
 import './styles/globals.css';
 
 const rootEl = document.getElementById('root');
@@ -31,15 +29,18 @@ if (!rootEl) throw new Error('Root element not found');
 const appQueryClient = createAppQueryClient();
 
 // Overlap IndexedDB bootstrap and token refresh with initial React tree mount,
-// and begin fetching startup queries as soon as the access token lands.
+// then launch preferences, categories, and the initial article page in parallel.
 warmOfflineBootstrap();
 if (!isSignedOutHintSet()) {
 	void refreshAccessToken().then((refreshed) => {
 		if (!refreshed) return;
-		const prefsPromise = appQueryClient.fetchQuery({
+		void appQueryClient.prefetchQuery({
 			queryKey: ['preferences'],
 			queryFn: ({ signal }) =>
-				apiFetch<ApiResponse<Preferences>>('/preferences', { signal }).then((r) => r.data),
+				apiFetch<ApiResponse<Preferences>>('/preferences', { signal }).then((r) => {
+					writeArticleListPrefHint(r.data);
+					return r.data;
+				}),
 		});
 		void appQueryClient.prefetchQuery({
 			queryKey: ['categories'],
@@ -47,12 +48,7 @@ if (!isSignedOutHintSet()) {
 				apiFetch<ApiResponse<{ categories: CategoryWithCounts[]; totalUnread: number }>>(
 					'/categories',
 					{ signal },
-				).then((r) => r.data.categories),
-		});
-		void appQueryClient.prefetchQuery({
-			queryKey: ['feeds', undefined],
-			queryFn: ({ signal }) =>
-				apiFetch<ApiResponse<FeedWithCounts[]>>('/feeds', { signal }).then((r) => r.data),
+				).then((r) => (Array.isArray(r.data) ? r.data : r.data.categories)),
 		});
 		const articleMatch = /^\/articles\/([^/?#]+)$/.exec(window.location.pathname);
 		if (articleMatch?.[1]) {
@@ -67,30 +63,27 @@ if (!isSignedOutHintSet()) {
 			});
 		}
 		if (window.location.pathname === '/' && !window.location.search) {
-			void prefsPromise
-				.then((prefs) => {
-					const params = {
-						feedId: undefined,
-						categoryId: undefined,
-						unreadOnly: prefs.hideRead ?? false,
-						savedOnly: false,
-						sort: normalizeSortPreference(prefs.defaultSort),
-						limit: 30,
-					};
-					return appQueryClient.prefetchInfiniteQuery({
-						queryKey: infiniteArticleQueryKey(params),
-						initialPageParam: null as string | null,
-						getNextPageParam: (lastPage: ApiListResponse<ArticleListItem>) =>
-							lastPage.hasMore ? (lastPage.cursor ?? undefined) : undefined,
-						queryFn: ({ pageParam, signal }) => {
-							const qs = buildArticleSearchParams(params, pageParam);
-							return apiFetch<ApiListResponse<ArticleListItem>>(`/articles${qs ? `?${qs}` : ''}`, {
-								signal,
-							});
-						},
+			const hint = readArticleListPrefHint();
+			const params = {
+				feedId: undefined,
+				categoryId: undefined,
+				unreadOnly: hint.hideRead,
+				savedOnly: false,
+				sort: hint.defaultSort,
+				limit: 30,
+			};
+			void appQueryClient.prefetchInfiniteQuery({
+				queryKey: infiniteArticleQueryKey(params),
+				initialPageParam: null as string | null,
+				getNextPageParam: (lastPage: ApiListResponse<ArticleListItem>) =>
+					lastPage.hasMore ? (lastPage.cursor ?? undefined) : undefined,
+				queryFn: ({ pageParam, signal }) => {
+					const qs = buildArticleSearchParams(params, pageParam);
+					return apiFetch<ApiListResponse<ArticleListItem>>(`/articles${qs ? `?${qs}` : ''}`, {
+						signal,
 					});
-				})
-				.catch(() => undefined);
+				},
+			});
 		}
 	});
 }
@@ -116,7 +109,7 @@ function AuthScopedAppState() {
 
 	return (
 		<AppStateProvider resetKey={resetKey}>
-			<RouterProvider router={router} />
+			<AppRouterRoot />
 		</AppStateProvider>
 	);
 }

@@ -9,7 +9,7 @@ import {
 	TriangleAlert,
 	X,
 } from 'lucide-react';
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { feedHealthFingerprint, feedHealthIssue } from '@/lib/feed-health';
 import { cn } from '@/lib/utils';
 import { SidebarActionsMenu } from './sidebar-actions-menu';
@@ -50,7 +50,6 @@ type CategoryTreeHandlers = Pick<
 	| 'selectedFeedId'
 	| 'selectedCategoryId'
 	| 'expandedCategories'
-	| 'categoryFeedMap'
 	| 'onSelectFeed'
 	| 'onSelectCategory'
 	| 'onToggleCategory'
@@ -65,7 +64,9 @@ type CategoryTreeHandlers = Pick<
 	| 'onDeleteCategory'
 	| 'onEditFeed'
 	| 'onDeleteFeed'
->;
+> & {
+	getCategoryFeeds: (categoryId: string) => FeedWithCounts[];
+};
 
 const NOOP = () => {};
 const EMPTY_FEEDS: FeedWithCounts[] = [];
@@ -114,12 +115,21 @@ export const SidebarTree = memo(function SidebarTree({
 	}, [healthFingerprint]);
 	const showHealthSummary =
 		failedFeeds.length > 0 && dismissedHealthFingerprint !== healthFingerprint;
+	const categoriesRef = useRef(categories);
+	categoriesRef.current = categories;
+	const categoryFeedMapRef = useRef(categoryFeedMap);
+	categoryFeedMapRef.current = categoryFeedMap;
+	const getRootSiblings = useCallback(() => categoriesRef.current, []);
+	const getCategoryFeeds = useCallback(
+		(categoryId: string) => categoryFeedMapRef.current.get(categoryId) ?? EMPTY_FEEDS,
+		[],
+	);
 	const categoryHandlers = useMemo<CategoryTreeHandlers>(
 		() => ({
 			selectedFeedId,
 			selectedCategoryId,
 			expandedCategories,
-			categoryFeedMap,
+			getCategoryFeeds,
 			onSelectFeed,
 			onSelectCategory,
 			onToggleCategory,
@@ -136,10 +146,10 @@ export const SidebarTree = memo(function SidebarTree({
 			onDeleteFeed,
 		}),
 		[
-			categoryFeedMap,
 			dragOverCategoryId,
 			draggingCategoryId,
 			expandedCategories,
+			getCategoryFeeds,
 			onCategoryDragEnd,
 			onCategoryDragLeave,
 			onCategoryDragOver,
@@ -247,7 +257,9 @@ export const SidebarTree = memo(function SidebarTree({
 					<CategoryTreeRow
 						key={category.id}
 						category={category}
-						siblingCategories={categories}
+						categoryFeeds={categoryFeedMap.get(category.id) ?? EMPTY_FEEDS}
+						siblingCount={categories.length}
+						getSiblingCategories={getRootSiblings}
 						siblingIndex={index}
 						depth={0}
 						onAnnounce={setReorderAnnouncement}
@@ -311,14 +323,16 @@ function uniqueFeeds(
 
 const CategoryTreeRow = memo(function CategoryTreeRow({
 	category,
-	siblingCategories,
+	categoryFeeds,
+	siblingCount,
+	getSiblingCategories,
 	siblingIndex,
 	depth,
 	onAnnounce,
 	selectedFeedId,
 	selectedCategoryId,
 	expandedCategories,
-	categoryFeedMap,
+	getCategoryFeeds,
 	onSelectFeed,
 	onSelectCategory,
 	onToggleCategory,
@@ -335,14 +349,18 @@ const CategoryTreeRow = memo(function CategoryTreeRow({
 	onDeleteFeed,
 }: {
 	category: CategoryWithCounts;
-	siblingCategories: CategoryWithCounts[];
+	categoryFeeds: FeedWithCounts[];
+	siblingCount: number;
+	getSiblingCategories: () => CategoryWithCounts[];
 	siblingIndex: number;
 	depth: number;
 	onAnnounce: (message: string) => void;
 } & CategoryTreeHandlers) {
 	const isExpanded = expandedCategories.has(category.id);
-	const categoryFeeds = categoryFeedMap.get(category.id) ?? EMPTY_FEEDS;
 	const childCategories = category.children ?? EMPTY_CHILD_CATEGORIES;
+	const childCategoriesRef = useRef(childCategories);
+	childCategoriesRef.current = childCategories;
+	const getChildSiblings = useCallback(() => childCategoriesRef.current, []);
 	const categoryUnread = category.unreadCount ?? 0;
 	const hasNestedRows = categoryFeeds.length > 0 || childCategories.length > 0;
 	const isDragging = draggingCategoryId === category.id;
@@ -354,17 +372,19 @@ const CategoryTreeRow = memo(function CategoryTreeRow({
 		onCategoryDragEnd();
 		if (!sourceId || sourceId === category.id) return;
 
-		const source = siblingCategories.find((sibling) => sibling.id === sourceId);
+		const siblings = getSiblingCategories();
+		const source = siblings.find((sibling) => sibling.id === sourceId);
 		if (!source) return;
-		const sourceIndex = siblingCategories.findIndex((sibling) => sibling.id === sourceId);
+		const sourceIndex = siblings.findIndex((sibling) => sibling.id === sourceId);
 		const result = await onReorderCategory(sourceId, category.id);
 		if (result === false) return;
 		const nextIndex = sourceIndex < siblingIndex ? siblingIndex : siblingIndex + 1;
-		onAnnounce(`${source.name} moved to position ${nextIndex + 1} of ${siblingCategories.length}.`);
+		onAnnounce(`${source.name} moved to position ${nextIndex + 1} of ${siblings.length}.`);
 	}
 
 	async function moveCategory(direction: 'up' | 'down') {
-		const adjacent = siblingCategories[siblingIndex + (direction === 'up' ? -1 : 1)];
+		const siblings = getSiblingCategories();
+		const adjacent = siblings[siblingIndex + (direction === 'up' ? -1 : 1)];
 		if (!adjacent) return false;
 		const succeeded =
 			direction === 'up'
@@ -373,7 +393,7 @@ const CategoryTreeRow = memo(function CategoryTreeRow({
 		if (!succeeded) return false;
 		const nextPosition = siblingIndex + (direction === 'up' ? 0 : 2);
 		onAnnounce(
-			`${category.name} moved ${direction} to position ${nextPosition} of ${siblingCategories.length}.`,
+			`${category.name} moved ${direction} to position ${nextPosition} of ${siblings.length}.`,
 		);
 		return true;
 	}
@@ -470,7 +490,7 @@ const CategoryTreeRow = memo(function CategoryTreeRow({
 					onDelete={() => onDeleteCategory(category)}
 					move={{
 						canMoveUp: siblingIndex > 0,
-						canMoveDown: siblingIndex < siblingCategories.length - 1,
+						canMoveDown: siblingIndex < siblingCount - 1,
 						onMove: moveCategory,
 					}}
 				/>
@@ -492,14 +512,16 @@ const CategoryTreeRow = memo(function CategoryTreeRow({
 						<CategoryTreeRow
 							key={childCategory.id}
 							category={childCategory}
-							siblingCategories={childCategories}
+							categoryFeeds={getCategoryFeeds(childCategory.id)}
+							siblingCount={childCategories.length}
+							getSiblingCategories={getChildSiblings}
 							siblingIndex={index}
 							depth={depth + 1}
 							onAnnounce={onAnnounce}
 							selectedFeedId={selectedFeedId}
 							selectedCategoryId={selectedCategoryId}
 							expandedCategories={expandedCategories}
-							categoryFeedMap={categoryFeedMap}
+							getCategoryFeeds={getCategoryFeeds}
 							onReorderCategory={onReorderCategory}
 							draggingCategoryId={draggingCategoryId}
 							dragOverCategoryId={dragOverCategoryId}

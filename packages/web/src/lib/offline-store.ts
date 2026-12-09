@@ -1,6 +1,6 @@
 import type { ApiResponse, User } from '@self-feed/shared';
 import { dehydrate, hydrate, type QueryClient } from '@tanstack/react-query';
-import { ApiClientError, apiFetch } from './api';
+import { apiFetch } from './api';
 import {
 	dismissOfflineRejections,
 	notifyOfflineChange,
@@ -14,11 +14,18 @@ import {
 	OFFLINE_SCHEMA_VERSION,
 	offlineCacheKey,
 	offlineNamespace,
+	onOfflineDatabaseReset,
 	openOfflineDatabase,
+	offlineOutboxKey as outboxKey,
+	putOfflineValue,
 	readBootstrapRecords,
 	readOfflineValue,
+	offlineRevisionsKey as revisionsKey,
+	offlineSignedOutKey as signedOutKey,
 	updateOfflinePair,
 	updateOfflineValue,
+	offlineUserKey as userKey,
+	withOfflineStoreLock as withStoreLock,
 	writeSignedOutHint,
 } from './offline-idb';
 
@@ -26,8 +33,26 @@ export { isSignedOutHintSet } from './offline-idb';
 
 import { leasedUser, OFFLINE_ACCESS_LEASE_MS, type PersistedOfflineUser } from './offline-identity';
 import {
+	type ArticleRevisionState,
+	type ArticleStateMutationResponse,
+	applyOutboxAcknowledgement,
+	buildArticleMutationRequest,
+	buildQueuedOutbox,
+	isTransientMutationError,
+	MAX_OUTBOX_ENTRIES,
+	type OfflineArticleMutation,
+	type OfflineArticleMutationKind,
+	type OfflineMutationFlushResult,
+} from './offline-outbox';
+import {
+	buildCacheMirror,
 	cachedArticleIds,
+	createPersistedQueryCache,
+	hasQueryCacheChanges,
+	isCacheMirrorCurrent,
 	isPersistedQueryCache,
+	type KnownCacheMirror,
+	mergeIntoCacheMirror,
 	mergeQuerySnapshots,
 	type PersistedQueryCache,
 	selectableQueries,
@@ -35,43 +60,18 @@ import {
 } from './offline-query-cache';
 import { type OfflineSnapshot, readOfflineRecords } from './offline-snapshot';
 
-const MAX_OUTBOX_ENTRIES = 1_000;
-
-export type OfflineArticleMutationKind = 'read' | 'saved';
-
-export interface OfflineArticleMutation {
-	mutationId: string;
-	articleId: string;
-	kind: OfflineArticleMutationKind;
-	desiredState: boolean;
-	baseRevision?: number;
-	source?: 'manual' | 'auto_navigate' | 'auto_open';
-	createdAt: number;
-}
-
-interface ArticleRevisionState {
-	read?: number;
-	saved?: number;
-}
-
-interface ArticleStateMutationResponse {
-	conflict: boolean;
-	read?: boolean;
-	saved?: boolean;
-	revision: number;
-}
-
-export interface OfflineMutationFlushResult {
-	mutation: OfflineArticleMutation;
-	status: 'applied' | 'reconciled' | 'queued' | 'discarded';
-	authoritativeState?: boolean;
-	revision?: number;
-}
+export type {
+	OfflineArticleMutation,
+	OfflineArticleMutationKind,
+	OfflineMutationFlushResult,
+} from './offline-outbox';
 
 let activeUserId: string | null = null;
 let activeSession = new AbortController();
 const flushPromises = new Map<string, Promise<OfflineMutationFlushResult[]>>();
 const knownOutboxEntries = new Map<string, OfflineArticleMutation[]>();
+const knownCacheMirrors = new Map<string, KnownCacheMirror>();
+const knownRevisions = new Map<string, Record<string, ArticleRevisionState>>();
 let bootstrapPreload: {
 	userId: string | null;
 	cacheRaw: unknown;
@@ -79,33 +79,26 @@ let bootstrapPreload: {
 } | null = null;
 let inflightBootstrapPromise: Promise<{ signedOut: boolean; user: User | null }> | null = null;
 
-onCrossTabOfflineChange(() => {
+function clearVolatileCaches() {
 	knownOutboxEntries.clear();
+	knownCacheMirrors.clear();
+	knownRevisions.clear();
 	bootstrapPreload = null;
 	inflightBootstrapPromise = null;
-});
-
-function userKey() {
-	return `${offlineNamespace()}:last-user:v${OFFLINE_SCHEMA_VERSION}`;
 }
 
-function signedOutKey() {
-	return `${offlineNamespace()}:signed-out:v${OFFLINE_SCHEMA_VERSION}`;
-}
+onCrossTabOfflineChange(clearVolatileCaches);
+onOfflineDatabaseReset(clearVolatileCaches);
 
-function outboxKey(userId: string) {
-	return `${offlineNamespace()}:outbox:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
-}
-
-function revisionsKey(userId: string) {
-	return `${offlineNamespace()}:article-revisions:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
-}
-
-async function withStoreLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
-	if (typeof navigator !== 'undefined' && 'locks' in navigator) {
-		return navigator.locks.request(`self-feed:${offlineNamespace()}:${name}`, operation);
+function getValidCacheMirror(userId: string, origin = offlineNamespace()): KnownCacheMirror | null {
+	if (!('indexedDB' in globalThis)) return null;
+	const mirror = knownCacheMirrors.get(userId);
+	if (!mirror) return null;
+	if (!isCacheMirrorCurrent(mirror, origin)) {
+		knownCacheMirrors.delete(userId);
+		return null;
 	}
-	return operation();
+	return mirror;
 }
 
 export function setOfflineSessionUser(userId: string | null) {
@@ -114,6 +107,8 @@ export function setOfflineSessionUser(userId: string | null) {
 		if (activeUserId) {
 			flushPromises.delete(activeUserId);
 			knownOutboxEntries.delete(activeUserId);
+			knownCacheMirrors.delete(activeUserId);
+			knownRevisions.delete(activeUserId);
 		}
 		if (userId === null) {
 			bootstrapPreload = null;
@@ -127,8 +122,9 @@ export function setOfflineSessionUser(userId: string | null) {
 		}
 		activeSession = new AbortController();
 		activeUserId = userId;
-		if (userId && bootstrapPreload?.storeEmpty) {
+		if (userId && bootstrapPreload?.storeEmpty && 'indexedDB' in globalThis) {
 			knownOutboxEntries.set(userId, []);
+			knownCacheMirrors.set(userId, buildCacheMirror(offlineNamespace(), [], true));
 		}
 	}
 	notifyOfflineChange();
@@ -139,21 +135,25 @@ export async function readOfflineSnapshot(
 	userId: string,
 	cachedArticles?: ReadonlySet<string>,
 ): Promise<OfflineSnapshot> {
+	const origin = offlineNamespace();
 	const cachedOutbox = knownOutboxEntries.get(userId);
-	if (cachedArticles !== undefined && cachedOutbox !== undefined) {
+	const mirror = cachedArticles === undefined ? getValidCacheMirror(userId, origin) : null;
+	const resolvedArticles =
+		cachedArticles ?? (mirror?.storageAvailable ? mirror.articleIds : undefined);
+	if (resolvedArticles !== undefined && cachedOutbox !== undefined && 'indexedDB' in globalThis) {
 		return {
 			pendingCount: cachedOutbox.length,
 			storageAvailable: true,
 			syncing: flushPromises.has(userId),
 			rejectedCount: offlineRejectionCount(userId),
-			articleIds: cachedArticles,
+			articleIds: resolvedArticles,
 		};
 	}
 	const database = await openOfflineDatabase().catch(() => null);
 	const records = database
 		? await readOfflineRecords(
 				database,
-				cachedArticles ? null : offlineCacheKey(userId),
+				resolvedArticles ? null : offlineCacheKey(userId),
 				outboxKey(userId),
 				false,
 			)
@@ -163,50 +163,88 @@ export async function readOfflineSnapshot(
 	const entries = Array.isArray(outbox) ? (outbox as OfflineArticleMutation[]) : [];
 	if (records !== null) knownOutboxEntries.set(userId, entries);
 	else knownOutboxEntries.delete(userId);
+	let articleIds: ReadonlySet<string>;
+	if (records && resolvedArticles) {
+		articleIds = resolvedArticles;
+	} else {
+		const queries = isPersistedQueryCache(cache, userId, origin, OFFLINE_SCHEMA_VERSION)
+			? selectableQueries(cache)
+			: [];
+		if (records !== null && 'indexedDB' in globalThis) {
+			const nextMirror = buildCacheMirror(origin, queries, true);
+			knownCacheMirrors.set(userId, nextMirror);
+			articleIds = nextMirror.articleIds;
+		} else {
+			articleIds = cachedArticleIds(queries);
+		}
+	}
 	return {
 		pendingCount: entries.length,
 		storageAvailable: records !== null,
 		syncing: flushPromises.has(userId),
 		rejectedCount: offlineRejectionCount(userId),
-		articleIds:
-			records && cachedArticles
-				? cachedArticles
-				: cachedArticleIds(
-						isPersistedQueryCache(cache, userId, offlineNamespace(), OFFLINE_SCHEMA_VERSION)
-							? selectableQueries(cache)
-							: [],
-					),
+		articleIds,
 	};
 }
 
 export async function persistQueryClient(queryClient: QueryClient, userId: string): Promise<void> {
 	if (activeUserId !== userId) return;
 	const { signal } = activeSession;
+	const origin = offlineNamespace();
+	const mirror = getValidCacheMirror(userId, origin);
+	if (mirror && !hasQueryCacheChanges(mirror, queryClient.getQueryCache().getAll())) {
+		return;
+	}
 	const current = dehydrate(queryClient, {
 		shouldDehydrateMutation: () => false,
 		shouldDehydrateQuery: (query) =>
 			query.state.status === 'success' && shouldPersistQuery(query.queryKey),
 	});
-	const origin = offlineNamespace();
 	bootstrapPreload = null;
-	await withStoreLock(`cache:${userId}`, () =>
-		updateOfflineValue<PersistedQueryCache>(
+	await withStoreLock(`cache:${userId}`, async () => {
+		if (signal.aborted) return;
+		const freshMirror = getValidCacheMirror(userId, origin);
+		if (freshMirror) {
+			const merged = mergeIntoCacheMirror(freshMirror, current);
+			const payload = createPersistedQueryCache(
+				OFFLINE_SCHEMA_VERSION,
+				userId,
+				origin,
+				merged.state,
+			);
+			const ok = await putOfflineValue(offlineCacheKey(userId), payload, 'relaxed', signal, false);
+			if (ok && !signal.aborted) {
+				knownCacheMirrors.set(userId, merged.mirror);
+				notifyOfflineChange(true);
+			} else {
+				knownCacheMirrors.delete(userId);
+			}
+			return;
+		}
+		let writtenQueries: PersistedQueryCache['state']['queries'] | null = null;
+		const ok = await updateOfflineValue<PersistedQueryCache>(
 			offlineCacheKey(userId),
-			(cached) => ({
-				schemaVersion: OFFLINE_SCHEMA_VERSION,
-				ownerId: userId,
-				namespace: origin,
-				persistedAt: Date.now(),
-				bounded: true,
-				state: mergeQuerySnapshots(
+			(cached) => {
+				const state = mergeQuerySnapshots(
 					isPersistedQueryCache(cached, userId, origin, OFFLINE_SCHEMA_VERSION) ? cached : null,
 					current,
-				),
-			}),
+				);
+				writtenQueries = state.queries;
+				return createPersistedQueryCache(OFFLINE_SCHEMA_VERSION, userId, origin, state);
+			},
 			'relaxed',
 			signal,
-		),
-	);
+			false,
+		);
+		if (ok && !signal.aborted) {
+			if ('indexedDB' in globalThis && writtenQueries) {
+				knownCacheMirrors.set(userId, buildCacheMirror(origin, writtenQueries, true));
+			}
+			notifyOfflineChange(true);
+		} else {
+			knownCacheMirrors.delete(userId);
+		}
+	});
 }
 
 export async function restoreQueryClient(
@@ -245,6 +283,9 @@ export async function restoreQueryClient(
 		return false;
 	}
 	hydrate(queryClient, state);
+	if ('indexedDB' in globalThis && !signal.aborted) {
+		knownCacheMirrors.set(userId, buildCacheMirror(origin, state.queries, true));
+	}
 	return true;
 }
 
@@ -364,7 +405,10 @@ export async function isSignedOutLocally(): Promise<boolean> {
 }
 
 export async function clearOfflineQueryCache(userId = activeUserId): Promise<void> {
-	if (userId) await deleteOfflineValue(offlineCacheKey(userId));
+	if (userId) {
+		knownCacheMirrors.delete(userId);
+		await deleteOfflineValue(offlineCacheKey(userId));
+	}
 }
 
 export async function clearOfflineState(
@@ -379,6 +423,8 @@ export async function clearOfflineState(
 	const keys: Promise<unknown>[] = [clearIdentity];
 	if (userId) {
 		knownOutboxEntries.delete(userId);
+		knownCacheMirrors.delete(userId);
+		if (!keepPendingChanges) knownRevisions.delete(userId);
 		if (bootstrapPreload?.userId === userId) bootstrapPreload = null;
 		dismissOfflineRejections(userId);
 		keys.push(deleteOfflineValue(offlineCacheKey(userId)));
@@ -402,48 +448,44 @@ export async function queueArticleStateMutation(
 	return withStoreLock(`outbox:${userId}`, async () => {
 		let mutation: OfflineArticleMutation | null = null;
 		let committedNext: OfflineArticleMutation[] = [];
-		const persisted = await updateOfflinePair<
-			Record<string, ArticleRevisionState>,
-			OfflineArticleMutation[]
-		>(
-			revisionsKey(userId),
-			outboxKey(userId),
-			(revisions, entries) => {
-				const current = entries ?? [];
-				const previous = current.find(
-					(entry) => entry.articleId === articleId && entry.kind === kind,
+		const cachedRevisions = knownRevisions.get(userId);
+		let loadedRevisions: Record<string, ArticleRevisionState> | null = null;
+		const appendEntry = (
+			revisions: Record<string, ArticleRevisionState> | null,
+			entries: OfflineArticleMutation[] | null,
+		) => {
+			const built = buildQueuedOutbox(entries, revisions, kind, articleId, desiredState, source);
+			mutation = built.mutation;
+			committedNext = built.next;
+			return built.next;
+		};
+		const persisted = cachedRevisions
+			? await updateOfflineValue<OfflineArticleMutation[]>(
+					outboxKey(userId),
+					(entries) => appendEntry(cachedRevisions, entries),
+					'strict',
+					signal,
+					false,
+				)
+			: await updateOfflinePair<Record<string, ArticleRevisionState>, OfflineArticleMutation[]>(
+					revisionsKey(userId),
+					outboxKey(userId),
+					(revisions, entries) => {
+						loadedRevisions = revisions ?? {};
+						return { writeB: appendEntry(revisions, entries) };
+					},
+					'strict',
+					signal,
+					false,
 				);
-				mutation = {
-					mutationId: crypto.randomUUID(),
-					articleId,
-					kind,
-					desiredState,
-					baseRevision: previous?.baseRevision ?? revisions?.[articleId]?.[kind],
-					...(source ? { source } : {}),
-					createdAt: Date.now(),
-				};
-				const next = current
-					.filter((entry) => !(entry.articleId === articleId && entry.kind === kind))
-					.concat(mutation)
-					.sort((left, right) => left.createdAt - right.createdAt);
-				if (next.length > MAX_OUTBOX_ENTRIES) {
-					throw new Error(
-						'Offline mutation storage is full. Reconnect before making more changes.',
-					);
-				}
-				committedNext = next;
-				return { writeB: next };
-			},
-			'strict',
-			signal,
-			false,
-		);
 		signal.throwIfAborted();
 		if (!persisted) {
 			knownOutboxEntries.delete(userId);
+			knownRevisions.delete(userId);
 			throw new Error('Offline storage is unavailable or full');
 		}
 		if (bootstrapPreload?.storeEmpty) bootstrapPreload = null;
+		if (loadedRevisions) knownRevisions.set(userId, loadedRevisions);
 		knownOutboxEntries.set(userId, committedNext);
 		notifyOfflineChange(false);
 		if (!mutation) throw new Error('Offline mutation could not be queued');
@@ -468,17 +510,6 @@ export async function getPendingArticleStateMutation(
 	const entries =
 		cachedEntries ?? (await readOfflineValue<OfflineArticleMutation[]>(outboxKey(userId))) ?? [];
 	return entries.find((entry) => entry.articleId === articleId && entry.kind === kind) ?? null;
-}
-
-function isTransientMutationError(error: unknown) {
-	if (!(error instanceof ApiClientError)) return true;
-	return (
-		error.status === 401 ||
-		error.status === 408 ||
-		error.status === 425 ||
-		error.status === 429 ||
-		error.status >= 500
-	);
 }
 
 export async function flushOfflineArticleMutations(): Promise<OfflineMutationFlushResult[]> {
@@ -513,20 +544,7 @@ export async function flushOfflineArticleMutations(): Promise<OfflineMutationFlu
 				notifyOfflineChange(false);
 			}
 			try {
-				const path = `/articles/${encodeURIComponent(mutation.articleId)}/${mutation.kind === 'read' ? 'read' : 'saved'}`;
-				const body =
-					mutation.kind === 'read'
-						? {
-								read: mutation.desiredState,
-								source: mutation.source ?? 'manual',
-								mutationId: mutation.mutationId,
-								baseRevision: mutation.baseRevision,
-							}
-						: {
-								saved: mutation.desiredState,
-								mutationId: mutation.mutationId,
-								baseRevision: mutation.baseRevision,
-							};
+				const { path, body } = buildArticleMutationRequest(mutation);
 				const response = await apiFetch<ApiResponse<ArticleStateMutationResponse>>(path, {
 					method: 'PATCH',
 					signal,
@@ -537,46 +555,40 @@ export async function flushOfflineArticleMutations(): Promise<OfflineMutationFlu
 					mutation.kind === 'read' ? response.data.read : response.data.saved;
 				const conflictRevision = response.data.conflict ? response.data.revision : undefined;
 				let committedOutbox: OfflineArticleMutation[] = [];
+				let committedRevisions: Record<string, ArticleRevisionState> | null = null;
 				const acknowledged = await withStoreLock(`outbox:${userId}`, () =>
 					updateOfflinePair<Record<string, ArticleRevisionState>, OfflineArticleMutation[]>(
 						revisionsKey(userId),
 						outboxKey(userId),
 						(revisions, pendingEntries) => {
-							const pending = pendingEntries ?? [];
-							const nextOutbox =
-								conflictRevision === undefined
-									? pending.filter((entry) => entry.mutationId !== mutation.mutationId)
-									: pending.map((entry) =>
-											entry.articleId === mutation.articleId && entry.kind === mutation.kind
-												? {
-														...entry,
-														mutationId: crypto.randomUUID(),
-														baseRevision: conflictRevision,
-													}
-												: entry,
-										);
-							committedOutbox = nextOutbox;
-							return {
-								writeA: {
-									...(revisions ?? {}),
-									[mutation.articleId]: {
-										...revisions?.[mutation.articleId],
-										[mutation.kind]: response.data.revision,
-									},
+							const nextOutbox = applyOutboxAcknowledgement(
+								pendingEntries,
+								mutation,
+								conflictRevision,
+							);
+							const nextRevisions: Record<string, ArticleRevisionState> = {
+								...(revisions ?? {}),
+								[mutation.articleId]: {
+									...revisions?.[mutation.articleId],
+									[mutation.kind]: response.data.revision,
 								},
-								writeB: nextOutbox,
 							};
+							committedOutbox = nextOutbox;
+							committedRevisions = nextRevisions;
+							return { writeA: nextRevisions, writeB: nextOutbox };
 						},
-						'strict',
+						'relaxed',
 						signal,
 						false,
 					),
 				);
 				if (!acknowledged) {
 					knownOutboxEntries.delete(userId);
+					knownRevisions.delete(userId);
 					results.push({ mutation, status: 'queued' });
 					break;
 				}
+				if (committedRevisions && !signal.aborted) knownRevisions.set(userId, committedRevisions);
 				knownOutboxEntries.set(userId, committedOutbox);
 				pendingFromAck = committedOutbox;
 				results.push({
@@ -620,15 +632,7 @@ async function acknowledgeMutation(
 		updateOfflineValue<OfflineArticleMutation[]>(
 			outboxKey(userId),
 			(entries) => {
-				const pending = entries ?? [];
-				const next =
-					conflictRevision === undefined
-						? pending.filter((entry) => entry.mutationId !== mutation.mutationId)
-						: pending.map((entry) =>
-								entry.articleId === mutation.articleId && entry.kind === mutation.kind
-									? { ...entry, mutationId: crypto.randomUUID(), baseRevision: conflictRevision }
-									: entry,
-							);
+				const next = applyOutboxAcknowledgement(entries, mutation, conflictRevision);
 				committedNext = next;
 				return next;
 			},

@@ -18,8 +18,8 @@ export function useCategories() {
 		refetchInterval: 60_000,
 		refetchIntervalInBackground: false,
 		queryFn: ({ signal }) =>
-			apiFetch<ApiResponse<CategoryTreeResponse>>('/categories', { signal }).then(
-				(r) => r.data.categories,
+			apiFetch<ApiResponse<CategoryTreeResponse>>('/categories', { signal }).then((r) =>
+				Array.isArray(r.data) ? r.data : r.data.categories,
 			),
 	});
 }

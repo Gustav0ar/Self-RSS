@@ -1,4 +1,5 @@
 import { Sparkles } from 'lucide-react';
+import { memo } from 'react';
 
 interface FeedListHeaderProps {
 	title: string;
@@ -6,7 +7,11 @@ interface FeedListHeaderProps {
 	unreadCount: number;
 }
 
-export function FeedListHeader({ title, loadedCount, unreadCount }: FeedListHeaderProps) {
+export const FeedListHeader = memo(function FeedListHeader({
+	title,
+	loadedCount,
+	unreadCount,
+}: FeedListHeaderProps) {
 	return (
 		<div className="flex items-start justify-between gap-3">
 			<div className="min-w-0">
@@ -25,4 +30,4 @@ export function FeedListHeader({ title, loadedCount, unreadCount }: FeedListHead
 			</div>
 		</div>
 	);
-}
+});

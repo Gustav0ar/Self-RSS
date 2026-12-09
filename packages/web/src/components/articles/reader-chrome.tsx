@@ -1,6 +1,6 @@
 import { X } from 'lucide-react';
-import type { ReactNode } from 'react';
-import { useEffect, useRef } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 
 const WORDS_PER_MINUTE = 220;
 
@@ -33,15 +33,27 @@ function countWords(source: string, stripHtml: boolean): number {
 	return words;
 }
 
+const MAX_READING_MINUTES_CACHE = 128;
+const readingMinutesCache = new Map<string, number | null>();
+
 /** Estimate reading time in whole minutes for articles with at least 20 words. */
 export function estimateReadingMinutes(
 	contentText: string | null | undefined,
 	html: string,
 ): number | null {
-	const hasContentText = contentText != null && contentText.trim().length > 0;
+	const hasContentText = contentText != null && contentText.length > 0 && /\S/.test(contentText);
+	const key = hasContentText ? contentText : html;
+	if (!key) return null;
+	const cached = readingMinutesCache.get(key);
+	if (cached !== undefined) return cached;
 	const words = hasContentText ? countWords(contentText, false) : countWords(html, true);
-	if (words < 20) return null;
-	return Math.max(1, Math.round(words / WORDS_PER_MINUTE));
+	const result = words < 20 ? null : Math.max(1, Math.round(words / WORDS_PER_MINUTE));
+	if (readingMinutesCache.size >= MAX_READING_MINUTES_CACHE) {
+		const oldest = readingMinutesCache.keys().next().value;
+		if (oldest !== undefined) readingMinutesCache.delete(oldest);
+	}
+	readingMinutesCache.set(key, result);
+	return result;
 }
 
 /** Static, zero-animation skeleton matching the article reader header and body layout. */
@@ -197,3 +209,23 @@ export function QueueButton({
 		</button>
 	);
 }
+
+export const ReaderContentBody = memo(function ReaderContentBody({
+	html,
+	onClick,
+}: {
+	html: string;
+	onClick: (event: MouseEvent<HTMLDivElement>) => void;
+}) {
+	const markup = useMemo(() => ({ __html: html }), [html]);
+	return (
+		// biome-ignore lint/a11y/noStaticElementInteractions: Delegated click-to-zoom for sanitized article images
+		// biome-ignore lint/a11y/useKeyWithClickEvents: Delegated image click handler
+		<div
+			onClick={onClick}
+			className="reader-content motion-enter mt-5 max-w-[82ch] border-t border-border/70 pt-5"
+			// biome-ignore lint/security/noDangerouslySetInnerHtml: Sanitized content from API
+			dangerouslySetInnerHTML={markup}
+		/>
+	);
+});

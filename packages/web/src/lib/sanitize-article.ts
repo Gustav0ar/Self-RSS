@@ -1,19 +1,12 @@
-import { promoteLinkedArticleImage } from '@self-feed/shared';
 import DOMPurify from 'dompurify';
 
 /**
  * Defense-in-depth sanitization for article HTML on the client.
  *
- * The API already runs DOMPurify over every `contentHtml` it stores
- * (see `packages/api/src/utils/sanitizer.ts`), so the markup we render
- * is expected to be safe. This module re-sanitizes on the client so the
- * web app stays safe even if the server is bypassed, downgraded, or
- * fed a payload that bypasses the API sanitizer (e.g. through a future
- * client that writes directly to the DB).
- *
- * The allowlist mirrors the API's allowlist so the two layers agree on
- * what the reader is allowed to display. Update both together if you
- * intentionally change the surface.
+ * The API already sanitizes every `contentHtml` it stores, so the markup we
+ * render is expected to be safe. This module re-sanitizes on the client with
+ * DOMPurify so the web app stays protected even if stored content bypasses
+ * the API sanitizer.
  */
 
 const ALLOWED_TAGS = [
@@ -95,6 +88,30 @@ const ALLOWED_ATTR = [
 	'scrolling',
 ];
 
+// Non-URI attributes in ALLOWED_ATTR skip DOMPurify's ALLOWED_URI_REGEXP check.
+const URI_SAFE_ATTR = [
+	'alt',
+	'title',
+	'width',
+	'height',
+	'class',
+	'id',
+	'target',
+	'rel',
+	'loading',
+	'decoding',
+	'sizes',
+	'type',
+	'media',
+	'controls',
+	'preload',
+	'frameborder',
+	'allowfullscreen',
+	'allow',
+	'open',
+	'scrolling',
+];
+
 const FORBID_TAGS = [
 	'script',
 	'style',
@@ -124,31 +141,40 @@ const FORBID_ATTR = [
 	'onsubmit',
 	'onchange',
 	'oninput',
-	// `style` is intentionally excluded even though the API allows it.
-	// Inline styles are an exfiltration / layout-drift vector in the
-	// reader, and the visual surface is fully covered by the design
-	// system. Drop this if you need inline styles for a specific embed.
 	'style',
 ];
 
-const SANITIZE_OPTIONS = {
+const BODY_SANITIZE_OPTIONS = Object.freeze({
 	ALLOWED_TAGS,
 	ALLOWED_ATTR,
 	FORBID_TAGS,
 	FORBID_ATTR,
 	ADD_ATTR: ['target'],
-	// Block any URL scheme that isn't http/https/mailto. The API allows
-	// the same. `data:` and `javascript:` are the two vectors that
-	// matter most for stored XSS.
+	ADD_URI_SAFE_ATTR: URI_SAFE_ATTR,
+	ALLOW_DATA_ATTR: false,
+	ALLOW_ARIA_ATTR: false,
 	ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
-};
-
-const FRAGMENT_SANITIZE_OPTIONS = {
-	...SANITIZE_OPTIONS,
-	RETURN_DOM_FRAGMENT: true as const,
-};
+	RETURN_DOM: true as const,
+});
 
 let cachedPurify: ReturnType<typeof DOMPurify> | null = null;
+let purifyConfigured = false;
+
+const YOUTUBE_HOSTS = new Set([
+	'youtube.com',
+	'www.youtube.com',
+	'm.youtube.com',
+	'youtube-nocookie.com',
+	'www.youtube-nocookie.com',
+]);
+const VIMEO_HOSTS = new Set(['vimeo.com', 'www.vimeo.com']);
+const STREAMABLE_HOSTS = new Set(['streamable.com', 'www.streamable.com']);
+const VIDEOPRESS_HOSTS = new Set(['videopress.com', 'www.videopress.com', 'video.wordpress.com']);
+const WP_VIDEO_FILE_HOSTS = new Set(['videos.files.wordpress.com', 'videos.wordpress.com']);
+const YOUTUBE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const NUMERIC_ID_REGEX = /^\d+$/;
+const ALPHANUMERIC_ID_REGEX = /^[a-zA-Z0-9]+$/;
+const DIRECT_IMAGE_EXT_REGEX = /\.(?:jpe?g|png|gif|webp|avif|bmp|tiff?)(?:[?#]|$)/i;
 
 function parseHttpUrl(rawUrl: string): URL | null {
 	try {
@@ -179,22 +205,14 @@ export function getApprovedEmbedUrl(rawUrl: string): string | null {
 	const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
 	const segments = parsed.pathname.split('/').filter(Boolean);
 
-	if (
-		[
-			'youtube.com',
-			'www.youtube.com',
-			'm.youtube.com',
-			'youtube-nocookie.com',
-			'www.youtube-nocookie.com',
-		].includes(hostname)
-	) {
+	if (YOUTUBE_HOSTS.has(hostname)) {
 		const id =
 			segments[0] === 'watch'
 				? parsed.searchParams.get('v')
 				: segments[0] === 'embed' || segments[0] === 'shorts'
 					? segments[1]
 					: null;
-		if (!isProviderId(id, /^[a-zA-Z0-9_-]+$/)) return null;
+		if (!isProviderId(id, YOUTUBE_ID_REGEX)) return null;
 		const embedHost = hostname.includes('youtube-nocookie')
 			? 'www.youtube-nocookie.com'
 			: 'www.youtube.com';
@@ -203,40 +221,37 @@ export function getApprovedEmbedUrl(rawUrl: string): string | null {
 
 	if (hostname === 'youtu.be') {
 		const id = segments[0] ?? null;
-		return isProviderId(id, /^[a-zA-Z0-9_-]+$/) ? `https://www.youtube.com/embed/${id}` : null;
+		return isProviderId(id, YOUTUBE_ID_REGEX) ? `https://www.youtube.com/embed/${id}` : null;
 	}
 
 	if (hostname === 'player.vimeo.com' && segments[0] === 'video') {
 		const id = segments[1] ?? null;
-		return isProviderId(id, /^\d+$/) ? `https://player.vimeo.com/video/${id}` : null;
+		return isProviderId(id, NUMERIC_ID_REGEX) ? `https://player.vimeo.com/video/${id}` : null;
 	}
 
-	if (['vimeo.com', 'www.vimeo.com'].includes(hostname)) {
+	if (VIMEO_HOSTS.has(hostname)) {
 		const id = segments[0] ?? null;
-		return isProviderId(id, /^\d+$/) ? `https://player.vimeo.com/video/${id}` : null;
+		return isProviderId(id, NUMERIC_ID_REGEX) ? `https://player.vimeo.com/video/${id}` : null;
 	}
 
-	if (['streamable.com', 'www.streamable.com'].includes(hostname)) {
+	if (STREAMABLE_HOSTS.has(hostname)) {
 		const id = segments[0] === 'e' ? segments[1] : segments[0];
-		return isProviderId(id, /^[a-zA-Z0-9]+$/) ? `https://streamable.com/e/${id}` : null;
+		return isProviderId(id, ALPHANUMERIC_ID_REGEX) ? `https://streamable.com/e/${id}` : null;
 	}
 
-	if (['videopress.com', 'www.videopress.com', 'video.wordpress.com'].includes(hostname)) {
+	if (VIDEOPRESS_HOSTS.has(hostname)) {
 		const id = segments[0] === 'embed' || segments[0] === 'v' ? segments[1] : null;
-		return isProviderId(id, /^[a-zA-Z0-9]+$/) ? `https://videopress.com/embed/${id}` : null;
+		return isProviderId(id, ALPHANUMERIC_ID_REGEX) ? `https://videopress.com/embed/${id}` : null;
 	}
 
-	if (
-		['videos.files.wordpress.com', 'videos.wordpress.com'].includes(hostname) &&
-		segments.length > 0
-	) {
+	if (WP_VIDEO_FILE_HOSTS.has(hostname) && segments.length > 0) {
 		parsed.protocol = 'https:';
 		return parsed.toString();
 	}
 
 	if (hostname === 'platform.twitter.com' && parsed.pathname === '/embed/Tweet.html') {
 		const id = parsed.searchParams.get('id');
-		return isProviderId(id, /^\d+$/)
+		return isProviderId(id, NUMERIC_ID_REGEX)
 			? `https://platform.twitter.com/embed/Tweet.html?id=${id}`
 			: null;
 	}
@@ -244,34 +259,8 @@ export function getApprovedEmbedUrl(rawUrl: string): string | null {
 	return null;
 }
 
-function removeIframeAndEmptyParent(iframe: Element) {
-	const parent = iframe.parentElement;
-	iframe.remove();
-	if (
-		parent &&
-		['P', 'DIV', 'FIGURE', 'SECTION', 'ARTICLE'].includes(parent.tagName) &&
-		parent.childElementCount === 0 &&
-		!parent.textContent?.trim()
-	) {
-		parent.remove();
-	}
-}
-
-function getPurify(): ReturnType<typeof DOMPurify> {
-	if (cachedPurify) return cachedPurify;
-	// In the browser, DOMPurify uses the global `window`. In a non-DOM
-	// test environment it returns a stub that throws — guard with a
-	// feature check so tests that don't mount jsdom can still import
-	// this module.
-	if (typeof window === 'undefined' || typeof document === 'undefined') {
-		throw new Error('sanitizeArticleHtml requires a DOM environment');
-	}
-	cachedPurify = DOMPurify(window);
-	return cachedPurify;
-}
-
 const MAX_SANITIZE_CACHE_ENTRIES = 64;
-const sanitizeCache = new Map<string, string>();
+const sanitizeCache = new Map<string, { title: string; output: string }>();
 const EXTERNAL_HTTP_REGEX = /^https?:\/\//i;
 const WHITESPACE_COLLAPSE_REGEX = /\s+/g;
 const EMPTY_CONTAINER_TAGS = new Set(['P', 'DIV', 'FIGURE', 'SECTION', 'ARTICLE']);
@@ -279,17 +268,65 @@ const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const MEDIA_KEEP_TAGS = new Set(['IMG', 'VIDEO', 'AUDIO', 'IFRAME', 'PICTURE']);
 const LEADING_BLOCK_TAGS = new Set(['IMG', 'PICTURE', 'VIDEO', 'AUDIO', 'IFRAME', 'HR']);
 
-let cachedSerializerDiv: HTMLDivElement | null = null;
+function getPurify(): ReturnType<typeof DOMPurify> {
+	if (cachedPurify) return cachedPurify;
+	if (typeof window === 'undefined' || typeof document === 'undefined') {
+		throw new Error('sanitizeArticleHtml requires a DOM environment');
+	}
+	cachedPurify = DOMPurify(window);
+	if (typeof cachedPurify.setConfig === 'function') {
+		cachedPurify.setConfig(BODY_SANITIZE_OPTIONS);
+		purifyConfigured = true;
+	}
+	return cachedPurify;
+}
 
 function normalizeTitleText(text: string): string {
 	return text.replace(WHITESPACE_COLLAPSE_REGEX, ' ').trim().toLowerCase();
 }
 
-function removeLeadingDuplicateTitle(root: DocumentFragment, articleTitle: string): void {
+function isWhitespaceOnly(text: string): boolean {
+	for (let i = 0; i < text.length; i += 1) {
+		const code = text.charCodeAt(i);
+		if (code > 32 && code !== 160) return false;
+	}
+	return true;
+}
+
+function isDirectSafeImageHref(href: string): boolean {
+	if (!DIRECT_IMAGE_EXT_REGEX.test(href)) return false;
+	if (
+		href.startsWith('https://') ||
+		href.startsWith('http://') ||
+		href.startsWith('/') ||
+		href.startsWith('./') ||
+		href.startsWith('../')
+	) {
+		return true;
+	}
+	try {
+		const url = new URL(href, 'https://placeholder.invalid');
+		return url.protocol === 'http:' || url.protocol === 'https:';
+	} catch {
+		return false;
+	}
+}
+
+function promoteLinkedImageFast(img: Element, ancestorHref: string | null, inPicture: boolean) {
+	if (!ancestorHref || inPicture) return;
+	if (!isDirectSafeImageHref(ancestorHref)) return;
+	if (ancestorHref === img.getAttribute('src')) return;
+	img.setAttribute('src', ancestorHref);
+	img.removeAttribute('srcset');
+	img.removeAttribute('sizes');
+	img.removeAttribute('width');
+	img.removeAttribute('height');
+}
+
+function removeLeadingDuplicateTitle(root: Node, articleTitle: string): void {
 	const normalizedTarget = normalizeTitleText(articleTitle);
 	if (!normalizedTarget) return;
 
-	// Walk in document order stopping at the first prose/media or matching heading.
 	const stack: Node[] = [];
 	for (let i = root.childNodes.length - 1; i >= 0; i -= 1) {
 		stack.push(root.childNodes[i]!);
@@ -298,7 +335,7 @@ function removeLeadingDuplicateTitle(root: DocumentFragment, articleTitle: strin
 	while (stack.length > 0) {
 		const node = stack.pop()!;
 		if (node.nodeType === 3 /* TEXT_NODE */) {
-			if ((node.textContent ?? '').trim().length > 0) return;
+			if (!isWhitespaceOnly((node as CharacterData).data)) return;
 			continue;
 		}
 		if (node.nodeType !== 1 /* ELEMENT_NODE */) continue;
@@ -313,7 +350,7 @@ function removeLeadingDuplicateTitle(root: DocumentFragment, articleTitle: strin
 			tag === 'OL' ||
 			tag === 'DETAILS'
 		) {
-			if ((el.textContent ?? '').trim().length > 0) return;
+			if (!isWhitespaceOnly(el.textContent ?? '')) return;
 			continue;
 		}
 		if (HEADING_TAGS.has(tag)) {
@@ -329,18 +366,17 @@ function removeLeadingDuplicateTitle(root: DocumentFragment, articleTitle: strin
 }
 
 /**
- * Single-pass bottom-up hardening directly over DOMPurify's DocumentFragment.
- * Avoids a second DOMParser parse, 7 separate querySelectorAll passes, and
- * quadratic empty-container checks. Returns true if the subtree has visible
- * text or kept media.
+ * Single-pass hardening directly over DOMPurify's returned body element.
+ * Carries ancestor link href and `<picture>` context top-down so `<img>`
+ * promotion avoids `closest()` selector walks and `new URL()` allocations.
  */
-function hardenNodeSubtree(node: Node): boolean {
+function hardenNodeSubtree(node: Node, ancestorHref: string | null, inPicture: boolean): boolean {
 	let hasVisibleContent = false;
 	let child = node.firstChild;
 	while (child) {
 		const next = child.nextSibling;
 		if (child.nodeType === 3 /* TEXT_NODE */) {
-			if ((child.textContent ?? '').trim().length > 0) {
+			if (!isWhitespaceOnly((child as CharacterData).data)) {
 				hasVisibleContent = true;
 			}
 		} else if (child.nodeType === 1 /* ELEMENT_NODE */) {
@@ -349,13 +385,13 @@ function hardenNodeSubtree(node: Node): boolean {
 
 			if (tag === 'IFRAME') {
 				if (el.classList.contains('embedded-media')) {
-					removeIframeAndEmptyParent(el);
+					el.remove();
 					child = next;
 					continue;
 				}
 				const embedUrl = getApprovedEmbedUrl(el.getAttribute('src') ?? '');
 				if (!embedUrl) {
-					removeIframeAndEmptyParent(el);
+					el.remove();
 					child = next;
 					continue;
 				}
@@ -369,7 +405,7 @@ function hardenNodeSubtree(node: Node): boolean {
 			}
 
 			if (tag === 'IMG') {
-				promoteLinkedArticleImage(el);
+				promoteLinkedImageFast(el, ancestorHref, inPicture);
 				el.setAttribute('loading', 'lazy');
 				el.setAttribute('decoding', 'async');
 				el.setAttribute('referrerpolicy', 'no-referrer');
@@ -381,7 +417,7 @@ function hardenNodeSubtree(node: Node): boolean {
 			if (tag === 'VIDEO') {
 				el.setAttribute('preload', 'metadata');
 				el.setAttribute('referrerpolicy', 'no-referrer');
-				hardenNodeSubtree(el);
+				hardenNodeSubtree(el, ancestorHref, inPicture);
 				hasVisibleContent = true;
 				child = next;
 				continue;
@@ -393,15 +429,20 @@ function hardenNodeSubtree(node: Node): boolean {
 				continue;
 			}
 
-			const childHasContent = hardenNodeSubtree(el);
-
+			let nextHref = ancestorHref;
 			if (tag === 'A') {
 				const href = el.getAttribute('href');
-				if (href && EXTERNAL_HTTP_REGEX.test(href)) {
-					el.setAttribute('target', '_blank');
-					el.setAttribute('rel', 'noopener noreferrer nofollow');
+				if (href) {
+					const trimmed = href.trim();
+					if (trimmed) nextHref = trimmed;
+					if (EXTERNAL_HTTP_REGEX.test(href)) {
+						el.setAttribute('target', '_blank');
+						el.setAttribute('rel', 'noopener noreferrer nofollow');
+					}
 				}
 			}
+
+			const childHasContent = hardenNodeSubtree(el, nextHref, inPicture || tag === 'PICTURE');
 
 			if (MEDIA_KEEP_TAGS.has(tag)) {
 				hasVisibleContent = true;
@@ -425,42 +466,38 @@ function hardenNodeSubtree(node: Node): boolean {
  */
 export function sanitizeArticleHtml(dirty: string | null | undefined, articleTitle = ''): string {
 	if (!dirty) return '';
-	const cacheKey = `${articleTitle}\0${dirty}`;
-	const cached = sanitizeCache.get(cacheKey);
-	if (cached !== undefined) {
-		// Refresh LRU position
-		sanitizeCache.delete(cacheKey);
-		sanitizeCache.set(cacheKey, cached);
-		return cached;
+	const cached = sanitizeCache.get(dirty);
+	if (cached !== undefined && cached.title === articleTitle) {
+		sanitizeCache.delete(dirty);
+		sanitizeCache.set(dirty, cached);
+		return cached.output;
 	}
 
-	let fragment: DocumentFragment;
+	let root: HTMLElement;
 	try {
-		const result = getPurify().sanitize(dirty, FRAGMENT_SANITIZE_OPTIONS);
+		const purify = getPurify();
+		const result = purifyConfigured
+			? purify.sanitize(dirty)
+			: purify.sanitize(dirty, BODY_SANITIZE_OPTIONS);
 		if (typeof result === 'string') {
 			return result;
 		}
-		fragment = result as DocumentFragment;
+		root = result as HTMLElement;
 	} catch {
 		return '';
 	}
 
 	if (articleTitle) {
-		removeLeadingDuplicateTitle(fragment, articleTitle);
+		removeLeadingDuplicateTitle(root, articleTitle);
 	}
-	hardenNodeSubtree(fragment);
+	hardenNodeSubtree(root, null, false);
 
-	if (!cachedSerializerDiv) {
-		cachedSerializerDiv = document.createElement('div');
-	}
-	cachedSerializerDiv.replaceChildren(fragment);
-	const output = cachedSerializerDiv.innerHTML;
-	cachedSerializerDiv.replaceChildren();
+	const output = root.innerHTML;
 
 	if (sanitizeCache.size >= MAX_SANITIZE_CACHE_ENTRIES) {
 		const oldestKey = sanitizeCache.keys().next().value;
 		if (oldestKey !== undefined) sanitizeCache.delete(oldestKey);
 	}
-	sanitizeCache.set(cacheKey, output);
+	sanitizeCache.set(dirty, { title: articleTitle, output });
 	return output;
 }

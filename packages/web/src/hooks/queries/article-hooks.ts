@@ -26,11 +26,20 @@ import {
 import {
 	beginArticleMutation,
 	finishArticleMutation,
+	getArticleMutationSeq,
 	getSavedMutationSnapshot,
+	projectArticleDetailWithLocalState,
 	settledArticleState,
+	storeWarmedArticleDetail,
 	updateSavedMutationReadState,
 } from './article-mutation-rollback';
 import { findCachedArticleListItem } from './article-saved-cache-updates';
+import {
+	enqueueArticleHtmlPrewarm,
+	getWarmingArticleIds,
+	preloadImages,
+	registerArticleHtmlPrewarmer,
+} from './article-warming-helpers';
 import {
 	type ArticleQueryParams,
 	applyArticleReadState,
@@ -93,57 +102,7 @@ function enrichArticle(articleId: string) {
 	).then((r) => r.data);
 }
 
-const MAX_PRELOADED_IMAGE_URLS = 500;
-const preloadedImagesByClient = new WeakMap<QueryClient, Set<string>>();
-/** Shared across warming hooks per QueryClient so visible + next-article warmers don't double-fetch. */
-const warmingArticleIdsByClient = new WeakMap<QueryClient, Set<string>>();
-
-type ArticleHtmlPrewarmer = (dirty: string | null | undefined, articleTitle?: string) => string;
-let registeredHtmlPrewarmer: ArticleHtmlPrewarmer | null = null;
-const pendingPrewarmQueue: Array<{ html: string; title: string }> = [];
-let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
-
-/** Registers the reader HTML sanitizer once its lazy chunk loads so warmed articles pre-sanitize during idle time. */
-export function registerArticleHtmlPrewarmer(fn: ArticleHtmlPrewarmer): void {
-	registeredHtmlPrewarmer = fn;
-	schedulePrewarmDrain();
-}
-
-function schedulePrewarmDrain(delayMs = 250): void {
-	if (!registeredHtmlPrewarmer || pendingPrewarmQueue.length === 0) return;
-	if (prewarmTimer !== null) clearTimeout(prewarmTimer);
-	prewarmTimer = setTimeout(() => {
-		prewarmTimer = null;
-		const run = () => {
-			const prewarmer = registeredHtmlPrewarmer;
-			if (!prewarmer) return;
-			const next = pendingPrewarmQueue.shift();
-			if (next) {
-				try {
-					prewarmer(next.html, next.title);
-				} catch {
-					// Best-effort warming must never disrupt navigation.
-				}
-			}
-			if (pendingPrewarmQueue.length > 0) schedulePrewarmDrain(80);
-		};
-		if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-			window.requestIdleCallback(run, { timeout: 500 });
-		} else {
-			run();
-		}
-	}, delayMs);
-}
-
-function enqueueArticleHtmlPrewarm(details: readonly ArticleDetail[]): void {
-	if (!registeredHtmlPrewarmer) return;
-	for (const detail of details) {
-		if (!detail.contentHtml) continue;
-		if (pendingPrewarmQueue.length >= 4) pendingPrewarmQueue.shift();
-		pendingPrewarmQueue.push({ html: detail.contentHtml, title: detail.title });
-	}
-	schedulePrewarmDrain(250);
-}
+export { registerArticleHtmlPrewarmer };
 
 function cancelIfFetching(
 	qc: QueryClient,
@@ -158,40 +117,6 @@ function cancelIfFetching(
 		}
 	}
 	return pending ? Promise.all(pending).then(() => undefined) : undefined;
-}
-
-function getWarmingArticleIds(qc: QueryClient): Set<string> {
-	let set = warmingArticleIdsByClient.get(qc);
-	if (!set) {
-		set = new Set();
-		warmingArticleIdsByClient.set(qc, set);
-	}
-	return set;
-}
-
-function preloadImages(qc: QueryClient, urls: readonly (string | null | undefined)[]) {
-	if (typeof Image === 'undefined') return;
-	if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-	let seen = preloadedImagesByClient.get(qc);
-	if (!seen) {
-		seen = new Set();
-		preloadedImagesByClient.set(qc, seen);
-	}
-	for (const url of new Set(urls.filter((value): value is string => !!value))) {
-		if (seen.has(url)) continue;
-		if (seen.size >= MAX_PRELOADED_IMAGE_URLS) {
-			const oldest = seen.values().next().value;
-			if (oldest !== undefined) seen.delete(oldest);
-		}
-		seen.add(url);
-		const image = new Image();
-		image.decoding = 'async';
-		image.referrerPolicy = 'no-referrer';
-		image.onerror = () => {
-			seen.delete(url);
-		};
-		image.src = url;
-	}
 }
 
 // --- Articles ---
@@ -345,9 +270,11 @@ export function useArticle(articleId: string | null) {
 		networkMode: 'always',
 		queryFn: async ({ signal }) => {
 			if (!articleId) throw new Error('No article selected');
+			const startSeq = getArticleMutationSeq(queryClient);
 			try {
 				if (!navigator.onLine) throw new TypeError('Offline');
-				return await fetchArticle(articleId, signal);
+				const detail = await fetchArticle(articleId, signal);
+				return projectArticleDetailWithLocalState(queryClient, detail, startSeq);
 			} catch (error) {
 				if (signal.aborted || (error instanceof ApiClientError && error.status < 500)) throw error;
 				await restoreOfflineArticle(queryClient, articleId);
@@ -367,7 +294,11 @@ export function usePrefetchArticle() {
 		(articleId: string) =>
 			qc.prefetchQuery({
 				queryKey: articleQueryKey(articleId),
-				queryFn: ({ signal }) => fetchArticle(articleId, signal),
+				queryFn: async ({ signal }) => {
+					const startSeq = getArticleMutationSeq(qc);
+					const detail = await fetchArticle(articleId, signal);
+					return projectArticleDetailWithLocalState(qc, detail, startSeq);
+				},
 				staleTime: 1000 * 60,
 			}),
 		[qc],
@@ -400,13 +331,14 @@ export function useWarmNextArticles() {
 
 			if (idsToWarm.length === 0) return;
 
+			const startSeq = getArticleMutationSeq(qc);
 			for (const id of idsToWarm) warmingIds.add(id);
 
 			void (async () => {
 				try {
 					const details = await fetchArticleDetailsBatch(idsToWarm);
 					for (const detail of details) {
-						qc.setQueryData(articleQueryKey(detail.id), detail);
+						storeWarmedArticleDetail(qc, detail, startSeq);
 					}
 					enqueueArticleHtmlPrewarm(details);
 					preloadImages(
@@ -483,11 +415,12 @@ export function useWarmVisibleArticles() {
 				return;
 			}
 
+			const startSeq = getArticleMutationSeq(qc);
 			for (const id of uncachedIds) warmingIds.add(id);
 			void fetchArticleDetailsBatch(uncachedIds)
 				.then((fetched) => {
 					for (const detail of fetched) {
-						qc.setQueryData(articleQueryKey(detail.id), detail);
+						storeWarmedArticleDetail(qc, detail, startSeq);
 					}
 					enqueueArticleHtmlPrewarm(fetched);
 					handleDetails([...cachedDetails, ...fetched]);
@@ -537,6 +470,8 @@ export function useMarkRead() {
 				'read',
 				(findCachedArticleSnapshot(qc, articleId) ?? getSavedMutationSnapshot(qc, articleId))
 					?.isRead,
+				null,
+				read,
 			);
 			notifyManager.batch(() => {
 				reconcileArticleReadState(qc, articleId, read);
@@ -558,11 +493,23 @@ export function useMarkRead() {
 		},
 		onSettled: (_data, _error, { articleId }, baseline) => {
 			finishArticleMutation(qc, articleId, 'read', baseline);
-			notifyManager.batch(() => {
-				qc.invalidateQueries({ queryKey: ['feeds'], refetchType: 'none' });
-				qc.invalidateQueries({ queryKey: ['categories'], refetchType: 'none' });
-				qc.invalidateQueries({ queryKey: ['stats'], refetchType: 'none' });
+			const cache = qc.getQueryCache();
+			const keysToInvalidate: readonly (readonly unknown[])[] = [
+				['feeds'],
+				['categories'],
+				['stats'],
+			];
+			const staleKeys = keysToInvalidate.filter((key) => {
+				const q = cache.find({ queryKey: key, exact: true });
+				return q !== undefined && !q.state.isInvalidated;
 			});
+			if (staleKeys.length > 0) {
+				notifyManager.batch(() => {
+					for (const queryKey of staleKeys) {
+						qc.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
+					}
+				});
+			}
 		},
 	});
 }
@@ -591,7 +538,14 @@ export function useSetArticleSaved() {
 				]);
 			}
 			const snapshot = findCachedArticleListItem(qc, articleId);
-			const baseline = beginArticleMutation(qc, articleId, 'saved', snapshot?.isSaved, snapshot);
+			const baseline = beginArticleMutation(
+				qc,
+				articleId,
+				'saved',
+				snapshot?.isSaved,
+				snapshot,
+				saved,
+			);
 			applyArticleSavedState(qc, articleId, saved);
 			return baseline;
 		},
@@ -610,7 +564,10 @@ export function useSetArticleSaved() {
 		},
 		onSettled: (_data, _error, { articleId }, baseline) => {
 			finishArticleMutation(qc, articleId, 'saved', baseline);
-			qc.invalidateQueries({ queryKey: ['articles'], refetchType: 'none' });
+			const articles = qc.getQueryCache().findAll({ queryKey: ['articles'] });
+			if (articles.some((q) => !q.state.isInvalidated)) {
+				qc.invalidateQueries({ queryKey: ['articles'], refetchType: 'none' });
+			}
 		},
 	});
 }
