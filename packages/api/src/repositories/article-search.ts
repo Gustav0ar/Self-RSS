@@ -21,11 +21,13 @@ export function searchArticles(
 	const ftsQuery = toFtsQuery(query);
 	if (!ftsQuery) return [];
 
-	const params: (string | number)[] = [ftsQuery, ...feedIds];
+	const params: (string | number)[] = [ftsQuery, JSON.stringify(feedIds)];
 	const cursorCondition = appendSearchCursor(params, cursor);
 	params.push(limit + 1, userId, userId, userId);
-	const feedIdPlaceholders = feedIds.map(() => '?').join(', ');
-	const querySql = buildTwoPhaseSearchSql(`a.feed_id IN (${feedIdPlaceholders})`, cursorCondition);
+	const querySql = buildTwoPhaseSearchSql(
+		'a.feed_id IN (SELECT value FROM json_each(?))',
+		cursorCondition,
+	);
 	return runSearch(rawDbOverride, querySql, params);
 }
 

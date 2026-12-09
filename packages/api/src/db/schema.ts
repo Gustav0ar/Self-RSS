@@ -10,18 +10,16 @@ import {
 } from 'drizzle-orm/sqlite-core';
 import { createArticleStateTables } from './article-state.schema.js';
 
-// Helper for generating UUIDs
+// SQLite column helpers (UUID strings, 0/1 booleans, Unix-second timestamps, partial FK indexes)
 const uuid = (name: string) => text(name);
 const uuidPrimaryKey = (name: string) =>
 	text(name)
 		.primaryKey()
 		.$defaultFn(() => crypto.randomUUID());
-
-// Helper for boolean columns stored as integer (0 or 1) in SQLite
 const boolean = (name: string) => integer(name, { mode: 'boolean' });
-
-// Helper for timestamps stored as Unix seconds in SQLite
 const timestamp = (name: string) => integer(name, { mode: 'timestamp' });
+const nonNullIndex = (name: string, col: AnySQLiteColumn) =>
+	index(name).on(col).where(sql`${col} IS NOT NULL`);
 
 // ─── Users ───
 
@@ -174,6 +172,7 @@ export const categories = sqliteTable(
 			.where(sql`${t.parentCategoryId} IS NOT NULL`),
 		index('categories_user_id_idx').on(t.userId),
 		index('categories_user_parent_idx').on(t.userId, t.parentCategoryId),
+		nonNullIndex('categories_parent_category_idx', t.parentCategoryId),
 	],
 );
 
@@ -578,6 +577,8 @@ export const feedRefreshRequests = sqliteTable(
 		index('feed_refresh_requests_user_created_idx').on(t.userId, t.createdAt),
 		index('feed_refresh_requests_status_idx').on(t.status, t.updatedAt),
 		index('feed_refresh_requests_expiry_idx').on(t.expiresAt),
+		nonNullIndex('feed_refresh_requests_scope_feed_idx', t.scopeFeedId),
+		nonNullIndex('feed_refresh_requests_scope_category_idx', t.scopeCategoryId),
 	],
 );
 
@@ -615,6 +616,7 @@ export const feedDiscoveryCandidates = sqliteTable(
 		),
 		index('feed_discovery_candidates_user_request_idx').on(t.userId, t.requestId),
 		index('feed_discovery_candidates_expiry_idx').on(t.expiresAt, t.status),
+		nonNullIndex('feed_discovery_candidates_category_idx', t.categoryId),
 	],
 );
 
@@ -663,6 +665,7 @@ export const feedFetchJobs = sqliteTable(
 		index('feed_fetch_jobs_origin_status_idx').on(t.originId, t.status, t.availableAt),
 		index('feed_fetch_jobs_refresh_request_idx').on(t.refreshRequestId),
 		index('feed_fetch_jobs_status_updated_idx').on(t.status, t.updatedAt),
+		nonNullIndex('feed_fetch_jobs_snapshot_idx', t.snapshotId),
 		uniqueIndex('feed_fetch_jobs_active_source_idx')
 			.on(t.sourceId)
 			.where(sql`${t.status} IN ('queued', 'running')`),
@@ -793,6 +796,7 @@ export const feedRefreshRequestItems = sqliteTable(
 		index('feed_refresh_request_items_request_status_idx').on(t.requestId, t.status),
 		index('feed_refresh_request_items_feed_created_idx').on(t.feedId, t.createdAt),
 		index('feed_refresh_request_items_job_idx').on(t.jobId),
+		nonNullIndex('feed_refresh_request_items_source_idx', t.sourceId),
 	],
 );
 

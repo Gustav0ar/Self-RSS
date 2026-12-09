@@ -43,13 +43,11 @@ export class DurableFeedFacadeService {
 		if (typeof this.ingestionRepository.upsertOriginAndSource === 'function') {
 			return this.ingestionRepository.upsertOriginAndSource(
 				{
-					id: crypto.randomUUID(),
 					scheme: identity.scheme,
 					host: identity.host,
 					port: identity.port,
 				},
 				{
-					id: crypto.randomUUID(),
 					normalizedUrl: identity.normalizedUrl,
 					requestedUrl: identity.normalizedUrl,
 					nextFetchAt: new Date(),

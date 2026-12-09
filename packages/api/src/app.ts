@@ -79,31 +79,40 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 			);
 		},
 	});
-	app.use('*', (c, next) =>
-		c.req.path === '/api/v1/feeds/import/opml' ? opmlBodyLimit(c, next) : defaultBodyLimit(c, next),
-	);
-	app.use(
-		'*',
-		cors({
-			origin: (origin) => {
-				if (!origin) {
-					return undefined;
-				}
-				return allowedOrigins.has(origin) ? origin : undefined;
-			},
-			allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-			allowHeaders: [
-				'Content-Type',
-				'Authorization',
-				'X-Self-Feed-Client-Id',
-				'X-Self-Feed-Device-Name',
-				'Idempotency-Key',
-			],
-			exposeHeaders: ['X-Request-Id'],
-			maxAge: 86400,
-			credentials: true,
-		}),
-	);
+	app.use('*', (c, next) => {
+		const method = c.req.method;
+		if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || method === 'DELETE') {
+			return next();
+		}
+		return c.req.path === '/api/v1/feeds/import/opml'
+			? opmlBodyLimit(c, next)
+			: defaultBodyLimit(c, next);
+	});
+	const corsMiddleware = cors({
+		origin: (origin) => {
+			if (!origin) {
+				return undefined;
+			}
+			return allowedOrigins.has(origin) ? origin : undefined;
+		},
+		allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+		allowHeaders: [
+			'Content-Type',
+			'Authorization',
+			'X-Self-Feed-Client-Id',
+			'X-Self-Feed-Device-Name',
+			'Idempotency-Key',
+		],
+		exposeHeaders: ['X-Request-Id'],
+		maxAge: 86400,
+		credentials: true,
+	});
+	app.use('*', (c, next) => {
+		if (c.req.method !== 'OPTIONS' && !c.req.header('Origin')) {
+			return next();
+		}
+		return corsMiddleware(c, next);
+	});
 
 	// Health routes (no /api/v1 prefix)
 	app.route(
@@ -119,13 +128,16 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 	if (deps && tokenUtils) {
 		const v1 = new Hono();
 		const authMiddleware = createAuthMiddleware(tokenUtils, deps.services.auth);
+		const rateLimitedAuthMiddleware = createAuthMiddleware(tokenUtils, deps.services.auth, {
+			deferRevocationToRateLimit: true,
+		});
 
 		v1.route('/auth', createAuthRoutes(deps.services.auth, authMiddleware, deps.rateLimiter));
 
-		// Protected routes
-		v1.use('/categories/*', authMiddleware);
+		// Protected routes (each handler runs enforceRateLimit first, combining revocation + rate limit in 1 Redis RTT)
+		v1.use('/categories/*', rateLimitedAuthMiddleware);
 		v1.route('/categories', createCategoryRoutes(deps.services.category, deps.rateLimiter));
-		v1.use('/feeds/*', authMiddleware);
+		v1.use('/feeds/*', rateLimitedAuthMiddleware);
 		v1.route(
 			'/feeds',
 			createFeedRoutes(
@@ -138,16 +150,16 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 			),
 		);
 
-		v1.use('/articles/*', authMiddleware);
+		v1.use('/articles/*', rateLimitedAuthMiddleware);
 		v1.route('/articles', createArticleRoutes(deps.services.article, deps.rateLimiter));
-		v1.use('/search/*', authMiddleware);
+		v1.use('/search/*', rateLimitedAuthMiddleware);
 		v1.route('/search', createSearchRoutes(deps.services.article, deps.rateLimiter));
 
-		v1.use('/preferences/*', authMiddleware);
+		v1.use('/preferences/*', rateLimitedAuthMiddleware);
 		v1.route('/preferences', createPreferencesRoutes(deps.services.preferences, deps.rateLimiter));
-		v1.use('/stats/*', authMiddleware);
+		v1.use('/stats/*', rateLimitedAuthMiddleware);
 		v1.route('/stats', createStatsRoutes(deps.services.stats, deps.rateLimiter));
-		v1.use('/analytics/*', authMiddleware);
+		v1.use('/analytics/*', rateLimitedAuthMiddleware);
 		v1.route(
 			'/analytics',
 			createProductAnalyticsRoutes(deps.services.productAnalytics, deps.rateLimiter),

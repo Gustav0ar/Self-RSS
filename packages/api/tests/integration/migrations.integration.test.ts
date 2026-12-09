@@ -800,4 +800,124 @@ describe('SQLite migrations', () => {
 			sqlite.close();
 		}
 	});
+
+	it.each(['fresh', 'upgrade'] as const)(
+		'installs FK indexes and FTS5 4-char prefix index on a %s database (0025)',
+		async (path) => {
+			const dir = await mkdtemp(join(tmpdir(), 'self-feed-0025-migration-'));
+			tempDirs.push(dir);
+			const sqlite = new BunDatabase(join(dir, 'rss.db'));
+			sqlite.exec('PRAGMA foreign_keys = ON;');
+
+			try {
+				const db = drizzle(sqlite, { schema });
+				const now = 1_796_850_000;
+
+				if (path === 'upgrade') {
+					applyMigrations(db, {
+						migrationsFolder: copyMigrationsBefore(dir, '0025_fk_indexes_and_fts_prefix'),
+					});
+					sqlite
+						.query(
+							`INSERT INTO users (id, email, password_hash, role, is_active, created_at, updated_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+						)
+						.run('user-25', 'upgrade25@example.com', 'hash', 'user', 1, now, now);
+					sqlite
+						.query(
+							`INSERT INTO categories (id, user_id, parent_category_id, name, slug, sort_order, created_at, updated_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+						)
+						.run('cat-25', 'user-25', null, 'Systems', 'systems', 0, now, now);
+					sqlite
+						.query(
+							`INSERT INTO feeds (id, user_id, category_id, title, feed_url, polling_interval_minutes, next_sync_at, sync_status, created_at, updated_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						)
+						.run(
+							'feed-25',
+							'user-25',
+							'cat-25',
+							'Feed 25',
+							'https://f25.example/rss',
+							60,
+							now,
+							'idle',
+							now,
+							now,
+						);
+					sqlite
+						.query(
+							`INSERT INTO articles (id, feed_id, guid, title, content_text, fetched_at, hash)
+							 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+						)
+						.run(
+							'art-25',
+							'feed-25',
+							'g25',
+							'Kernel Scheduling Notes',
+							'Deep perfbenchmark prefix indexing study',
+							now,
+							'h25',
+						);
+					sqlite
+						.query(
+							`INSERT INTO article_state_mutations (user_id, mutation_id, article_id, kind, desired_state, resulting_state, resulting_revision, applied, created_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						)
+						.run('user-25', 'mut-25', 'art-25', 'read', 1, 1, 1, 1, now);
+				}
+
+				applyMigrations(db, { migrationsFolder });
+
+				const indexNames = new Set(
+					sqlite
+						.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type = 'index'`)
+						.all()
+						.map((r) => r.name),
+				);
+				for (const expectedIndex of [
+					'article_state_mutations_article_id_idx',
+					'feed_refresh_requests_scope_feed_idx',
+					'feed_refresh_requests_scope_category_idx',
+					'feed_discovery_candidates_category_idx',
+					'feed_fetch_jobs_snapshot_idx',
+					'feed_refresh_request_items_source_idx',
+					'categories_parent_category_idx',
+				]) {
+					expect(indexNames.has(expectedIndex)).toBe(true);
+				}
+
+				const ftsSql = sqlite
+					.query<{ sql: string }, []>(
+						`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'articles_fts'`,
+					)
+					.get()?.sql;
+				expect(ftsSql).toContain("prefix='2 3 4'");
+
+				if (path === 'upgrade') {
+					expect(countRows(sqlite, 'articles')).toBe(1);
+					expect(countRows(sqlite, 'article_state_mutations')).toBe(1);
+
+					const hits = sqlite
+						.query<{ id: string }, [string]>(
+							`SELECT a.id FROM articles_fts fts INNER JOIN articles a ON a.rowid = fts.rowid WHERE articles_fts MATCH ?`,
+						)
+						.all('"perf"*');
+					expect(hits.map((r) => r.id)).toEqual(['art-25']);
+
+					// Verify cascade delete removes dependent mutation cleanly and keeps FTS intact
+					sqlite.query('DELETE FROM feeds WHERE id = ?').run('feed-25');
+					expect(countRows(sqlite, 'articles')).toBe(0);
+					expect(countRows(sqlite, 'article_state_mutations')).toBe(0);
+				}
+
+				expect(() =>
+					sqlite.exec(`INSERT INTO articles_fts(articles_fts) VALUES('integrity-check');`),
+				).not.toThrow();
+			} finally {
+				sqlite.close();
+			}
+		},
+	);
 });

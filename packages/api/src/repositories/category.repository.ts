@@ -1,11 +1,56 @@
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { categories, feeds } from '../db/schema.js';
+import { fromRequiredUnixSeconds, getFastSqliteClient, toUnixSeconds } from '../db/sqlite-fast.js';
+
+type CategoryRow = typeof categories.$inferSelect;
+
+interface RawCategoryRow {
+	id: string;
+	userId: string;
+	parentCategoryId: string | null;
+	name: string;
+	slug: string;
+	sortOrder: number;
+	createdAt: number;
+	updatedAt: number;
+}
+
+const CAT_SELECT_COLS = `
+	id AS id, user_id AS userId, parent_category_id AS parentCategoryId,
+	name AS name, slug AS slug, sort_order AS sortOrder,
+	created_at AS createdAt, updated_at AS updatedAt
+`;
+const FIND_ALL_BY_USER_SQL = `SELECT ${CAT_SELECT_COLS} FROM categories WHERE user_id = ? ORDER BY sort_order ASC, name ASC`;
+const COUNT_BY_USER_SQL = 'SELECT count(*) AS count FROM categories WHERE user_id = ?';
+const FIND_BY_ID_SQL = `SELECT ${CAT_SELECT_COLS} FROM categories WHERE id = ? AND user_id = ? LIMIT 1`;
+const INSERT_CATEGORY_SQL = `
+	INSERT INTO categories (id, user_id, parent_category_id, name, slug, sort_order, created_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
+function mapCategoryRow(r: RawCategoryRow): CategoryRow {
+	return {
+		id: r.id,
+		userId: r.userId,
+		parentCategoryId: r.parentCategoryId,
+		name: r.name,
+		slug: r.slug,
+		sortOrder: r.sortOrder,
+		createdAt: fromRequiredUnixSeconds(r.createdAt),
+		updatedAt: fromRequiredUnixSeconds(r.updatedAt),
+	};
+}
 
 export class CategoryRepository {
 	constructor(private db: Database) {}
 
 	async findAllByUser(userId: string) {
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			const rows = sqlite.query(FIND_ALL_BY_USER_SQL).all(userId) as RawCategoryRow[];
+			return rows.map(mapCategoryRow);
+		}
 		return this.db
 			.select()
 			.from(categories)
@@ -14,6 +59,11 @@ export class CategoryRepository {
 	}
 
 	async countByUser(userId: string): Promise<number> {
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			const row = sqlite.query(COUNT_BY_USER_SQL).get(userId) as { count: number } | null;
+			return row?.count ?? 0;
+		}
 		const [row] = await this.db
 			.select({ count: sql<number>`count(*)` })
 			.from(categories)
@@ -22,6 +72,11 @@ export class CategoryRepository {
 	}
 
 	async findById(id: string, userId: string) {
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			const row = sqlite.query(FIND_BY_ID_SQL).get(id, userId) as RawCategoryRow | null;
+			return row ? mapCategoryRow(row) : undefined;
+		}
 		return this.db.query.categories.findFirst({
 			where: and(eq(categories.id, id), eq(categories.userId, userId)),
 		});
@@ -50,41 +105,68 @@ export class CategoryRepository {
 		return cat!;
 	}
 
-	/**
-	 * Bulk insert categories inside a single transaction. Used by the OPML
-	 * import path: a single import can declare hundreds of categories, and we
-	 * want one round-trip per batch instead of one per category.
-	 *
-	 * `rows` must already be topologically ordered: any row whose parent is
-	 * also in the batch must appear after that parent. The OPML import
-	 * service walks the category path root-to-leaf per entry and only
-	 * queues each new category once, which produces a topologically valid
-	 * order automatically.
-	 */
+	/** Bulk insert topologically ordered categories inside a single transaction. */
 	async createMany(rows: (typeof categories.$inferInsert)[]) {
 		if (rows.length === 0) return [];
-		return this.db.transaction((tx) => {
-			return tx.insert(categories).values(rows).returning().all();
-		});
+		return this.createManyInTransaction(rows);
 	}
 
 	/**
-	 * Insert categories one at a time inside a single transaction, rewriting
-	 * placeholder parent ids (the `__pending__:<idx>` strings the OPML
-	 * service uses when the parent is also in the batch) to the real id
-	 * produced by the previous insert. Used when a category's parent is
-	 * also being created in the same batch and the caller does not know
-	 * the new id up front.
-	 *
-	 * `rows` must be topologically ordered: any row whose parent is also in
-	 * the batch must appear after that parent. The OPML import service walks
-	 * each entry's category path root-to-leaf and only queues each new
-	 * category once, which produces a valid order automatically.
+	 * Insert categories in topological order inside a single transaction, rewriting
+	 * any `__pending__:<idx>` placeholder parent ids when callers do not pre-assign UUIDs.
 	 */
 	async createManyInTransaction(rows: (typeof categories.$inferInsert)[]) {
 		if (rows.length === 0) return [];
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			const nowSec = toUnixSeconds(new Date());
+			const nowRounded = fromRequiredUnixSeconds(nowSec);
+			const stmt = sqlite.query(INSERT_CATEGORY_SQL);
+			return sqlite.transaction(() => {
+				const inserted: CategoryRow[] = new Array(rows.length);
+				for (let i = 0; i < rows.length; i += 1) {
+					const row = rows[i]!;
+					const id = row.id ?? crypto.randomUUID();
+					const parentId = row.parentCategoryId;
+					let resolvedParent: string | null = null;
+					if (parentId == null) {
+						resolvedParent = null;
+					} else if (typeof parentId === 'string' && parentId.startsWith('__pending__:')) {
+						const idx = Number.parseInt(parentId.slice('__pending__:'.length), 10);
+						resolvedParent =
+							Number.isInteger(idx) && idx >= 0 && idx < i ? (inserted[idx]?.id ?? null) : null;
+					} else {
+						resolvedParent = parentId;
+					}
+					const sortOrder = row.sortOrder ?? 0;
+					const createdAt = row.createdAt ?? nowRounded;
+					const updatedAt = row.updatedAt ?? nowRounded;
+					stmt.run(
+						id,
+						row.userId,
+						resolvedParent,
+						row.name,
+						row.slug,
+						sortOrder,
+						toUnixSeconds(createdAt),
+						toUnixSeconds(updatedAt),
+					);
+					inserted[i] = {
+						id,
+						userId: row.userId,
+						parentCategoryId: resolvedParent,
+						name: row.name,
+						slug: row.slug,
+						sortOrder,
+						createdAt,
+						updatedAt,
+					};
+				}
+				return inserted;
+			})();
+		}
 		return this.db.transaction((tx) => {
-			const inserted: (typeof categories.$inferSelect)[] = [];
+			const inserted: CategoryRow[] = [];
 			for (const row of rows) {
 				const parentId = row.parentCategoryId;
 				let resolvedParent: string | null = null;
@@ -127,7 +209,6 @@ export class CategoryRepository {
 	): Promise<number> {
 		if (updates.length === 0) return 0;
 
-		// Build CASE expressions for bulk update (1 query instead of N)
 		const sortOrderCases = updates.map(
 			(u) => sql`WHEN ${categories.id} = ${u.id} THEN ${u.sortOrder}`,
 		);

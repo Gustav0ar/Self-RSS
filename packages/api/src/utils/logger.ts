@@ -14,10 +14,16 @@ const LOG_LEVELS: Record<LogLevel, number> = {
 	error: 3,
 };
 
-const minLevel: LogLevel = (process.env.LOG_LEVEL as LogLevel) ?? 'info';
+function getMinLevel(): LogLevel {
+	const raw = process.env.LOG_LEVEL;
+	if (raw === 'debug' || raw === 'info' || raw === 'warn' || raw === 'error') {
+		return raw;
+	}
+	return 'info';
+}
 
 export function isLogLevelEnabled(level: LogLevel): boolean {
-	return LOG_LEVELS[level]! >= LOG_LEVELS[minLevel]!;
+	return LOG_LEVELS[level]! >= LOG_LEVELS[getMinLevel()]!;
 }
 
 function write(entry: LogEntry): void {

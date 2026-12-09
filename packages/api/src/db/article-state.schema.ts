@@ -57,6 +57,7 @@ export function createArticleStateTables(users: ReferenceTable, articles: Refere
 		(t) => [
 			uniqueIndex('article_state_mutations_pk').on(t.userId, t.mutationId),
 			index('article_state_mutations_article_idx').on(t.userId, t.articleId, t.kind),
+			index('article_state_mutations_article_id_idx').on(t.articleId),
 			index('article_state_mutations_created_idx').on(t.createdAt),
 		],
 	);

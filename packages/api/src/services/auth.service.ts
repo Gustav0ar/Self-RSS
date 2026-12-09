@@ -225,6 +225,15 @@ export class AuthService {
 		return { success: true };
 	}
 
+	async isSessionActiveInDb(userId: string, sessionId?: string | null): Promise<boolean> {
+		if (!sessionId) return true;
+		const session =
+			typeof this.sessionRepo.findActiveOwnerById === 'function'
+				? await this.sessionRepo.findActiveOwnerById(sessionId)
+				: await this.sessionRepo.findActiveById(sessionId);
+		return session?.userId === userId;
+	}
+
 	async isAccessSessionActive(userId: string, sessionId?: string | null) {
 		if (!sessionId) {
 			// Legacy access tokens had no session id. They are short-lived and
@@ -238,13 +247,7 @@ export class AuthService {
 		// followed by a single Redis tombstone check catches both pre-existing
 		// revocations and concurrent revocations started while reading SQLite,
 		// cutting per-request Redis round-trips in half.
-		const lookupActiveSession = () =>
-			typeof this.sessionRepo.findActiveOwnerById === 'function'
-				? this.sessionRepo.findActiveOwnerById(sessionId)
-				: this.sessionRepo.findActiveById(sessionId);
-
-		const session = await lookupActiveSession();
-		if (session?.userId !== userId) {
+		if (!(await this.isSessionActiveInDb(userId, sessionId))) {
 			return false;
 		}
 
@@ -252,8 +255,7 @@ export class AuthService {
 			return (await this.redis.get(CacheKeys.authSessionRevoked(sessionId))) === null;
 		} catch (error) {
 			this.logSessionCacheFailure('read', sessionId, error);
-			const currentSession = await lookupActiveSession();
-			return currentSession?.userId === userId;
+			return this.isSessionActiveInDb(userId, sessionId);
 		}
 	}
 

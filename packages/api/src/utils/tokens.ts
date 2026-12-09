@@ -43,9 +43,10 @@ function verifyHs256(token: string, secret: Buffer): TokenPayload {
 	const headerB64 = token.slice(0, dot1);
 	const payloadB64 = token.slice(dot1 + 1, dot2);
 	const signatureB64 = token.slice(dot2 + 1);
+	const isStandardHeader = headerB64 === HS256_HEADER_B64;
 	if (
 		!signatureB64 ||
-		!BASE64URL_RE.test(headerB64) ||
+		(!isStandardHeader && !BASE64URL_RE.test(headerB64)) ||
 		!BASE64URL_RE.test(payloadB64) ||
 		!BASE64URL_RE.test(signatureB64)
 	) {
@@ -58,17 +59,19 @@ function verifyHs256(token: string, secret: Buffer): TokenPayload {
 		throw new Error('JWT signature verification failed');
 	}
 
-	const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
-		alg?: unknown;
-		crit?: unknown;
-	};
-	if (
-		!header ||
-		typeof header !== 'object' ||
-		header.alg !== 'HS256' ||
-		header.crit !== undefined
-	) {
-		throw new Error('Unsupported JWT algorithm');
+	if (!isStandardHeader) {
+		const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+			alg?: unknown;
+			crit?: unknown;
+		};
+		if (
+			!header ||
+			typeof header !== 'object' ||
+			header.alg !== 'HS256' ||
+			header.crit !== undefined
+		) {
+			throw new Error('Unsupported JWT algorithm');
+		}
 	}
 
 	const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<

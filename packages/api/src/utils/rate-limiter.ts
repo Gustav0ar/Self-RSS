@@ -20,6 +20,22 @@ return current
 `;
 const INCREMENT_WITH_TTL_SHA = createHash('sha1').update(INCREMENT_WITH_TTL_SCRIPT).digest('hex');
 
+// Checks session revocation tombstone first (without incrementing the rate limit if revoked),
+// collapsing auth revocation + rate limiting into a single Redis round-trip.
+const CHECK_REVOKED_AND_INCREMENT_SCRIPT = `
+if redis.call("EXISTS", KEYS[2]) == 1 then
+	return -1
+end
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return current
+`;
+const CHECK_REVOKED_AND_INCREMENT_SHA = createHash('sha1')
+	.update(CHECK_REVOKED_AND_INCREMENT_SCRIPT)
+	.digest('hex');
+
 function getReadRateLimit(productionMaxRequests = STANDARD_READ_RATE_LIMIT_MAX) {
 	return {
 		windowMs: 60_000,
@@ -60,6 +76,81 @@ export class RateLimiter {
 			throw new Error('Invalid Redis rate limit counter response');
 		}
 		return current;
+	}
+
+	/**
+	 * Combines a session revocation tombstone check and rate-limit increment in one
+	 * Redis Lua round-trip. Returns `revoked: true` without incrementing if revoked,
+	 * or `redisError: true` so the caller can fall back to SQLite session verification.
+	 */
+	async checkWithSessionRevocation(
+		key: string,
+		config: RateLimitConfig,
+		revokedSessionKey: string,
+	): Promise<{ allowed: boolean; remaining: number; revoked: boolean; redisError: boolean }> {
+		const redisKey = CacheKeys.rateLimit(key);
+		try {
+			let result: unknown;
+			if (typeof this.redis.evalsha === 'function') {
+				try {
+					result = await this.redis.evalsha(
+						CHECK_REVOKED_AND_INCREMENT_SHA,
+						2,
+						redisKey,
+						revokedSessionKey,
+						String(config.windowMs),
+					);
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					if (message.includes('NOSCRIPT')) {
+						result = await this.redis.eval(
+							CHECK_REVOKED_AND_INCREMENT_SCRIPT,
+							2,
+							redisKey,
+							revokedSessionKey,
+							String(config.windowMs),
+						);
+					} else {
+						throw err;
+					}
+				}
+			} else {
+				result = await this.redis.eval(
+					CHECK_REVOKED_AND_INCREMENT_SCRIPT,
+					2,
+					redisKey,
+					revokedSessionKey,
+					String(config.windowMs),
+				);
+			}
+			const current = Number(result);
+			if (current === -1) {
+				return { allowed: false, remaining: 0, revoked: true, redisError: false };
+			}
+			if (!Number.isSafeInteger(current) || current < 1) {
+				throw new Error('Invalid Redis rate limit counter response');
+			}
+			const remaining = Math.max(0, config.maxRequests - current);
+			return {
+				allowed: current <= config.maxRequests,
+				remaining,
+				revoked: false,
+				redisError: false,
+			};
+		} catch (error) {
+			const failureMode = config.failureMode ?? 'open';
+			logger.warn('Rate limiter Redis unavailable during combined session/rate-limit check', {
+				key,
+				failureMode,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return {
+				allowed: failureMode !== 'closed',
+				remaining: failureMode === 'closed' ? 0 : Infinity,
+				revoked: false,
+				redisError: true,
+			};
+		}
 	}
 
 	async check(

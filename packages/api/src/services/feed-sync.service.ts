@@ -13,14 +13,14 @@ import { createFeedFetchHeaders } from '../utils/feed-fetch-headers.js';
 import type { FeedFetchRelayConfig } from '../utils/feed-fetch-relay.js';
 import { fetchFeedWithRelayFallback } from '../utils/feed-fetch-relay.js';
 import { createLogger } from '../utils/logger.js';
-import { resolvePublisherHtmlUrls, resolvePublisherUrl } from '../utils/publisher-url.js';
+import { resolvePublisherUrl } from '../utils/publisher-url.js';
 import { withRetry } from '../utils/retry.js';
 import {
 	extractExcerpt,
 	extractHeroImage,
 	extractMediaFromHtml,
 	hasRichMedia,
-	sanitizeHtml,
+	sanitizeAndResolveHtml,
 	stripHtml,
 } from '../utils/sanitizer.js';
 import type { ArticleCacheService } from './article-cache.service.js';
@@ -270,8 +270,8 @@ export class FeedSyncService {
 					typeof rawFeedContent === 'string'
 						? rawFeedContent
 						: (this.normalizeText(rawFeedContent) ?? '');
-				const sanitizedHtml = resolvePublisherHtmlUrls(
-					sanitizeHtml(rawHtml),
+				const sanitizedHtml = sanitizeAndResolveHtml(
+					rawHtml,
 					canonicalUrl,
 					parsedLink,
 					effectiveFeedUrl,
@@ -766,10 +766,7 @@ export class FeedSyncService {
 			throw new Error('Canonical article content was unavailable');
 		}
 
-		const sanitizedHtml = resolvePublisherHtmlUrls(
-			sanitizeHtml(enrichedHtml),
-			enrichment.canonicalUrl,
-		);
+		const sanitizedHtml = sanitizeAndResolveHtml(enrichedHtml, enrichment.canonicalUrl);
 		const textContent = stripHtml(sanitizedHtml);
 		const excerpt = textContent ? extractExcerpt(textContent) : null;
 		const heroImage =

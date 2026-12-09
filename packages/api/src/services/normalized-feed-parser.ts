@@ -1,12 +1,7 @@
 import { createHash } from 'node:crypto';
 import RSSParser from 'rss-parser';
-import { resolvePublisherUrl } from '../utils/publisher-url.js';
-import {
-	extractExcerpt,
-	extractMediaFromHtml,
-	sanitizeAndResolveHtml,
-	stripHtml,
-} from '../utils/sanitizer.js';
+import { resolvePublisherUrl, resolvePublisherUrlWithBases } from '../utils/publisher-url.js';
+import { extractExcerpt, sanitizeAndExtractFeedHtml, stripHtml } from '../utils/sanitizer.js';
 import { extractPublisherScheduleHints } from './feed-publisher-hints.js';
 import type {
 	NormalizedFeedItem,
@@ -97,26 +92,37 @@ function mediaFromValue(value: unknown, bases: string[]): NormalizedFeedMedia[] 
 	});
 }
 
-function normalizeMedia(item: UnknownRecord, contentHtml: string | null, bases: string[]) {
+function normalizeMedia(
+	item: UnknownRecord,
+	extractedMedia: readonly {
+		type: string;
+		url: string;
+		width: number | null;
+		height: number | null;
+	}[],
+	bases: string[],
+) {
 	const candidates = [
 		...mediaFromValue(item.enclosure, bases),
 		...mediaFromValue(item.attachments, bases),
 		...mediaFromValue(item['media:content'], bases),
 		...mediaFromValue(item['media:thumbnail'], bases),
 	];
-	if (contentHtml) {
-		for (const extracted of extractMediaFromHtml(contentHtml)) {
-			const url = resolvePublisherUrl(extracted.url, ...bases);
-			if (url) {
-				candidates.push({
-					url,
-					type: extracted.type,
-					medium: extracted.type,
-					width: extracted.width,
-					height: extracted.height,
-					length: null,
-				});
-			}
+	for (let i = 0; i < extractedMedia.length; i += 1) {
+		const extracted = extractedMedia[i]!;
+		const url =
+			extracted.url.startsWith('http://') || extracted.url.startsWith('https://')
+				? extracted.url
+				: resolvePublisherUrlWithBases(extracted.url, bases);
+		if (url) {
+			candidates.push({
+				url,
+				type: extracted.type,
+				medium: extracted.type,
+				width: extracted.width,
+				height: extracted.height,
+				length: null,
+			});
 		}
 	}
 	return [...new Map(candidates.map((candidate) => [candidate.url, candidate])).values()];
@@ -141,10 +147,10 @@ function normalizeItem(
 			item.summary ??
 			item.description,
 	);
-	const contentHtml = rawHtml ? sanitizeAndResolveHtml(rawHtml, ...bases) || null : null;
+	const extracted = rawHtml ? sanitizeAndExtractFeedHtml(rawHtml, bases) : null;
+	const contentHtml = extracted?.html || null;
 	const contentText =
-		text(item.content_text) ??
-		(contentHtml ? stripHtml(contentHtml) || null : text(item.contentSnippet));
+		text(item.content_text) ?? (extracted ? extracted.text || null : text(item.contentSnippet));
 	const summaryText = text(item.summary ?? item.description ?? item.contentSnippet);
 	const summary = summaryText
 		? summaryText === rawHtml && contentText
@@ -178,7 +184,7 @@ function normalizeItem(
 		summary,
 		contentHtml,
 		contentText,
-		media: normalizeMedia(item, contentHtml, bases),
+		media: normalizeMedia(item, extracted?.media ?? [], bases),
 		categories: strings(item.tags ?? item.categories ?? item.category),
 		publishedAt,
 		updatedAt,

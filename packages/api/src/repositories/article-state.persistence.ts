@@ -1,3 +1,4 @@
+import type { Database as BunDatabase } from 'bun:sqlite';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
@@ -6,6 +7,7 @@ import {
 	articleStateMutations,
 	articleUserStates,
 } from '../db/schema.js';
+import { getFastSqliteClient } from '../db/sqlite-fast.js';
 
 export interface ArticleStateMutationResult {
 	state: boolean;
@@ -19,6 +21,171 @@ export interface ArticleStateMutationResult {
 interface MutationOptions {
 	mutationId?: string;
 	baseRevision?: number;
+}
+
+const READ_STATE_AND_REV_SQL = `
+	SELECT
+		EXISTS(SELECT 1 FROM article_reads WHERE user_id = ?1 AND article_id = ?2) AS hasState,
+		coalesce((SELECT read_revision FROM article_user_states WHERE user_id = ?1 AND article_id = ?2), 0) AS revision
+`;
+const SAVED_STATE_AND_REV_SQL = `
+	SELECT
+		EXISTS(SELECT 1 FROM article_saves WHERE user_id = ?1 AND article_id = ?2) AS hasState,
+		coalesce((SELECT saved_revision FROM article_user_states WHERE user_id = ?1 AND article_id = ?2), 0) AS revision
+`;
+const FIND_DUPLICATE_MUTATION_SQL = `
+	SELECT
+		article_id AS articleId,
+		kind AS kind,
+		desired_state AS desiredState,
+		base_revision AS baseRevision,
+		resulting_state AS resultingState,
+		resulting_revision AS resultingRevision,
+		applied AS applied
+	FROM article_state_mutations
+	WHERE user_id = ? AND mutation_id = ?
+	LIMIT 1
+`;
+const UPSERT_READ_SQL = `
+	INSERT INTO article_reads (user_id, article_id, source, read_at)
+	VALUES (?, ?, ?, unixepoch())
+	ON CONFLICT(user_id, article_id) DO UPDATE SET source = excluded.source, read_at = excluded.read_at
+`;
+const DELETE_READ_SQL = 'DELETE FROM article_reads WHERE user_id = ? AND article_id = ?';
+const UPSERT_READ_REV_SQL = `
+	INSERT INTO article_user_states (user_id, article_id, read_revision, updated_at)
+	VALUES (?, ?, ?, unixepoch())
+	ON CONFLICT(user_id, article_id) DO UPDATE SET read_revision = excluded.read_revision, updated_at = excluded.updated_at
+`;
+const INSERT_SAVE_SQL =
+	'INSERT OR IGNORE INTO article_saves (user_id, article_id, saved_at) VALUES (?, ?, unixepoch())';
+const DELETE_SAVE_SQL = 'DELETE FROM article_saves WHERE user_id = ? AND article_id = ?';
+const UPSERT_SAVED_REV_SQL = `
+	INSERT INTO article_user_states (user_id, article_id, saved_revision, updated_at)
+	VALUES (?, ?, ?, unixepoch())
+	ON CONFLICT(user_id, article_id) DO UPDATE SET saved_revision = excluded.saved_revision, updated_at = excluded.updated_at
+`;
+const INSERT_MUTATION_SQL = `
+	INSERT INTO article_state_mutations (
+		user_id, mutation_id, article_id, kind, desired_state,
+		base_revision, resulting_state, resulting_revision, applied, created_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
+`;
+const UNREAD_BY_SINGLE_FEED_SQL = `
+	SELECT a.id AS id FROM articles a
+	WHERE a.feed_id = ?
+	  AND NOT EXISTS (SELECT 1 FROM article_reads r WHERE r.user_id = ? AND r.article_id = a.id)
+`;
+const UNREAD_BY_MULTI_FEED_SQL = `
+	SELECT a.id AS id FROM articles a
+	WHERE a.feed_id IN (SELECT value FROM json_each(?))
+	  AND NOT EXISTS (SELECT 1 FROM article_reads r WHERE r.user_id = ? AND r.article_id = a.id)
+`;
+const BULK_UPSERT_READ_REV_SQL = `
+	INSERT INTO article_user_states (user_id, article_id, read_revision, updated_at)
+	SELECT ?, value, 1, unixepoch() FROM json_each(?) WHERE true
+	ON CONFLICT(user_id, article_id) DO UPDATE SET
+		read_revision = read_revision + 1, updated_at = excluded.updated_at
+`;
+const BULK_INSERT_READS_SQL = `
+	INSERT INTO article_reads (user_id, article_id, source, read_at)
+	SELECT ?, value, 'mark_all', unixepoch() FROM json_each(?)
+`;
+
+interface RawDuplicateRow {
+	articleId: string;
+	kind: string;
+	desiredState: number;
+	baseRevision: number | null;
+	resultingState: number;
+	resultingRevision: number;
+	applied: number;
+}
+
+function runImmediateTx<T>(sqlite: BunDatabase, fn: () => T): T {
+	return sqlite.transaction(fn).immediate();
+}
+
+function setArticleStateFast(
+	sqlite: BunDatabase,
+	userId: string,
+	articleId: string,
+	kind: 'read' | 'saved',
+	desired: boolean,
+	source: string,
+	options: MutationOptions,
+): ArticleStateMutationResult {
+	return runImmediateTx(sqlite, () => {
+		const row = sqlite
+			.query(kind === 'read' ? READ_STATE_AND_REV_SQL : SAVED_STATE_AND_REV_SQL)
+			.get(userId, articleId) as { hasState: number; revision: number } | null;
+		const currentState = Boolean(row?.hasState);
+		const currentRevision = row?.revision ?? 0;
+
+		if (options.mutationId) {
+			const dup = sqlite
+				.query(FIND_DUPLICATE_MUTATION_SQL)
+				.get(userId, options.mutationId) as RawDuplicateRow | null;
+			if (dup) {
+				return duplicateResult(
+					currentState,
+					currentRevision,
+					{
+						articleId: dup.articleId,
+						kind: dup.kind,
+						desiredState: Boolean(dup.desiredState),
+						baseRevision: dup.baseRevision,
+						resultingState: Boolean(dup.resultingState),
+						resultingRevision: dup.resultingRevision,
+						applied: Boolean(dup.applied),
+					},
+					articleId,
+					kind,
+					desired,
+					options,
+				);
+			}
+		}
+
+		const conflict = options.baseRevision !== undefined && options.baseRevision !== currentRevision;
+		const changed = !conflict && currentState !== desired;
+		const revision = changed ? currentRevision + 1 : currentRevision;
+		if (changed) {
+			if (kind === 'read') {
+				if (desired) {
+					sqlite.query(UPSERT_READ_SQL).run(userId, articleId, source);
+				} else {
+					sqlite.query(DELETE_READ_SQL).run(userId, articleId);
+				}
+				sqlite.query(UPSERT_READ_REV_SQL).run(userId, articleId, revision);
+			} else {
+				if (desired) {
+					sqlite.query(INSERT_SAVE_SQL).run(userId, articleId);
+				} else {
+					sqlite.query(DELETE_SAVE_SQL).run(userId, articleId);
+				}
+				sqlite.query(UPSERT_SAVED_REV_SQL).run(userId, articleId, revision);
+			}
+		}
+
+		const resultingState = changed ? desired : currentState;
+		if (options.mutationId) {
+			sqlite
+				.query(INSERT_MUTATION_SQL)
+				.run(
+					userId,
+					options.mutationId,
+					articleId,
+					kind,
+					desired ? 1 : 0,
+					options.baseRevision ?? null,
+					resultingState ? 1 : 0,
+					revision,
+					conflict ? 0 : 1,
+				);
+		}
+		return mutationResult(resultingState, revision, changed, conflict);
+	});
 }
 
 function commitArticleState(db: Database, mutate: (tx: Transaction) => ArticleStateMutationResult) {
@@ -35,6 +202,10 @@ export function setArticleReadState(
 	source: string,
 	options: MutationOptions = {},
 ): ArticleStateMutationResult {
+	const sqlite = getFastSqliteClient(db);
+	if (sqlite) {
+		return setArticleStateFast(sqlite, userId, articleId, 'read', read, source, options);
+	}
 	return commitArticleState(db, (tx) => {
 		const currentState = Boolean(
 			tx
@@ -110,6 +281,10 @@ export function setArticleSavedState(
 	saved: boolean,
 	options: MutationOptions = {},
 ): ArticleStateMutationResult {
+	const sqlite = getFastSqliteClient(db);
+	if (sqlite) {
+		return setArticleStateFast(sqlite, userId, articleId, 'saved', saved, '', options);
+	}
 	return commitArticleState(db, (tx) => {
 		const currentState = Boolean(
 			tx
@@ -174,9 +349,24 @@ export function setArticleSavedState(
 
 export function markArticlesRead(db: Database, userId: string, feedIds: string[]): number {
 	if (feedIds.length === 0) return 0;
+	const sqlite = getFastSqliteClient(db);
+	if (sqlite) {
+		return sqlite.transaction(() => {
+			const rows =
+				feedIds.length === 1
+					? (sqlite.query(UNREAD_BY_SINGLE_FEED_SQL).all(feedIds[0]!, userId) as { id: string }[])
+					: (sqlite.query(UNREAD_BY_MULTI_FEED_SQL).all(JSON.stringify(feedIds), userId) as {
+							id: string;
+						}[]);
+			if (rows.length === 0) return 0;
+
+			const encodedIds = JSON.stringify(rows.map((r) => r.id));
+			sqlite.query(BULK_UPSERT_READ_REV_SQL).run(userId, encodedIds);
+			sqlite.query(BULK_INSERT_READS_SQL).run(userId, encodedIds);
+			return rows.length;
+		})();
+	}
 	return db.transaction((tx) => {
-		// Materialize unread article ids once under the write lock so both inserts
-		// avoid scanning the anti-join twice on large unread backlogs.
 		const unreadIds = tx
 			.all<{ id: string }>(sql`
 				SELECT a.id FROM articles a

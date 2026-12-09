@@ -20,6 +20,12 @@ import {
 	queueArticleEnrichments,
 	replaceArticleEnrichedContent,
 } from './article-enrichment.persistence.js';
+import {
+	countArticlesByScopeFast,
+	countReadArticlesByScopeFast,
+	findArticlesByFeedsFast,
+	findArticlesByScopeFast,
+} from './article-list.persistence.js';
 import { type ArticleScope, type SearchRow, scopeConditions } from './article-query.helpers.js';
 import * as articleRead from './article-read.persistence.js';
 import { searchArticles, searchArticlesByScope } from './article-search.js';
@@ -137,6 +143,8 @@ export class ArticleRepository {
 		},
 	) {
 		if (feedIds.length === 0) return [];
+		const fast = findArticlesByFeedsFast(this.db, userId, feedIds, options);
+		if (fast !== null) return fast;
 		const useSortIndex = !options.savedOnly && feedIds.length > 3;
 		const feedPredicate = useSortIndex
 			? sql`+${articles.feedId} IN (${sql.join(
@@ -157,6 +165,8 @@ export class ArticleRepository {
 			savedOnly?: boolean;
 		},
 	) {
+		const fast = findArticlesByScopeFast(this.db, scope, options);
+		if (fast !== null) return fast;
 		const useSortIndex = !scope.feedId && !options.savedOnly;
 		return this.selectArticleListPage(scope.userId, scopeConditions(scope), options, useSortIndex);
 	}
@@ -185,6 +195,8 @@ export class ArticleRepository {
 	}
 
 	async countByScope(scope: ArticleScope): Promise<number> {
+		const fast = countArticlesByScopeFast(this.db, scope);
+		if (fast !== null) return fast;
 		const result = await this.db
 			.select({ count: sql<number>`count(*)` })
 			.from(articles)
@@ -194,6 +206,8 @@ export class ArticleRepository {
 	}
 
 	async countReadByScope(scope: ArticleScope): Promise<number> {
+		const fast = countReadArticlesByScopeFast(this.db, scope);
+		if (fast !== null) return fast;
 		if (!scope.feedId && !scope.categoryId) {
 			const result = await this.db
 				.select({ count: sql<number>`count(*)` })

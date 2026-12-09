@@ -46,6 +46,7 @@ export class OpmlImportService {
 
 		const normalizedEntries: ParsedOpmlFeed[] = [];
 		const normalizedUrlCache = new Map<string, string>();
+		const safeHostCache = new Map<string, Promise<{ ok: true } | { ok: false; error: unknown }>>();
 		const validationConcurrency = 12;
 		const validResults: Array<
 			| { ok: true; entry: ParsedOpmlFeed }
@@ -75,9 +76,36 @@ export class OpmlImportService {
 					let normalizedFeedUrl = normalizedUrlCache.get(entry.feedUrl);
 					try {
 						if (!normalizedFeedUrl) {
-							normalizedFeedUrl = await assertSafeRemoteUrl(entry.feedUrl.trim(), {
-								allowPrivateHosts: this.config.allowPrivateHosts,
-							});
+							const trimmed = entry.feedUrl.trim();
+							let parsedUrl: URL | null = null;
+							try {
+								parsedUrl = new URL(trimmed);
+							} catch {
+								parsedUrl = null;
+							}
+							const hostKey =
+								parsedUrl && (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:')
+									? `${parsedUrl.protocol}//${parsedUrl.host}`
+									: null;
+							if (hostKey && safeHostCache.has(hostKey)) {
+								const cachedHost = await safeHostCache.get(hostKey)!;
+								if (!cachedHost.ok) throw cachedHost.error;
+								normalizedFeedUrl = parsedUrl!.toString();
+							} else {
+								const checkPromise = assertSafeRemoteUrl(trimmed, {
+									allowPrivateHosts: this.config.allowPrivateHosts,
+								});
+								if (hostKey) {
+									safeHostCache.set(
+										hostKey,
+										checkPromise.then(
+											() => ({ ok: true as const }),
+											(error: unknown) => ({ ok: false as const, error }),
+										),
+									);
+								}
+								normalizedFeedUrl = await checkPromise;
+							}
 							if (this.config.registerSource || this.config.registerSourcesBatch) {
 								normalizedFeedUrl = normalizeFeedSourceUrl(normalizedFeedUrl).normalizedUrl;
 							}
@@ -254,8 +282,7 @@ export class OpmlImportService {
 			}
 		}
 
-		// Resolve the pending category placeholders to real ids and insert
-		// the feeds in one transaction.
+		// Resolve pending category placeholders to real ids and insert the feeds in one transaction.
 		if (feedsToCreate.length > 0) {
 			const rows = feedsToCreate.map((row) => {
 				const categoryId = row.categoryId;
@@ -270,11 +297,6 @@ export class OpmlImportService {
 				try {
 					const inserted = await this.feedRepo.createMany(insertable);
 					summary.createdFeeds = inserted.length;
-					// Mark the URLs as already-known so the remaining loop
-					// (if any) won't try to re-create them.
-					for (const row of inserted) {
-						existingFeedUrls.add(row.feedUrl);
-					}
 				} catch (error) {
 					const rollback = await this.rollbackCreatedCategories(
 						userId,

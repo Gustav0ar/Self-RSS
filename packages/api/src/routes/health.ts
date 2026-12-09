@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import type Redis from 'ioredis';
 import type { Database } from '../db/client.js';
 import { CacheKeys, CacheTTL } from '../db/redis.js';
+import { getFastSqliteClient } from '../db/sqlite-fast.js';
 import type { FeedIngestionRepository } from '../repositories/feed-ingestion.repository.js';
 import type {
 	DurableIngestionOperationalSnapshot,
@@ -48,22 +49,59 @@ export function createHealthRoutes(db?: Database, redis?: Redis, options: Health
 			timeoutHandle = setTimeout(() => resolve('timeout'), 5000);
 		});
 
-		const dbCheck = Promise.race([
-			Promise.resolve(db.all(sql`select 1`))
-				.then(() => 'ok' as const)
-				.catch(() => 'error' as const),
-			timeoutPromise,
-		]);
-		const redisCheck = Promise.race([
-			redis
-				.ping()
-				.then(() => 'ok' as const)
-				.catch(() => 'error' as const),
-			timeoutPromise,
-		]);
-		const heartbeatPromise = readWorkerHeartbeat(redis).catch(() => ({
-			status: 'stale' as const,
-		}));
+		const sqlite = getFastSqliteClient(db);
+		const dbCheck = sqlite
+			? Promise.resolve().then(() => {
+					try {
+						sqlite.query('SELECT 1').get();
+						return 'ok' as const;
+					} catch {
+						return 'error' as const;
+					}
+				})
+			: Promise.race([
+					Promise.resolve(db.all(sql`select 1`))
+						.then(() => 'ok' as const)
+						.catch(() => 'error' as const),
+					timeoutPromise,
+				]);
+
+		let redisCheck: Promise<'ok' | 'timeout' | 'error'>;
+		let heartbeatPromise: Promise<ReturnType<typeof parseWorkerHeartbeat>>;
+		if (typeof redis.pipeline === 'function') {
+			const pipePromise = Promise.race([
+				redis
+					.pipeline()
+					.ping()
+					.get(CacheKeys.workerHeartbeat('feed-worker'))
+					.exec()
+					.then((res) => ({ kind: 'ok' as const, res }))
+					.catch(() => ({ kind: 'error' as const })),
+				timeoutPromise.then(() => ({ kind: 'timeout' as const })),
+			]);
+			redisCheck = pipePromise.then((outcome) => {
+				if (outcome.kind === 'timeout') return 'timeout' as const;
+				if (outcome.kind === 'error' || !outcome.res) return 'error' as const;
+				return outcome.res[0]?.[0] ? ('error' as const) : ('ok' as const);
+			});
+			heartbeatPromise = pipePromise.then((outcome) => {
+				if (outcome.kind !== 'ok' || !outcome.res) return { status: 'stale' as const };
+				const [getErr, rawHeartbeat] = outcome.res[1] ?? [new Error('missing'), null];
+				if (getErr) return { status: 'stale' as const };
+				return parseWorkerHeartbeat(typeof rawHeartbeat === 'string' ? rawHeartbeat : null);
+			});
+		} else {
+			redisCheck = Promise.race([
+				redis
+					.ping()
+					.then(() => 'ok' as const)
+					.catch(() => 'error' as const),
+				timeoutPromise,
+			]);
+			heartbeatPromise = readWorkerHeartbeat(redis).catch(() => ({
+				status: 'stale' as const,
+			}));
+		}
 		const ingestionPromise = options.ingestionRepository
 			? options.ingestionRepository
 					.getOperationalSnapshot()
@@ -73,7 +111,7 @@ export function createHealthRoutes(db?: Database, redis?: Redis, options: Health
 
 		let dbResult: 'ok' | 'timeout' | 'error';
 		let redisResult: 'ok' | 'timeout' | 'error';
-		let workerHeartbeat: Awaited<ReturnType<typeof readWorkerHeartbeat>>;
+		let workerHeartbeat: ReturnType<typeof parseWorkerHeartbeat>;
 		let ingestion: HealthResult['ingestion'];
 		try {
 			[dbResult, redisResult, workerHeartbeat, ingestion] = await Promise.all([
@@ -122,6 +160,10 @@ export function createHealthRoutes(db?: Database, redis?: Redis, options: Health
 
 async function readWorkerHeartbeat(redis: Redis) {
 	const rawHeartbeat = await redis.get(CacheKeys.workerHeartbeat('feed-worker'));
+	return parseWorkerHeartbeat(rawHeartbeat);
+}
+
+function parseWorkerHeartbeat(rawHeartbeat: string | null) {
 	if (!rawHeartbeat) {
 		return { status: 'missing' as const };
 	}

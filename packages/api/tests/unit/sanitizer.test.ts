@@ -106,6 +106,33 @@ describe('sanitizeHtml', () => {
 		expect(result).not.toContain('evilplayer.vimeo.com');
 		expect(result).not.toContain('<iframe');
 	});
+
+	it('blocks SVG/MathML mXSS, rawtext containers, obfuscated schemes, srcset, and dangerous styles', () => {
+		const payloads = [
+			'<svg/onload=alert(1)><desc><style><img src=x onerror=alert(1)></style></desc></svg>',
+			'<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;">',
+			'<noscript><img src="x" onerror="alert(1)"></noscript>',
+			'<template><script>alert(1)</script></template>',
+			'<a href="java&#x09;script:alert(1)">click</a>',
+			'<a href="&#x6a;&#x61;vascript:alert(1)">encoded</a>',
+			'<img src="x.jpg" srcset="javascript:alert(1) 1x, https://example.com/ok.jpg 2x">',
+			'<p style="background:url(javascript:alert(1))">safe text</p>',
+			'<iframe src="https://www.youtube.com/embed/abc123"><img src=x onerror=alert(1)></iframe>',
+		];
+
+		for (const dirty of payloads) {
+			const clean = sanitizeHtml(dirty);
+			expect(clean).not.toMatch(
+				/onerror|onload|javascript:|<script|<svg|<math|<noscript|<template/i,
+			);
+			expect(sanitizeHtml(clean)).toBe(clean);
+		}
+
+		const srcsetClean = sanitizeHtml(
+			'<img src="x.jpg" srcset="javascript:alert(1) 1x, https://example.com/ok.jpg 2x">',
+		);
+		expect(srcsetClean).toContain('srcset="https://example.com/ok.jpg 2x"');
+	});
 });
 
 describe('stripHtml', () => {

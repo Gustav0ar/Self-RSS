@@ -11,6 +11,8 @@ import {
 	type CacheMetrics,
 	cacheableArticleRows,
 	cacheMetricType,
+	INVALIDATE_USER_CACHE_SCRIPT,
+	INVALIDATE_USER_CACHE_SHA,
 } from './article-cache.model.js';
 import { REDIS_SCAN_BATCH, scanKeys } from './redis-scan.js';
 
@@ -114,15 +116,14 @@ export class ArticleCacheService {
 				return null;
 			}
 
-			// Fast path: warmed lists are already sorted descending by (displayedAt, id).
-			// Only sort if an older or hand-crafted payload is out of order, and normalize
-			// only the requested page slice instead of cloning all 100 entries.
-			const ordered = isSortedLatestDesc(data.articles)
-				? data.articles
-				: [...data.articles].sort((a, b) => {
-						const timeDelta = Date.parse(b.displayedAt) - Date.parse(a.displayedAt);
-						return timeDelta || b.id.localeCompare(a.id);
-					});
+			// Fast path: warmed lists are tagged sorted=true and already ordered descending.
+			const ordered =
+				data.meta.sorted || isSortedLatestDesc(data.articles)
+					? data.articles
+					: [...data.articles].sort((a, b) => {
+							const timeDelta = Date.parse(b.displayedAt) - Date.parse(a.displayedAt);
+							return timeDelta || b.id.localeCompare(a.id);
+						});
 
 			// Apply limit + cursor
 			const cursorIndex = options.limit > 0 ? options.limit : 20;
@@ -256,6 +257,7 @@ export class ArticleCacheService {
 					newArticlesCount,
 					scope: 'all',
 					generation,
+					sorted: true,
 				},
 			};
 
@@ -312,6 +314,7 @@ export class ArticleCacheService {
 					newArticlesCount: 0,
 					scope: `feed:${feedId}`,
 					generation,
+					sorted: true,
 				},
 			};
 
@@ -408,35 +411,40 @@ export class ArticleCacheService {
 		userId: string,
 		options: { cleanupScoped?: boolean; updatedArticleIds?: string[] } = {},
 	): Promise<void> {
-		// Increment generation first - this marks cache as stale
-		// Any in-flight reads will detect the mismatch
-		await this.incrementGeneration(userId);
-
-		// Delete global cache
+		const genKey = CacheKeys.articleCacheGeneration(userId);
+		const scopesKey = scopedCacheSetKey(userId);
 		const cacheKey = CacheKeys.articleListCache(userId);
 		const metaKey = CacheKeys.articleListCacheMeta(userId);
-		await this.redis.del(
-			cacheKey,
-			metaKey,
-			...(options.updatedArticleIds ?? []).map((id) => CacheKeys.articleDetail(userId, id)),
+		const detailKeys = (options.updatedArticleIds ?? []).map((id) =>
+			CacheKeys.articleDetail(userId, id),
 		);
-		if (options.cleanupScoped === false) return;
+		const cleanupScoped = options.cleanupScoped !== false;
 
-		// Use per-user scope index set when available to avoid O(DBSIZE) full-keyspace SCAN.
-		if (typeof this.redis.smembers === 'function') {
-			const scopesKey = scopedCacheSetKey(userId);
-			const keys = await this.redis.smembers(scopesKey);
-			if (keys.length > 0) {
-				await this.redis.del(scopesKey, ...keys);
+		if (typeof this.redis.evalsha === 'function' && typeof this.redis.eval === 'function') {
+			const keys = [genKey, scopesKey, cacheKey, metaKey, ...detailKeys];
+			const flag = cleanupScoped ? '1' : '0';
+			try {
+				await this.redis.evalsha(INVALIDATE_USER_CACHE_SHA, keys.length, ...keys, flag);
+				return;
+			} catch (err) {
+				if (err instanceof Error && err.message.includes('NOSCRIPT')) {
+					await this.redis.eval(INVALIDATE_USER_CACHE_SCRIPT, keys.length, ...keys, flag);
+					return;
+				}
+				throw err;
 			}
+		}
+
+		await this.incrementGeneration(userId);
+		await this.redis.del(cacheKey, metaKey, ...detailKeys);
+		if (!cleanupScoped) return;
+		if (typeof this.redis.smembers === 'function') {
+			const keys = await this.redis.smembers(scopesKey);
+			if (keys.length > 0) await this.redis.del(scopesKey, ...keys);
 			return;
 		}
-
-		const pattern = `articles:list:${userId}:*`;
-		const keys = await scanKeys(this.redis, pattern);
-		if (keys.length > 0) {
-			await this.redis.del(...keys);
-		}
+		const keys = await scanKeys(this.redis, `articles:list:${userId}:*`);
+		if (keys.length > 0) await this.redis.del(...keys);
 	}
 
 	private async writeScopedCache(

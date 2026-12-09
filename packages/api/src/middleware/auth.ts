@@ -3,7 +3,17 @@ import type { AuthService } from '../services/auth.service.js';
 import type { TokenUtils } from '../utils/tokens.js';
 import { AppError } from './errors.js';
 
-export function createAuthMiddleware(tokenUtils: TokenUtils, authService?: AuthService) {
+export interface PendingSessionRevocationCheck {
+	userId: string;
+	sessionId: string;
+	authService: AuthService;
+}
+
+export function createAuthMiddleware(
+	tokenUtils: TokenUtils,
+	authService?: AuthService,
+	options: { deferRevocationToRateLimit?: boolean } = {},
+) {
 	return async function authMiddleware(c: Context, next: Next) {
 		const header = c.req.header('Authorization');
 		if (!header?.startsWith('Bearer ')) {
@@ -16,8 +26,23 @@ export function createAuthMiddleware(tokenUtils: TokenUtils, authService?: AuthS
 			if (payload.type !== 'access') {
 				throw AppError.unauthorized('Invalid token type');
 			}
-			if (authService && !(await authService.isAccessSessionActive(payload.sub, payload.sid))) {
-				throw AppError.unauthorized('Authentication was lost. Please sign in again.');
+			if (authService) {
+				if (
+					options.deferRevocationToRateLimit &&
+					payload.sid &&
+					typeof authService.isSessionActiveInDb === 'function'
+				) {
+					if (!(await authService.isSessionActiveInDb(payload.sub, payload.sid))) {
+						throw AppError.unauthorized('Authentication was lost. Please sign in again.');
+					}
+					c.set('pendingSessionRevocation', {
+						userId: payload.sub,
+						sessionId: payload.sid,
+						authService,
+					} satisfies PendingSessionRevocationCheck);
+				} else if (!(await authService.isAccessSessionActive(payload.sub, payload.sid))) {
+					throw AppError.unauthorized('Authentication was lost. Please sign in again.');
+				}
 			}
 			c.set('userId', payload.sub);
 			c.set('userRole', payload.role);

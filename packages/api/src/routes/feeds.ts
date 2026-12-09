@@ -30,7 +30,7 @@ export function createFeedRoutes(
 	routes.get('/', async (c) => {
 		await enforceRateLimit(c, rateLimiter, 'feeds-read', RATE_LIMITS.feedsRead);
 		const userId = c.get('userId');
-		const categoryId = new URL(c.req.url).searchParams.get('categoryId');
+		const categoryId = c.req.query('categoryId');
 		const feeds = categoryId
 			? await feedService.getByCategory(userId, categoryId)
 			: await feedService.getAll(userId);
@@ -138,10 +138,9 @@ export function createFeedRoutes(
 	routes.post('/sync', async (c) => {
 		await enforceRateLimit(c, rateLimiter, 'feed-sync-all', RATE_LIMITS.feedSync);
 		const userId = c.get('userId');
-		const searchParams = new URL(c.req.url).searchParams;
 		const scope = {
-			feedId: searchParams.get('feedId') ?? undefined,
-			categoryId: searchParams.get('categoryId') ?? undefined,
+			feedId: c.req.query('feedId'),
+			categoryId: c.req.query('categoryId'),
 		};
 		const result =
 			feedService.usesDurablePipeline() && durableFeedService
@@ -153,7 +152,7 @@ export function createFeedRoutes(
 	routes.get('/sync/status', async (c) => {
 		await enforceRateLimit(c, rateLimiter, 'feeds-read', RATE_LIMITS.feedsRead);
 		const userId = c.get('userId');
-		const requestId = new URL(c.req.url).searchParams.get('requestId');
+		const requestId = c.req.query('requestId') ?? null;
 		const status =
 			feedService.usesDurablePipeline() && durableFeedService
 				? await durableFeedService.getRefreshStatus(userId, requestId)
@@ -188,9 +187,8 @@ export function createFeedRoutes(
 		await enforceRateLimit(c, rateLimiter, 'feeds-read', RATE_LIMITS.feedsRead);
 		const userId = c.get('userId');
 		const feedId = parseUuidParam(c, 'feedId');
-		const params = new URL(c.req.url).searchParams;
-		const limit = Math.min(100, Math.max(1, Number(params.get('limit') ?? 25) || 25));
-		const cursor = params.get('cursor');
+		const limit = Math.min(100, Math.max(1, Number(c.req.query('limit') ?? 25) || 25));
+		const cursor = c.req.query('cursor');
 		const offset = cursor && /^\d+$/.test(cursor) ? Number(cursor) : 0;
 		return c.json({ data: await feedService.getSyncHistory(userId, feedId, limit, offset) });
 	});

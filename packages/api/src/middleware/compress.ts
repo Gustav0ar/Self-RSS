@@ -7,9 +7,9 @@ const COMPRESSIBLE_CONTENT_TYPE =
 
 function compressGzip(data: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
 	if (typeof Bun !== 'undefined' && typeof Bun.gzipSync === 'function') {
-		return Bun.gzipSync(data);
+		return Bun.gzipSync(data, { level: 2 });
 	}
-	const buf = gzipSync(data);
+	const buf = gzipSync(data, { level: 2 });
 	const out = new Uint8Array(buf.byteLength);
 	out.set(buf);
 	return out;

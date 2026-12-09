@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ArticleRepository } from '../repositories/article.repository.js';
 import { encodeArticleCursor } from '../utils/article-cursor.js';
 import type { MetricsService } from './metrics.service.js';
@@ -35,7 +36,36 @@ export interface ArticleListCacheMeta {
 	newArticlesCount: number;
 	scope?: string;
 	generation: number;
+	sorted?: boolean;
 }
+
+export const INVALIDATE_USER_CACHE_SCRIPT = `
+local gen = redis.call("INCR", KEYS[1])
+local scopesKey = KEYS[2]
+local delKeys = {}
+for i = 3, #KEYS do
+	delKeys[#delKeys + 1] = KEYS[i]
+end
+if ARGV[1] == "1" then
+	local scoped = redis.call("SMEMBERS", scopesKey)
+	if #scoped > 0 then
+		delKeys[#delKeys + 1] = scopesKey
+		for i = 1, #scoped do
+			delKeys[#delKeys + 1] = scoped[i]
+		end
+	end
+end
+if #delKeys > 0 then
+	for i = 1, #delKeys, 1000 do
+		local last = math.min(i + 999, #delKeys)
+		redis.call("DEL", unpack(delKeys, i, last))
+	end
+end
+return gen
+`;
+export const INVALIDATE_USER_CACHE_SHA = createHash('sha1')
+	.update(INVALIDATE_USER_CACHE_SCRIPT)
+	.digest('hex');
 
 export type CacheMetrics = Pick<MetricsService, 'recordCacheHit' | 'recordCacheMiss'>;
 

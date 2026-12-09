@@ -1,6 +1,123 @@
 import { and, between, desc, eq, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { appSettings, auditLogs, feeds, syncRuns, userMetricsDaily } from '../db/schema.js';
+import {
+	fromRequiredUnixSeconds,
+	fromUnixSeconds,
+	getFastSqliteClient,
+} from '../db/sqlite-fast.js';
+
+interface RawSyncRunRow {
+	id: string;
+	feedId: string;
+	feedTitle: string;
+	startedAt: number;
+	finishedAt: number | null;
+	status: string;
+	httpStatus: number | null;
+	itemCount: number;
+	errorMessage: string | null;
+}
+
+export interface DailyMetricRow {
+	userId: string;
+	date: string;
+	articlesReadCount: number;
+	feedsSyncedCount: number;
+	searchCount: number;
+	articlesSavedCount: number;
+	offlineRestoresCount: number;
+	articlesCompletedCount: number;
+	feedFailuresCount: number;
+}
+
+const FIND_RECENT_SYNC_RUNS_SQL = `
+	SELECT sr.id AS id, sr.feed_id AS feedId, f.title AS feedTitle,
+		sr.started_at AS startedAt, sr.finished_at AS finishedAt,
+		sr.status AS status, sr.http_status AS httpStatus,
+		sr.item_count AS itemCount, sr.error_message AS errorMessage
+	FROM sync_runs sr
+	INNER JOIN feeds f ON +sr.feed_id = f.id
+	WHERE f.user_id = ?
+	ORDER BY sr.started_at DESC
+	LIMIT ?
+`;
+
+const FIND_FEED_SYNC_RUNS_SQL = `
+	SELECT sr.id AS id, sr.feed_id AS feedId, f.title AS feedTitle,
+		sr.started_at AS startedAt, sr.finished_at AS finishedAt,
+		sr.status AS status, sr.http_status AS httpStatus,
+		sr.item_count AS itemCount, sr.error_message AS errorMessage
+	FROM sync_runs sr
+	INNER JOIN feeds f ON sr.feed_id = f.id
+	WHERE sr.feed_id = ? AND f.user_id = ?
+	ORDER BY sr.started_at DESC, sr.id DESC
+	LIMIT ? OFFSET ?
+`;
+
+const INCREMENT_READ_COUNT_SQL = `
+	INSERT INTO user_metrics_daily (user_id, date, is_active, articles_read_count)
+	VALUES (?, ?, 1, ?)
+	ON CONFLICT(user_id, date) DO UPDATE SET
+		is_active = 1,
+		articles_read_count = articles_read_count + excluded.articles_read_count
+`;
+
+const INCREMENT_SYNC_COUNT_SQL = `
+	INSERT INTO user_metrics_daily (user_id, date, is_active, feeds_synced_count, feed_failures_count)
+	VALUES (?, ?, 0, ?, ?)
+	ON CONFLICT(user_id, date) DO UPDATE SET
+		feeds_synced_count = feeds_synced_count + excluded.feeds_synced_count,
+		feed_failures_count = feed_failures_count + excluded.feed_failures_count
+`;
+
+const INCREMENT_SEARCH_COUNT_SQL = `
+	INSERT INTO user_metrics_daily (user_id, date, is_active, search_count)
+	VALUES (?, ?, 1, 1)
+	ON CONFLICT(user_id, date) DO UPDATE SET
+		is_active = 1,
+		search_count = search_count + 1
+`;
+
+const INCREMENT_PRODUCT_COUNTS_SQL = `
+	INSERT INTO user_metrics_daily (
+		user_id, date, is_active, articles_saved_count,
+		offline_restores_count, articles_completed_count
+	) VALUES (?, ?, 1, ?, ?, ?)
+	ON CONFLICT(user_id, date) DO UPDATE SET
+		is_active = 1,
+		articles_saved_count = articles_saved_count + excluded.articles_saved_count,
+		offline_restores_count = offline_restores_count + excluded.offline_restores_count,
+		articles_completed_count = articles_completed_count + excluded.articles_completed_count
+`;
+
+const GET_DAILY_METRICS_SQL = `
+	SELECT user_id AS userId, date AS date,
+		articles_read_count AS articlesReadCount,
+		feeds_synced_count AS feedsSyncedCount,
+		search_count AS searchCount,
+		articles_saved_count AS articlesSavedCount,
+		offline_restores_count AS offlineRestoresCount,
+		articles_completed_count AS articlesCompletedCount,
+		feed_failures_count AS feedFailuresCount
+	FROM user_metrics_daily
+	WHERE user_id = ? AND date >= date('now', '-' || ? || ' day')
+	ORDER BY date ASC
+`;
+
+function mapSyncRunRow(r: RawSyncRunRow) {
+	return {
+		id: r.id,
+		feedId: r.feedId,
+		feedTitle: r.feedTitle,
+		startedAt: fromRequiredUnixSeconds(r.startedAt),
+		finishedAt: fromUnixSeconds(r.finishedAt),
+		status: r.status,
+		httpStatus: r.httpStatus,
+		itemCount: r.itemCount,
+		errorMessage: r.errorMessage,
+	};
+}
 
 export class AppSettingsRepository {
 	constructor(private db: Database) {}
@@ -46,7 +163,12 @@ export class SyncRunRepository {
 	}
 
 	async findRecentByUser(userId: string, limit: number) {
-		const result = await this.db
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			const rows = sqlite.query(FIND_RECENT_SYNC_RUNS_SQL).all(userId, limit) as RawSyncRunRow[];
+			return rows.map(mapSyncRunRow);
+		}
+		return this.db
 			.select({
 				id: syncRuns.id,
 				feedId: syncRuns.feedId,
@@ -63,11 +185,16 @@ export class SyncRunRepository {
 			.where(eq(feeds.userId, userId))
 			.orderBy(desc(syncRuns.startedAt))
 			.limit(limit);
-
-		return result;
 	}
 
 	async findByFeedForUser(userId: string, feedId: string, limit: number, offset: number) {
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			const rows = sqlite
+				.query(FIND_FEED_SYNC_RUNS_SQL)
+				.all(feedId, userId, limit + 1, offset) as RawSyncRunRow[];
+			return rows.map(mapSyncRunRow);
+		}
 		return this.db
 			.select({
 				id: syncRuns.id,
@@ -93,7 +220,12 @@ export class MetricsRepository {
 	constructor(private db: Database) {}
 
 	async incrementReadCount(userId: string, amount = 1) {
-		const today = new Date().toISOString().split('T')[0]!;
+		const today = new Date().toISOString().slice(0, 10);
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			sqlite.query(INCREMENT_READ_COUNT_SQL).run(userId, today, amount);
+			return;
+		}
 		await this.db
 			.insert(userMetricsDaily)
 			.values({ userId, date: today, articlesReadCount: amount })
@@ -107,15 +239,22 @@ export class MetricsRepository {
 	}
 
 	async incrementSyncCount(userId: string, status: 'success' | 'failed') {
-		const today = new Date().toISOString().split('T')[0]!;
+		const today = new Date().toISOString().slice(0, 10);
+		const synced = status === 'success' ? 1 : 0;
+		const failed = status === 'failed' ? 1 : 0;
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			sqlite.query(INCREMENT_SYNC_COUNT_SQL).run(userId, today, synced, failed);
+			return;
+		}
 		await this.db
 			.insert(userMetricsDaily)
 			.values({
 				userId,
 				date: today,
 				isActive: false,
-				feedsSyncedCount: Number(status === 'success'),
-				feedFailuresCount: Number(status === 'failed'),
+				feedsSyncedCount: synced,
+				feedFailuresCount: failed,
 			})
 			.onConflictDoUpdate({
 				target: [userMetricsDaily.userId, userMetricsDaily.date],
@@ -127,7 +266,12 @@ export class MetricsRepository {
 	}
 
 	async incrementSearchCount(userId: string) {
-		const today = new Date().toISOString().split('T')[0]!;
+		const today = new Date().toISOString().slice(0, 10);
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			sqlite.query(INCREMENT_SEARCH_COUNT_SQL).run(userId, today);
+			return;
+		}
 		await this.db
 			.insert(userMetricsDaily)
 			.values({ userId, date: today, searchCount: 1 })
@@ -147,11 +291,18 @@ export class MetricsRepository {
 			offlineRestores?: number;
 			articlesCompleted?: number;
 		},
-		date = new Date().toISOString().split('T')[0]!,
+		date = new Date().toISOString().slice(0, 10),
 	) {
 		const articlesSaved = counts.articlesSaved ?? 0;
 		const offlineRestores = counts.offlineRestores ?? 0;
 		const articlesCompleted = counts.articlesCompleted ?? 0;
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			sqlite
+				.query(INCREMENT_PRODUCT_COUNTS_SQL)
+				.run(userId, date, articlesSaved, offlineRestores, articlesCompleted);
+			return;
+		}
 		await this.db
 			.insert(userMetricsDaily)
 			.values({
@@ -173,6 +324,10 @@ export class MetricsRepository {
 	}
 
 	async getDailyMetrics(userId: string, days: number) {
+		const sqlite = getFastSqliteClient(this.db);
+		if (sqlite) {
+			return sqlite.query(GET_DAILY_METRICS_SQL).all(userId, days) as DailyMetricRow[];
+		}
 		return this.db.query.userMetricsDaily.findMany({
 			columns: { isActive: false },
 			where: and(

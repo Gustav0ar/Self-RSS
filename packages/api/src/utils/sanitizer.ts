@@ -1,22 +1,25 @@
-import { promoteLinkedArticleImage } from '@self-feed/shared';
-import DOMPurify from 'dompurify';
 import { JSDOM, VirtualConsole } from 'jsdom';
-import { normalizeBaseCandidates, resolvePublisherUrlsOnElement } from './publisher-url.js';
 import {
-	ARTICLE_CHROME_SELECTORS,
-	KNOWN_EMBED_HOSTS,
-	NAMED_HTML_ENTITIES,
-} from './sanitizer-policy.js';
+	type ExtractedHtmlMedia,
+	getProviderFromUrl,
+	normalizeMediaUrlCandidate,
+	parseDimension,
+	sanitizeAndExtractFeedHtml as sanitizeAndExtractFeedHtmlCore,
+	sanitizeHtmlFast,
+	toEmbedUrl,
+	VIDEO_LOADER_PLACEHOLDER_PATH,
+} from './html-sanitizer.js';
+import { normalizeBaseCandidates } from './publisher-url.js';
+import { ARTICLE_CHROME_SELECTORS, NAMED_HTML_ENTITIES } from './sanitizer-policy.js';
 
-const virtualConsole = new VirtualConsole();
-const window = new JSDOM('', { virtualConsole }).window;
-const purify = DOMPurify(window);
-let activeUrlResolveBases: string[] | null = null;
-purify.addHook('afterSanitizeAttributes', (node) => {
-	if (activeUrlResolveBases && node.nodeType === 1) {
-		resolvePublisherUrlsOnElement(node as Element, activeUrlResolveBases);
+let lazyJsdomDocument: Document | null = null;
+function getJsdomDocument(): Document {
+	if (!lazyJsdomDocument) {
+		const virtualConsole = new VirtualConsole();
+		lazyJsdomDocument = new JSDOM('', { virtualConsole }).window.document;
 	}
-});
+	return lazyJsdomDocument;
+}
 
 const MEDIA_EXTRACTION_CANDIDATE_REGEX = /<(?:img|iframe|video|source|a)\b/i;
 const AUDIO_TAG_REGEX = /<audio\b[^>]*>/gi;
@@ -24,7 +27,6 @@ const LAZY_EMBED_TAG_REGEX =
 	/<[^>]+(?:rll-youtube-player|rll-vimeo-player|rll-video-player|data-(?:video-url|embed-url)\s*=)[^>]*>/gi;
 const LAZY_EMBED_CLASS_REGEX = /\b(?:rll-youtube-player|rll-vimeo-player|rll-video-player)\b/i;
 const LAZY_EMBED_SOURCE_ATTRS = ['data-src', 'data-video-url', 'data-embed-url'];
-const VIDEO_LOADER_PLACEHOLDER_PATH = 'load-video-on-click/assets/img/ajax-loader.gif';
 const VIDEO_LOADER_PLACEHOLDER_TAG_REGEX = new RegExp(
 	`<img[^>]+${VIDEO_LOADER_PLACEHOLDER_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^>]*>`,
 	'gi',
@@ -38,146 +40,15 @@ const HTML_ENTITY_REGEX = /&(#\d+|#x[\da-f]+|[a-z][a-z0-9]+);/gi;
 const IMG_TAG_REGEX = /<img\b[^>]*>/gi;
 const HERO_IMAGE_ATTRS = ['src', 'data-src', 'data-lazy-src', 'data-original', 'data-original-src'];
 const HERO_IMAGE_SRCSET_ATTRS = ['srcset', 'data-srcset', 'data-lazy-srcset'];
-
 const TWITTER_STATUS_URL_REGEX =
 	/https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/[^\s"']+\/status\/(\d+)/i;
 
-purify.addHook('uponSanitizeElement', (node, data) => {
-	if (data.tagName === 'iframe') {
-		const element = node as Element;
-		const src = element.getAttribute('src') ?? '';
-		try {
-			const url = new URL(src, 'https://placeholder.invalid');
-			if (!['https:', 'http:'].includes(url.protocol) || !toEmbedUrl(src)) {
-				element.remove();
-				return;
-			}
-			applyEmbedPresentationAttributes(element, src);
-			element.setAttribute('loading', 'lazy');
-			element.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-		} catch {
-			element.remove();
-		}
-	}
-
-	if (data.tagName === 'video' || data.tagName === 'audio' || data.tagName === 'source') {
-		const element = node as Element;
-		const src = element.getAttribute('src') ?? '';
-		if (src) {
-			try {
-				const url = new URL(src, 'https://placeholder.invalid');
-				if (!['https:', 'http:'].includes(url.protocol)) {
-					element.remove();
-				}
-			} catch {
-				element.remove();
-			}
-		}
-	}
-});
-
-purify.addHook('afterSanitizeAttributes', (node) => {
-	if (node.tagName === 'IMG') {
-		promoteLinkedArticleImage(node);
-	}
-});
-
-// Freeze the config object so DOMPurify caches its parsed tag/attribute maps
-// across calls instead of rebuilding them on every sanitized article.
-const SANITIZE_OPTIONS = Object.freeze({
-	ALLOWED_TAGS: [
-		'h1',
-		'h2',
-		'h3',
-		'h4',
-		'h5',
-		'h6',
-		'p',
-		'br',
-		'hr',
-		'ul',
-		'ol',
-		'li',
-		'blockquote',
-		'pre',
-		'code',
-		'a',
-		'strong',
-		'em',
-		'b',
-		'i',
-		'u',
-		's',
-		'del',
-		'ins',
-		'mark',
-		'img',
-		'figure',
-		'figcaption',
-		'picture',
-		'source',
-		'video',
-		'audio',
-		'table',
-		'thead',
-		'tbody',
-		'tr',
-		'th',
-		'td',
-		'div',
-		'span',
-		'section',
-		'article',
-		'iframe',
-		'sub',
-		'sup',
-		'small',
-		'abbr',
-		'details',
-		'summary',
-	],
-	ALLOWED_ATTR: [
-		'href',
-		'src',
-		'alt',
-		'title',
-		'width',
-		'height',
-		'class',
-		'id',
-		'target',
-		'rel',
-		'loading',
-		'decoding',
-		'srcset',
-		'sizes',
-		'type',
-		'media',
-		'controls',
-		'preload',
-		'poster',
-		'frameborder',
-		'allowfullscreen',
-		'allow',
-		'open',
-		'scrolling',
-		'style',
-	],
-	FORBID_TAGS: [
-		'script',
-		'style',
-		'form',
-		'input',
-		'textarea',
-		'button',
-		'select',
-		'object',
-		'embed',
-		'applet',
-	],
-	FORBID_ATTR: ['onerror', 'onclick', 'onload', 'onmouseover', 'onfocus', 'onblur'],
-	ADD_ATTR: ['target'],
-});
+const TAG_ATTRIBUTE_REGEX_CACHE = new Map<string, RegExp>();
+const IFRAME_SRC_REGEX = /<iframe[^>]+src=["']([^"']+)["'][^>]*>/gi;
+const VIDEO_SRC_REGEX = /<(video|source)[^>]+src=["']([^"']+)["'][^>]*>/gi;
+const ANCHOR_HREF_REGEX = /<a[^>]+href=["']([^"']+)["'][^>]*>/gi;
+const WIDTH_ATTR_REGEX = /width=["']?(\d+)/i;
+const HEIGHT_ATTR_REGEX = /height=["']?(\d+)/i;
 
 function normalizeHtmlInput(value: unknown, seen = new Set<unknown>()): string {
 	if (typeof value === 'string') {
@@ -216,31 +87,26 @@ function normalizeHtmlInput(value: unknown, seen = new Set<unknown>()): string {
 	return '';
 }
 
-const TAG_ATTRIBUTE_REGEX_CACHE = new Map<string, RegExp>();
-const IFRAME_SRC_REGEX = /<iframe[^>]+src=["']([^"']+)["'][^>]*>/gi;
-const VIDEO_SRC_REGEX = /<(video|source)[^>]+src=["']([^"']+)["'][^>]*>/gi;
-const ANCHOR_HREF_REGEX = /<a[^>]+href=["']([^"']+)["'][^>]*>/gi;
-const WIDTH_ATTR_REGEX = /width=["']?(\d+)/i;
-const HEIGHT_ATTR_REGEX = /height=["']?(\d+)/i;
-
-purify.setConfig(SANITIZE_OPTIONS);
-
 export function sanitizeHtml(dirty: unknown): string {
 	const normalizedHtml = normalizeHtmlInput(dirty);
 	if (!normalizedHtml.includes('<')) return normalizedHtml;
-	return purify.sanitize(normalizedHtml);
+	return sanitizeHtmlFast(normalizedHtml);
 }
 
-/** Sanitizes HTML and resolves relative publisher URLs in a single DOMPurify JSDOM pass. */
+/** Sanitizes HTML and resolves relative publisher URLs in a single WHATWG parse5 pass. */
 export function sanitizeAndResolveHtml(dirty: unknown, ...baseCandidates: unknown[]): string {
 	const normalizedHtml = normalizeHtmlInput(dirty);
 	if (!normalizedHtml.includes('<')) return normalizedHtml;
-	activeUrlResolveBases = normalizeBaseCandidates(baseCandidates);
-	try {
-		return purify.sanitize(normalizedHtml);
-	} finally {
-		activeUrlResolveBases = null;
-	}
+	return sanitizeHtmlFast(normalizedHtml, normalizeBaseCandidates(baseCandidates));
+}
+
+/** Sanitizes HTML, resolves relative publisher URLs, extracts text, and collects media in one pass. */
+export function sanitizeAndExtractFeedHtml(
+	dirty: unknown,
+	bases: readonly string[],
+): { html: string; text: string; media: ExtractedHtmlMedia[] } {
+	const normalizedHtml = normalizeHtmlInput(dirty);
+	return sanitizeAndExtractFeedHtmlCore(normalizedHtml, bases);
 }
 
 export function hasRichMedia(html: unknown): boolean {
@@ -312,38 +178,11 @@ function getTagAttribute(tag: string, attribute: string): string | null {
 	return value ? decodeHtmlEntities(value).trim() : null;
 }
 
-function normalizeMediaUrlCandidate(value: string | null): string | null {
-	if (!value) return null;
-	const candidate = value.trim();
-	if (!candidate || candidate.includes(VIDEO_LOADER_PLACEHOLDER_PATH)) {
-		return null;
-	}
-	if (/^data:/i.test(candidate)) {
-		return null;
-	}
-	try {
-		const parsed = new URL(candidate, 'https://placeholder.invalid');
-		if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-			return candidate.startsWith('//') ? parsed.toString() : candidate;
-		}
-	} catch {
-		// Fall through to relative URL handling below.
-	}
-	if (/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
-		return null;
-	}
-	return candidate;
-}
-
-function normalizeHeroImageCandidate(value: string | null): string | null {
-	return normalizeMediaUrlCandidate(value);
-}
-
 function firstHeroImageFromSrcset(srcset: string | null): string | null {
 	if (!srcset) return null;
 	for (const entry of srcset.split(',')) {
 		const candidate = entry.trim().split(/\s+/)[0] ?? null;
-		const normalized = normalizeHeroImageCandidate(candidate);
+		const normalized = normalizeMediaUrlCandidate(candidate);
 		if (normalized) return normalized;
 	}
 	return null;
@@ -376,7 +215,7 @@ export function extractHeroImage(html: unknown): string | null {
 	for (const match of normalizedHtml.matchAll(IMG_TAG_REGEX)) {
 		const tag = match[0]!;
 		for (const attribute of HERO_IMAGE_ATTRS) {
-			const candidate = normalizeHeroImageCandidate(getTagAttribute(tag, attribute));
+			const candidate = normalizeMediaUrlCandidate(getTagAttribute(tag, attribute));
 			if (candidate) return candidate;
 		}
 		for (const attribute of HERO_IMAGE_SRCSET_ATTRS) {
@@ -395,126 +234,6 @@ function promoteLazyAttribute(element: Element, attribute: 'src' | 'srcset' | 'p
 	if (lazyValue) {
 		element.setAttribute(attribute, lazyValue);
 	}
-}
-
-function getProviderFromUrl(url: string): string {
-	try {
-		const hostname = new URL(url, 'https://placeholder.invalid').hostname
-			.toLowerCase()
-			.replace(/\.$/, '');
-		if (KNOWN_EMBED_HOSTS.has(hostname)) {
-			if (hostname.includes('youtube') || hostname === 'youtu.be') return 'youtube';
-			if (hostname.includes('vimeo')) return 'vimeo';
-			if (hostname.includes('streamable')) return 'streamable';
-			if (hostname.includes('videopress') || hostname.includes('wordpress')) return 'videopress';
-			if (hostname.includes('twitter') || hostname.endsWith('x.com')) return 'x';
-		}
-		return hostname.replace(/^www\./, '') || 'embed';
-	} catch {
-		return 'embed';
-	}
-}
-
-function toEmbedUrl(url: string): { provider: string; embedUrl: string } | null {
-	const parsed = parseHttpUrl(url);
-	if (!parsed) {
-		return null;
-	}
-
-	const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
-	const segments = parsed.pathname.split('/').filter(Boolean);
-
-	if (
-		[
-			'youtube.com',
-			'www.youtube.com',
-			'm.youtube.com',
-			'youtube-nocookie.com',
-			'www.youtube-nocookie.com',
-		].includes(hostname)
-	) {
-		const id =
-			segments[0] === 'watch'
-				? parsed.searchParams.get('v')
-				: segments[0] === 'embed' || segments[0] === 'shorts'
-					? segments[1]
-					: null;
-		if (isProviderId(id, /^[a-zA-Z0-9_-]+$/)) {
-			const embedHost = hostname.includes('youtube-nocookie')
-				? 'www.youtube-nocookie.com'
-				: 'www.youtube.com';
-			return { provider: 'youtube', embedUrl: `https://${embedHost}/embed/${id}` };
-		}
-	}
-
-	if (hostname === 'youtu.be') {
-		const id = segments[0] ?? null;
-		if (isProviderId(id, /^[a-zA-Z0-9_-]+$/)) {
-			return { provider: 'youtube', embedUrl: `https://www.youtube.com/embed/${id}` };
-		}
-	}
-
-	if (hostname === 'player.vimeo.com' && segments[0] === 'video') {
-		const id = segments[1] ?? null;
-		if (isProviderId(id, /^\d+$/)) {
-			return { provider: 'vimeo', embedUrl: `https://player.vimeo.com/video/${id}` };
-		}
-	}
-
-	if (['vimeo.com', 'www.vimeo.com'].includes(hostname)) {
-		const id = segments[0] ?? null;
-		if (isProviderId(id, /^\d+$/)) {
-			return { provider: 'vimeo', embedUrl: `https://player.vimeo.com/video/${id}` };
-		}
-	}
-
-	if (['streamable.com', 'www.streamable.com'].includes(hostname)) {
-		const id = segments[0] === 'e' ? segments[1] : segments[0];
-		if (isProviderId(id, /^[a-zA-Z0-9]+$/)) {
-			return { provider: 'streamable', embedUrl: `https://streamable.com/e/${id}` };
-		}
-	}
-
-	if (['videopress.com', 'www.videopress.com', 'video.wordpress.com'].includes(hostname)) {
-		const id = segments[0] === 'embed' || segments[0] === 'v' ? segments[1] : null;
-		if (isProviderId(id, /^[a-zA-Z0-9]+$/)) {
-			return { provider: 'videopress', embedUrl: `https://videopress.com/embed/${id}` };
-		}
-	}
-
-	if (
-		['videos.files.wordpress.com', 'videos.wordpress.com'].includes(hostname) &&
-		segments.length > 0
-	) {
-		return { provider: 'videopress', embedUrl: parsed.toString() };
-	}
-
-	if (hostname === 'platform.twitter.com' && parsed.pathname === '/embed/Tweet.html') {
-		const id = parsed.searchParams.get('id');
-		if (isProviderId(id, /^\d+$/)) {
-			return { provider: 'x', embedUrl: `https://platform.twitter.com/embed/Tweet.html?id=${id}` };
-		}
-	}
-	return null;
-}
-
-function parseHttpUrl(rawUrl: string): URL | null {
-	try {
-		const parsed = new URL(rawUrl.trim(), 'https://placeholder.invalid');
-		if (parsed.hostname === 'placeholder.invalid') {
-			return null;
-		}
-		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-			return null;
-		}
-		return parsed;
-	} catch {
-		return null;
-	}
-}
-
-function isProviderId(value: string | null | undefined, pattern: RegExp): value is string {
-	return Boolean(value && value.length <= 128 && pattern.test(value));
 }
 
 function extractEmbedUrlFromInlineScript(scriptContent: string): string | null {
@@ -549,14 +268,6 @@ function applyEmbedPresentationAttributes(element: Element, source: string) {
 	}
 }
 
-function parseDimension(value: string | null | undefined): number | null {
-	if (!value) return null;
-	const match = value.match(/\d+(?:\.\d+)?/);
-	if (!match) return null;
-	const parsed = Number.parseFloat(match[0]);
-	return Number.isFinite(parsed) ? Math.round(parsed) : null;
-}
-
 function createEmbeddedIframe(
 	root: Element,
 	source: string,
@@ -569,11 +280,13 @@ function createEmbeddedIframe(
 	iframe.setAttribute('title', title);
 	iframe.setAttribute('frameborder', '0');
 	iframe.setAttribute('allowfullscreen', 'allowfullscreen');
-	if (parseDimension(width)) {
-		iframe.setAttribute('width', String(parseDimension(width)));
+	const parsedWidth = parseDimension(width);
+	if (parsedWidth) {
+		iframe.setAttribute('width', String(parsedWidth));
 	}
-	if (parseDimension(height)) {
-		iframe.setAttribute('height', String(parseDimension(height)));
+	const parsedHeight = parseDimension(height);
+	if (parsedHeight) {
+		iframe.setAttribute('height', String(parsedHeight));
 	}
 	applyEmbedPresentationAttributes(iframe, source);
 	return iframe;
@@ -686,9 +399,8 @@ function normalizeLazyMedia(root: Element) {
 export function extractArticleContentFromPage(pageHtml: unknown): string | null {
 	const normalizedHtml = normalizeHtmlInput(pageHtml);
 	if (!normalizedHtml.trim()) return null;
-	// Use the module's shared parsing window. A fresh JSDOM per article retains a
-	// substantial native allocator footprint across a busy enrichment queue.
-	const template = window.document.createElement('template');
+	// Use the lazily created shared parsing document so hot feed sync never allocates JSDOM.
+	const template = getJsdomDocument().createElement('template');
 	template.innerHTML = normalizedHtml;
 	try {
 		const content = template.content.querySelector(
@@ -728,18 +440,9 @@ export function extractMediaFromHtml(html: unknown) {
 	if (!normalizedHtml.trim() || !MEDIA_EXTRACTION_CANDIDATE_REGEX.test(normalizedHtml)) {
 		return [];
 	}
-	const media: {
-		type: string;
-		provider: string;
-		url: string;
-		embedUrl: string | null;
-		width: number | null;
-		height: number | null;
-		position: number;
-	}[] = [];
+	const media: ExtractedHtmlMedia[] = [];
 	let position = 0;
 
-	// Extract images
 	for (const imgMatch of normalizedHtml.matchAll(IMG_TAG_REGEX)) {
 		const tag = imgMatch[0]!;
 		const src = normalizeMediaUrlCandidate(getTagAttribute(tag, 'src'));
