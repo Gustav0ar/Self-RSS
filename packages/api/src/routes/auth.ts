@@ -127,7 +127,9 @@ export function createAuthRoutes(
 		// Only a successful refresh should replace the browser's current cookie.
 		const result = await authService.refresh(refreshToken, getSessionMetadata(c));
 		setCookie(c, COOKIE_NAME, result.tokens.refreshToken, getCookieOptions());
-		return c.json({ data: { tokens: { accessToken: result.tokens.accessToken } } });
+		return c.json({
+			data: { user: result.user, tokens: { accessToken: result.tokens.accessToken } },
+		});
 	});
 
 	auth.get('/me', authMiddleware, async (c) => {

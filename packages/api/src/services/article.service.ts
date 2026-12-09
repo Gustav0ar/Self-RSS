@@ -357,8 +357,7 @@ export class ArticleService {
 
 		if (mutation.changed) {
 			await this.settlePostCommit('article read state', [
-				this.invalidateUnreadCache(userId, [article.feedId]),
-				this.invalidateArticleDetailCache(userId, articleId),
+				this.invalidateReadStateCaches(userId, article.feedId, articleId),
 				mutation.state ? this.metricsRepo.incrementReadCount(userId, 1) : Promise.resolve(),
 				this.realtimeService?.publishReadStateEvent(userId, {
 					type: 'article.read_state_changed',
@@ -584,6 +583,18 @@ export class ArticleService {
 		if (!category) {
 			throw AppError.notFound('Category not found');
 		}
+	}
+
+	private async invalidateReadStateCaches(
+		userId: string,
+		feedId: string,
+		articleId: string,
+	): Promise<void> {
+		await this.redis.del(
+			CacheKeys.unreadCount(userId),
+			CacheKeys.unreadCountByFeed(userId, feedId),
+			CacheKeys.articleDetail(userId, articleId),
+		);
 	}
 
 	private async invalidateUnreadCache(userId: string, feedIds: string[] = []) {

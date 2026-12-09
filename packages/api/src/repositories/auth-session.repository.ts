@@ -1,6 +1,17 @@
+import type { Database as BunDatabase } from 'bun:sqlite';
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, or } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { authSessions, users } from '../db/schema.js';
+
+const ACTIVE_OWNER_BY_ID_SQL = `
+	SELECT id, user_id AS userId
+	FROM auth_sessions
+	WHERE id = ?
+	  AND revoked_at IS NULL
+	  AND expires_at > ?
+	  AND last_seen_at > ?
+	LIMIT 1
+`;
 
 export interface AuthSessionCreateInput {
 	id: string;
@@ -99,6 +110,17 @@ export class AuthSessionRepository {
 
 	/** Lightweight ownership projection for per-request access token validation. */
 	async findActiveOwnerById(id: string) {
+		const sqlite = (this.db as { $client?: BunDatabase }).$client;
+		if (sqlite && typeof sqlite.query === 'function') {
+			const nowMs = Date.now();
+			const nowSec = Math.floor(nowMs / 1000);
+			const idleCutoffSec = Math.floor((nowMs - this.policy.idleTtlMs) / 1000);
+			const row = sqlite.query(ACTIVE_OWNER_BY_ID_SQL).get(id, nowSec, idleCutoffSec) as {
+				id: string;
+				userId: string;
+			} | null;
+			return row ?? undefined;
+		}
 		const [row] = await this.db
 			.select({ id: authSessions.id, userId: authSessions.userId })
 			.from(authSessions)

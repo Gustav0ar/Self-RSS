@@ -82,7 +82,9 @@ purify.addHook('afterSanitizeAttributes', (node) => {
 	}
 });
 
-const SANITIZE_OPTIONS = {
+// Freeze the config object so DOMPurify caches its parsed tag/attribute maps
+// across calls instead of rebuilding them on every sanitized article.
+const SANITIZE_OPTIONS = Object.freeze({
 	ALLOWED_TAGS: [
 		'h1',
 		'h2',
@@ -175,7 +177,7 @@ const SANITIZE_OPTIONS = {
 	],
 	FORBID_ATTR: ['onerror', 'onclick', 'onload', 'onmouseover', 'onfocus', 'onblur'],
 	ADD_ATTR: ['target'],
-};
+});
 
 function normalizeHtmlInput(value: unknown, seen = new Set<unknown>()): string {
 	if (typeof value === 'string') {
@@ -221,10 +223,12 @@ const ANCHOR_HREF_REGEX = /<a[^>]+href=["']([^"']+)["'][^>]*>/gi;
 const WIDTH_ATTR_REGEX = /width=["']?(\d+)/i;
 const HEIGHT_ATTR_REGEX = /height=["']?(\d+)/i;
 
+purify.setConfig(SANITIZE_OPTIONS);
+
 export function sanitizeHtml(dirty: unknown): string {
 	const normalizedHtml = normalizeHtmlInput(dirty);
 	if (!normalizedHtml.includes('<')) return normalizedHtml;
-	return purify.sanitize(normalizedHtml, SANITIZE_OPTIONS);
+	return purify.sanitize(normalizedHtml);
 }
 
 /** Sanitizes HTML and resolves relative publisher URLs in a single DOMPurify JSDOM pass. */
@@ -233,7 +237,7 @@ export function sanitizeAndResolveHtml(dirty: unknown, ...baseCandidates: unknow
 	if (!normalizedHtml.includes('<')) return normalizedHtml;
 	activeUrlResolveBases = normalizeBaseCandidates(baseCandidates);
 	try {
-		return purify.sanitize(normalizedHtml, SANITIZE_OPTIONS);
+		return purify.sanitize(normalizedHtml);
 	} finally {
 		activeUrlResolveBases = null;
 	}

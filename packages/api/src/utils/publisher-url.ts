@@ -4,7 +4,7 @@ const virtualConsole = new VirtualConsole();
 const publisherDom = new JSDOM('', { virtualConsole });
 const publisherDocument = publisherDom.window.document;
 
-const URL_ATTRIBUTES = [
+const URL_ATTRIBUTE_SET = new Set<string>([
 	'href',
 	'src',
 	'poster',
@@ -14,9 +14,9 @@ const URL_ATTRIBUTES = [
 	'data-original-src',
 	'data-video-url',
 	'data-embed-url',
-] as const;
+]);
 
-const SRCSET_ATTRIBUTES = ['srcset', 'data-srcset', 'data-lazy-srcset'] as const;
+const SRCSET_ATTRIBUTE_SET = new Set<string>(['srcset', 'data-srcset', 'data-lazy-srcset']);
 const WHITESPACE_SPLIT = /\s+/;
 
 export function normalizeBaseCandidates(baseCandidates: readonly unknown[]): string[] {
@@ -30,15 +30,12 @@ export function normalizeBaseCandidates(baseCandidates: readonly unknown[]): str
 	return bases;
 }
 
-export function resolvePublisherUrl(
-	rawValue: unknown,
-	...baseCandidates: unknown[]
-): string | null {
+function resolvePublisherUrlWithBases(rawValue: unknown, bases: readonly string[]): string | null {
 	if (typeof rawValue !== 'string') return null;
 	const raw = rawValue.trim();
 	if (!raw) return null;
 
-	// Fast-path already absolute http/https URLs without allocating a bases array.
+	// Fast-path already absolute http/https URLs without touching base candidates.
 	if (raw.startsWith('http://') || raw.startsWith('https://')) {
 		try {
 			const parsed = new URL(raw);
@@ -48,7 +45,6 @@ export function resolvePublisherUrl(
 		}
 	}
 
-	const bases = normalizeBaseCandidates(baseCandidates);
 	for (let i = -1; i < bases.length; i += 1) {
 		try {
 			const parsed = i === -1 ? new URL(raw) : new URL(raw, bases[i]);
@@ -60,33 +56,66 @@ export function resolvePublisherUrl(
 	return null;
 }
 
+export function resolvePublisherUrl(
+	rawValue: unknown,
+	...baseCandidates: unknown[]
+): string | null {
+	if (typeof rawValue !== 'string') return null;
+	const raw = rawValue.trim();
+	if (!raw) return null;
+
+	if (raw.startsWith('http://') || raw.startsWith('https://')) {
+		try {
+			const parsed = new URL(raw);
+			if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.toString();
+		} catch {
+			// Fall through to base resolution.
+		}
+	}
+
+	return resolvePublisherUrlWithBases(raw, normalizeBaseCandidates(baseCandidates));
+}
+
 /** Resolves relative publisher URLs on a single DOM element in place. */
 export function resolvePublisherUrlsOnElement(element: Element, bases: readonly string[]): void {
 	if (!element.hasAttributes()) return;
-	for (const attribute of URL_ATTRIBUTES) {
-		const raw = element.getAttribute(attribute);
-		if (raw == null) continue;
-		const resolved = resolvePublisherUrl(raw, ...bases);
-		if (resolved) {
-			if (resolved !== raw) element.setAttribute(attribute, resolved);
-		} else {
-			element.removeAttribute(attribute);
+	// Snapshot names before mutating attributes so removals never skip entries.
+	const attrs = element.attributes;
+	let toRemove: string[] | null = null;
+	for (let i = 0; i < attrs.length; i += 1) {
+		const attr = attrs[i]!;
+		const name = attr.name;
+		if (URL_ATTRIBUTE_SET.has(name)) {
+			const raw = attr.value;
+			const resolved = resolvePublisherUrlWithBases(raw, bases);
+			if (resolved) {
+				if (resolved !== raw) attr.value = resolved;
+			} else {
+				if (!toRemove) toRemove = [];
+				toRemove.push(name);
+			}
+		} else if (SRCSET_ATTRIBUTE_SET.has(name)) {
+			const value = attr.value;
+			if (!value) continue;
+			const resolved = value
+				.split(',')
+				.map((entry) => {
+					const [url, ...descriptor] = entry.trim().split(WHITESPACE_SPLIT);
+					const absolute = resolvePublisherUrlWithBases(url, bases);
+					return absolute ? [absolute, ...descriptor].join(' ') : null;
+				})
+				.filter((entry): entry is string => entry != null)
+				.join(', ');
+			if (resolved) {
+				attr.value = resolved;
+			} else {
+				if (!toRemove) toRemove = [];
+				toRemove.push(name);
+			}
 		}
 	}
-	for (const attribute of SRCSET_ATTRIBUTES) {
-		const value = element.getAttribute(attribute);
-		if (!value) continue;
-		const resolved = value
-			.split(',')
-			.map((entry) => {
-				const [url, ...descriptor] = entry.trim().split(WHITESPACE_SPLIT);
-				const absolute = resolvePublisherUrl(url, ...bases);
-				return absolute ? [absolute, ...descriptor].join(' ') : null;
-			})
-			.filter((entry): entry is string => entry != null)
-			.join(', ');
-		if (resolved) element.setAttribute(attribute, resolved);
-		else element.removeAttribute(attribute);
+	if (toRemove) {
+		for (const name of toRemove) element.removeAttribute(name);
 	}
 }
 

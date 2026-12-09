@@ -463,8 +463,11 @@ describe('ArticleService', () => {
 			{},
 		);
 		expect(metricsRepo.incrementReadCount).toHaveBeenCalledWith('user-1', 1);
-		expect(redis.del).toHaveBeenCalledWith('unread:user-1', 'unread:user-1:feed:feed-1');
-		expect(redis.del).toHaveBeenCalledWith('articles:detail:user-1:article-1');
+		expect(redis.del).toHaveBeenCalledWith(
+			'unread:user-1',
+			'unread:user-1:feed:feed-1',
+			'articles:detail:user-1:article-1',
+		);
 		expect(articleCache.invalidateCache).not.toHaveBeenCalled();
 		expect(realtime.publishReadStateEvent).toHaveBeenCalledWith(
 			'user-1',
@@ -639,7 +642,11 @@ describe('ArticleService', () => {
 			{},
 		);
 		expect(metricsRepo.incrementReadCount).not.toHaveBeenCalled();
-		expect(redis.del).toHaveBeenCalledWith('unread:user-1', 'unread:user-1:feed:feed-1');
+		expect(redis.del).toHaveBeenCalledWith(
+			'unread:user-1',
+			'unread:user-1:feed:feed-1',
+			'articles:detail:user-1:article-1',
+		);
 		expect(realtime.publishReadStateEvent).toHaveBeenCalledWith(
 			'user-1',
 			expect.objectContaining({

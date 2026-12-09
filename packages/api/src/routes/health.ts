@@ -43,9 +43,10 @@ export function createHealthRoutes(db?: Database, redis?: Redis, options: Health
 				| { status: 'unavailable' };
 		};
 
-		const timeoutPromise = new Promise<'timeout'>((resolve) =>
-			setTimeout(() => resolve('timeout'), 5000),
-		);
+		let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+		const timeoutPromise = new Promise<'timeout'>((resolve) => {
+			timeoutHandle = setTimeout(() => resolve('timeout'), 5000);
+		});
 
 		const dbCheck = Promise.race([
 			Promise.resolve(db.all(sql`select 1`))
@@ -60,16 +61,31 @@ export function createHealthRoutes(db?: Database, redis?: Redis, options: Health
 				.catch(() => 'error' as const),
 			timeoutPromise,
 		]);
-
-		const [dbResult, redisResult] = await Promise.all([dbCheck, redisCheck]);
-		const results = { database: dbResult, redis: redisResult };
-		const workerHeartbeat = await readWorkerHeartbeat(redis);
-		const ingestion = options.ingestionRepository
-			? await options.ingestionRepository
+		const heartbeatPromise = readWorkerHeartbeat(redis).catch(() => ({
+			status: 'stale' as const,
+		}));
+		const ingestionPromise = options.ingestionRepository
+			? options.ingestionRepository
 					.getOperationalSnapshot()
 					.then((snapshot) => ({ status: 'informational' as const, ...snapshot }))
 					.catch(() => ({ status: 'unavailable' as const }))
-			: { status: 'unavailable' as const };
+			: Promise.resolve({ status: 'unavailable' as const });
+
+		let dbResult: 'ok' | 'timeout' | 'error';
+		let redisResult: 'ok' | 'timeout' | 'error';
+		let workerHeartbeat: Awaited<ReturnType<typeof readWorkerHeartbeat>>;
+		let ingestion: HealthResult['ingestion'];
+		try {
+			[dbResult, redisResult, workerHeartbeat, ingestion] = await Promise.all([
+				dbCheck,
+				redisCheck,
+				heartbeatPromise,
+				ingestionPromise,
+			]);
+		} finally {
+			if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+		}
+		const results = { database: dbResult, redis: redisResult };
 
 		const dbOk = results.database === 'ok';
 		const redisOk = results.redis === 'ok';

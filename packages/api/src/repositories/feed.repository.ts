@@ -6,10 +6,7 @@ export class FeedRepository {
 	constructor(private db: Database) {}
 
 	async findAllByUser(userId: string) {
-		return this.db.query.feeds.findMany({
-			where: eq(feeds.userId, userId),
-			orderBy: [feeds.title],
-		});
+		return this.db.select().from(feeds).where(eq(feeds.userId, userId)).orderBy(asc(feeds.title));
 	}
 
 	async countByUser(userId: string): Promise<number> {

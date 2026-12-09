@@ -228,6 +228,15 @@ export class ArticleRepository {
 	}
 
 	async findRefForUser(userId: string, articleId: string) {
+		const sqlite = (this.db as { $client?: BunDatabase }).$client;
+		if (sqlite && typeof sqlite.query === 'function') {
+			const row = sqlite
+				.query(
+					'SELECT a.id AS id, a.feed_id AS feedId FROM articles a INNER JOIN feeds f ON +a.feed_id = f.id AND f.user_id = ? WHERE a.id = ? LIMIT 1',
+				)
+				.get(userId, articleId) as { id: string; feedId: string } | null;
+			return row ?? null;
+		}
 		const [article] = await this.db
 			.select({
 				id: articles.id,

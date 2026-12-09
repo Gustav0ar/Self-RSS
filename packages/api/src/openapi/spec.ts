@@ -72,6 +72,7 @@ export const openApiSpec = {
 				type: 'object',
 				required: ['tokens'],
 				properties: {
+					user: { $ref: '#/components/schemas/User' },
 					tokens: { $ref: '#/components/schemas/AccessToken' },
 				},
 			},

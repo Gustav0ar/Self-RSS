@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { categories, feeds } from '../db/schema.js';
 
@@ -6,10 +6,11 @@ export class CategoryRepository {
 	constructor(private db: Database) {}
 
 	async findAllByUser(userId: string) {
-		return this.db.query.categories.findMany({
-			where: eq(categories.userId, userId),
-			orderBy: [categories.sortOrder, categories.name],
-		});
+		return this.db
+			.select()
+			.from(categories)
+			.where(eq(categories.userId, userId))
+			.orderBy(asc(categories.sortOrder), asc(categories.name));
 	}
 
 	async countByUser(userId: string): Promise<number> {
