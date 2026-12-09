@@ -13,14 +13,26 @@ data class CountSnapshotTicket internal constructor(val readEpoch: Long, val had
 @Serializable
 internal data class ReadCountScope(val feedId: String?, val categoryIds: Set<String>, val includeStats: Boolean)
 
+internal data class CapturedReadScopes(
+    val jsonByFeedId: Map<String?, String>,
+    val scopeByFeedId: Map<String?, ReadCountScope>,
+    val currentState: LocalCountStateEntity,
+    val categories: List<CategoryEntity>,
+    val parsedChildrenByRootId: Map<String, List<CategoryWithCounts>>,
+)
+
 /** Count updates share the caller's Room transaction with the corresponding outbox change. */
-internal class LocalCountStore(private val dao: LocalStoreDao, private val json: Json) {
+internal class LocalCountStore(
+    private val dao: LocalStoreDao,
+    private val json: Json,
+    private val applyBulkFeedDeltas: (Map<String, Int>) -> Unit = {},
+) {
     private val childrenSerializer = ListSerializer(CategoryWithCounts.serializer())
 
-    suspend fun capture(): CountSnapshotTicket = CountSnapshotTicket(
-        state().readEpoch,
-        dao.hasPendingReadStateMutations(),
-    )
+    suspend fun capture(): CountSnapshotTicket {
+        val snapshot = dao.readCountSnapshot()
+        return CountSnapshotTicket(snapshot.readEpoch, snapshot.hadPendingReads)
+    }
 
     suspend fun mayAccept(ticket: CountSnapshotTicket): Boolean =
         !ticket.hadPendingReads && !dao.hasPendingReadStateMutations() && ticket.readEpoch == state().readEpoch
@@ -73,38 +85,50 @@ internal class LocalCountStore(private val dao: LocalStoreDao, private val json:
         if (changed.isNotEmpty()) dao.upsertCategories(changed)
     }
 
-    /** Batch-capture read scopes using a single feeds + categories load. */
-    suspend fun captureReadScopes(feedIds: Collection<String?>): Map<String?, String> {
+    fun decodeReadScope(raw: String?): ReadCountScope? =
+        raw?.let { runCatching { json.decodeFromString(ReadCountScope.serializer(), it) }.getOrNull() }
+
+    /** Batch-capture read scopes plus preloaded count state & decoded categories for zero-re-read bulk updates. */
+    suspend fun captureReadScopesBatch(feedIds: Collection<String?>): CapturedReadScopes {
         val distinctFeedIds = feedIds.toSet()
         val current = state()
         val includeStats = current.totalRead != null && current.totalUnread != null
         val feedsById = dao.readFeeds().associateBy { it.id }
-        val categoryAncestors = buildCategoryAncestorMap(dao.readCategories())
-        return distinctFeedIds.associateWith { feedId ->
+        val categories = dao.readCategories()
+        val parsedChildrenByRootId = mutableMapOf<String, List<CategoryWithCounts>>()
+        val categoryAncestors = buildCategoryAncestorMap(categories, parsedChildrenByRootId)
+        val jsonByFeedId = HashMap<String?, String>(distinctFeedIds.size * 2)
+        val scopeByFeedId = HashMap<String?, ReadCountScope>(distinctFeedIds.size * 2)
+        for (feedId in distinctFeedIds) {
             val feed = feedId?.let(feedsById::get)
             val categoryIds = feed?.categoryId?.let(categoryAncestors::get).orEmpty()
-            json.encodeToString(
-                ReadCountScope.serializer(),
-                ReadCountScope(feed?.id, categoryIds, includeStats),
-            )
+            val scope = ReadCountScope(feed?.id, categoryIds, includeStats)
+            scopeByFeedId[feedId] = scope
+            jsonByFeedId[feedId] = json.encodeToString(ReadCountScope.serializer(), scope)
         }
+        return CapturedReadScopes(
+            jsonByFeedId = jsonByFeedId,
+            scopeByFeedId = scopeByFeedId,
+            currentState = current,
+            categories = categories,
+            parsedChildrenByRootId = parsedChildrenByRootId,
+        )
     }
 
-    /** Apply a batch of local read transitions in one count-state update and one category tree write. */
-    suspend fun recordBatchedLocalReadChanges(changes: List<Triple<String?, Boolean?, Boolean?>>) {
+    /** Apply a batch of local read transitions using already-loaded scopes, count state, and categories. */
+    suspend fun recordBatchedLocalReadChanges(
+        changes: List<Triple<ReadCountScope?, Boolean?, Boolean?>>,
+        preloaded: CapturedReadScopes,
+    ) {
         if (changes.isEmpty()) return
-        val current = state()
+        val current = preloaded.currentState
         var statsDelta = 0
         val feedDeltas = mutableMapOf<String, Int>()
         val categoryDeltas = mutableMapOf<String, Int>()
-        val scopeCache = mutableMapOf<String, ReadCountScope?>()
 
-        for ((scopeJson, before, after) in changes) {
+        for ((scope, before, after) in changes) {
             val delta = if (before == null || after == null || before == after) 0 else if (after) -1 else 1
-            if (delta == 0 || scopeJson == null) continue
-            val scope = scopeCache.getOrPut(scopeJson) {
-                runCatching { json.decodeFromString(ReadCountScope.serializer(), scopeJson) }.getOrNull()
-            } ?: continue
+            if (delta == 0 || scope == null) continue
             if (scope.includeStats) statsDelta += delta
             scope.feedId?.let { feedId -> feedDeltas[feedId] = (feedDeltas[feedId] ?: 0) + delta }
             scope.categoryIds.forEach { categoryId ->
@@ -118,8 +142,8 @@ internal class LocalCountStore(private val dao: LocalStoreDao, private val json:
             totalUnread = current.totalUnread?.let { it + statsDelta },
         ))
 
-        feedDeltas.forEach { (feedId, delta) ->
-            if (delta != 0) dao.applyFeedUnreadDelta(feedId, delta)
+        if (feedDeltas.isNotEmpty()) {
+            applyBulkFeedDeltas(feedDeltas)
         }
 
         if (categoryDeltas.values.any { it != 0 }) {
@@ -136,9 +160,9 @@ internal class LocalCountStore(private val dao: LocalStoreDao, private val json:
                     )
                 }
             }
-            val changed = dao.readCategories().mapNotNull { category ->
+            val changed = preloaded.categories.mapNotNull { category ->
                 val catDelta = categoryDeltas[category.id] ?: 0
-                val children = category.childrenJson?.let { runCatching { json.decodeFromString(childrenSerializer, it) }.getOrNull() }
+                val children = preloaded.parsedChildrenByRootId[category.id]
                 val adjusted = children?.map(::adjust)
                 if (catDelta == 0 && adjusted == children) null else category.copy(
                     unreadCount = category.unreadCount + catDelta,
@@ -149,7 +173,10 @@ internal class LocalCountStore(private val dao: LocalStoreDao, private val json:
         }
     }
 
-    private fun buildCategoryAncestorMap(roots: List<CategoryEntity>): Map<String, Set<String>> {
+    private fun buildCategoryAncestorMap(
+        roots: List<CategoryEntity>,
+        parsedChildrenOut: MutableMap<String, List<CategoryWithCounts>>,
+    ): Map<String, Set<String>> {
         val ancestorsByCategory = mutableMapOf<String, Set<String>>()
         fun visit(category: CategoryWithCounts, ancestors: Set<String>) {
             val path = ancestors + category.id
@@ -160,7 +187,10 @@ internal class LocalCountStore(private val dao: LocalStoreDao, private val json:
             val rootPath = setOf(root.id)
             ancestorsByCategory[root.id] = rootPath
             root.childrenJson?.let { runCatching { json.decodeFromString(childrenSerializer, it) }.getOrNull() }
-                ?.forEach { visit(it, rootPath) }
+                ?.let { decoded ->
+                    parsedChildrenOut[root.id] = decoded
+                    decoded.forEach { visit(it, rootPath) }
+                }
         }
         return ancestorsByCategory
     }

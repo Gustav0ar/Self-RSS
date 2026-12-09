@@ -244,145 +244,559 @@ private fun ReaderBlockText(
     }
 }
 
-private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTextBlock> {
-    val baseUri = baseUrl?.takeIf(String::isNotBlank)?.let { runCatching { URI(it) }.getOrNull() }
-    var mediaFreeHtml = html
-    if (mediaFreeHtml.contains("<!--")) {
-        mediaFreeHtml = READER_HTML_COMMENT_REGEX.replace(mediaFreeHtml, "")
-    }
-    if (READER_MEDIA_OR_NON_TEXT_HINT_REGEX.containsMatchIn(mediaFreeHtml)) {
-        mediaFreeHtml = READER_MEDIA_CONTAINER_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
-        mediaFreeHtml = READER_MEDIA_TAG_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
-        if (READER_NON_TEXT_HINT_REGEX.containsMatchIn(mediaFreeHtml)) {
-            mediaFreeHtml = READER_NON_TEXT_CONTAINER_REGEX.replace(mediaFreeHtml, READER_PARAGRAPH_BREAK_MARKER)
-        }
-    }
+private const val BLOCK_NONE = 0
+private const val BLOCK_PARAGRAPH = 1
+private const val BLOCK_HEADING = 2
+private const val BLOCK_BULLET = 3
 
-    // Single pass converts headings, list items, line breaks, and block wrappers to structural markers.
-    val markedHtml = READER_STRUCTURAL_TAG_REGEX.replace(mediaFreeHtml) { match ->
-        val isClosing = match.groupValues[1].isNotEmpty()
-        when (match.groupValues[2].lowercase()) {
-            "h1", "h2", "h3", "h4", "h5", "h6" ->
-                if (isClosing) READER_PARAGRAPH_BREAK_MARKER else "$READER_PARAGRAPH_BREAK_MARKER$READER_HEADING_MARKER"
-            "li" ->
-                if (isClosing) READER_LINE_BREAK_MARKER else "$READER_LINE_BREAK_MARKER$READER_BULLET_MARKER"
-            "br" -> READER_LINE_BREAK_MARKER
-            else -> READER_PARAGRAPH_BREAK_MARKER
-        }
-    }
-    val structuredHtml = if (markedHtml.contains(READER_BULLET_MARKER) || markedHtml.contains(READER_HEADING_MARKER)) {
-        markedHtml
-            // Preserve headings/bullets that wrap inner <p> or <div> elements (e.g. <li><p>...</p></li>).
-            .replace(READER_LEADING_BULLET_BREAK_REGEX, READER_BULLET_MARKER)
-            .replace(READER_LEADING_HEADING_BREAK_REGEX, READER_HEADING_MARKER)
-    } else {
-        markedHtml
-    }
+private const val TAG_OTHER = 0
+private const val TAG_VOID_MEDIA = 1
+private const val TAG_HEADING = 2
+private const val TAG_LI = 3
+private const val TAG_BR = 4
+private const val TAG_BLOCK_BREAK = 5
+private const val TAG_A = 6
+private const val TAG_CODE = 7
+private const val TAG_SKIP_BASE = 100
+private const val TAG_INLINE_BASE = 200
 
-    val blocks = mutableListOf<ReaderTextBlock>()
-    val paragraphFragments = mutableListOf<String>()
+private val SKIP_TAG_NAMES = arrayOf(
+    "figure", "picture", "video", "audio", "iframe", "object", "embed",
+    "svg", "canvas", "script", "style", "template", "noscript",
+)
 
-    fun flushParagraph() {
-        if (paragraphFragments.isEmpty()) return
-        val combined = if (paragraphFragments.size == 1) paragraphFragments[0] else paragraphFragments.joinToString(" ")
-        paragraphFragments.clear()
-        val (plainText, inlineHtml) = extractInlineBlock(combined, baseUri) ?: return
-        if (inlineHtml != null) {
-            blocks += ReaderTextBlock.Paragraph(plainText, inlineHtml)
-        } else {
-            splitLongReaderParagraph(plainText).forEach { blocks += ReaderTextBlock.Paragraph(it) }
-        }
-    }
+private val INLINE_OPEN_TAGS = arrayOf(
+    "<b>", "<strong>", "<i>", "<em>", "<u>", "<s>", "<del>", "<tt>", "<sub>", "<sup>",
+)
 
-    structuredHtml.split(READER_PARAGRAPH_BREAK_MARKER).forEach { paragraphChunk ->
-        if (paragraphChunk.isBlank()) {
-            flushParagraph()
-            return@forEach
+private val INLINE_CLOSE_TAGS = arrayOf(
+    "</b>", "</strong>", "</i>", "</em>", "</u>", "</s>", "</del>", "</tt>", "</sub>", "</sup>",
+)
+
+private fun asciiLower(ch: Char): Char = if (ch in 'A'..'Z') (ch.code + 32).toChar() else ch
+
+/** Zero-allocation tag classifier over `html[start..end)`. */
+private fun classifyTag(html: String, start: Int, end: Int): Int {
+    val len = end - start
+    if (len <= 0) return TAG_OTHER
+    val c0 = asciiLower(html[start])
+    return when (len) {
+        1 -> when (c0) {
+            'p' -> TAG_BLOCK_BREAK
+            'a' -> TAG_A
+            'b' -> TAG_INLINE_BASE + 0
+            'i' -> TAG_INLINE_BASE + 2
+            'u' -> TAG_INLINE_BASE + 4
+            's' -> TAG_INLINE_BASE + 5
+            else -> TAG_OTHER
         }
-        paragraphChunk.split(READER_LINE_BREAK_MARKER).forEach { rawLine ->
-            val trimmed = rawLine.trim()
-            when {
-                trimmed.isEmpty() -> Unit
-                trimmed.startsWith(READER_HEADING_MARKER) -> {
-                    flushParagraph()
-                    extractInlineBlock(trimmed.removePrefix(READER_HEADING_MARKER), baseUri)
-                        ?.let { (plainText, inlineHtml) ->
-                            blocks += ReaderTextBlock.Heading(plainText, inlineHtml)
-                        }
+        2 -> {
+            val c1 = asciiLower(html[start + 1])
+            when (c0) {
+                'h' -> when {
+                    c1 in '1'..'6' -> TAG_HEADING
+                    c1 == 'r' -> TAG_BLOCK_BREAK
+                    else -> TAG_OTHER
                 }
-
-                trimmed.startsWith(READER_BULLET_MARKER) -> {
-                    flushParagraph()
-                    extractInlineBlock(trimmed.removePrefix(READER_BULLET_MARKER), baseUri)
-                        ?.let { (plainText, inlineHtml) ->
-                            blocks += ReaderTextBlock.Bullet(plainText, inlineHtml)
-                        }
+                'l' -> if (c1 == 'i') TAG_LI else TAG_OTHER
+                'b' -> if (c1 == 'r') TAG_BR else TAG_OTHER
+                'd' -> if (c1 == 'd' || c1 == 'l' || c1 == 't') TAG_BLOCK_BREAK else TAG_OTHER
+                'o' -> if (c1 == 'l') TAG_BLOCK_BREAK else TAG_OTHER
+                'u' -> if (c1 == 'l') TAG_BLOCK_BREAK else TAG_OTHER
+                't' -> when (c1) {
+                    'd', 'h', 'r' -> TAG_BLOCK_BREAK
+                    't' -> TAG_INLINE_BASE + 7
+                    else -> TAG_OTHER
                 }
-
-                else -> paragraphFragments += trimmed
+                'e' -> if (c1 == 'm') TAG_INLINE_BASE + 3 else TAG_OTHER
+                else -> TAG_OTHER
             }
         }
-        flushParagraph()
+        3 -> when (c0) {
+            'd' -> when {
+                html.regionMatches(start, "div", 0, 3, ignoreCase = true) -> TAG_BLOCK_BREAK
+                html.regionMatches(start, "del", 0, 3, ignoreCase = true) -> TAG_INLINE_BASE + 6
+                else -> TAG_OTHER
+            }
+            'i' -> if (html.regionMatches(start, "img", 0, 3, ignoreCase = true)) TAG_VOID_MEDIA else TAG_OTHER
+            'p' -> if (html.regionMatches(start, "pre", 0, 3, ignoreCase = true)) TAG_BLOCK_BREAK else TAG_OTHER
+            's' -> when {
+                html.regionMatches(start, "svg", 0, 3, ignoreCase = true) -> TAG_SKIP_BASE + 7
+                html.regionMatches(start, "sub", 0, 3, ignoreCase = true) -> TAG_INLINE_BASE + 8
+                html.regionMatches(start, "sup", 0, 3, ignoreCase = true) -> TAG_INLINE_BASE + 9
+                else -> TAG_OTHER
+            }
+            else -> TAG_OTHER
+        }
+        4 -> when (c0) {
+            'c' -> if (html.regionMatches(start, "code", 0, 4, ignoreCase = true)) TAG_CODE else TAG_OTHER
+            'm' -> if (html.regionMatches(start, "main", 0, 4, ignoreCase = true)) TAG_BLOCK_BREAK else TAG_OTHER
+            else -> TAG_OTHER
+        }
+        5 -> when (c0) {
+            'a' -> when {
+                html.regionMatches(start, "aside", 0, 5, ignoreCase = true) -> TAG_BLOCK_BREAK
+                html.regionMatches(start, "audio", 0, 5, ignoreCase = true) -> TAG_SKIP_BASE + 3
+                else -> TAG_OTHER
+            }
+            'e' -> if (html.regionMatches(start, "embed", 0, 5, ignoreCase = true)) TAG_SKIP_BASE + 6 else TAG_OTHER
+            's' -> if (html.regionMatches(start, "style", 0, 5, ignoreCase = true)) TAG_SKIP_BASE + 10 else TAG_OTHER
+            't' -> when {
+                html.regionMatches(start, "table", 0, 5, ignoreCase = true) -> TAG_BLOCK_BREAK
+                html.regionMatches(start, "tbody", 0, 5, ignoreCase = true) -> TAG_BLOCK_BREAK
+                html.regionMatches(start, "tfoot", 0, 5, ignoreCase = true) -> TAG_BLOCK_BREAK
+                html.regionMatches(start, "thead", 0, 5, ignoreCase = true) -> TAG_BLOCK_BREAK
+                html.regionMatches(start, "track", 0, 5, ignoreCase = true) -> TAG_VOID_MEDIA
+                else -> TAG_OTHER
+            }
+            'v' -> if (html.regionMatches(start, "video", 0, 5, ignoreCase = true)) TAG_SKIP_BASE + 2 else TAG_OTHER
+            else -> TAG_OTHER
+        }
+        6 -> when (c0) {
+            'c' -> if (html.regionMatches(start, "canvas", 0, 6, ignoreCase = true)) TAG_SKIP_BASE + 8 else TAG_OTHER
+            'f' -> when {
+                html.regionMatches(start, "figure", 0, 6, ignoreCase = true) -> TAG_SKIP_BASE + 0
+                html.regionMatches(start, "footer", 0, 6, ignoreCase = true) -> TAG_BLOCK_BREAK
+                else -> TAG_OTHER
+            }
+            'h' -> if (html.regionMatches(start, "header", 0, 6, ignoreCase = true)) TAG_BLOCK_BREAK else TAG_OTHER
+            'i' -> if (html.regionMatches(start, "iframe", 0, 6, ignoreCase = true)) TAG_SKIP_BASE + 4 else TAG_OTHER
+            'o' -> if (html.regionMatches(start, "object", 0, 6, ignoreCase = true)) TAG_SKIP_BASE + 5 else TAG_OTHER
+            's' -> when {
+                html.regionMatches(start, "strong", 0, 6, ignoreCase = true) -> TAG_INLINE_BASE + 1
+                html.regionMatches(start, "script", 0, 6, ignoreCase = true) -> TAG_SKIP_BASE + 9
+                html.regionMatches(start, "source", 0, 6, ignoreCase = true) -> TAG_VOID_MEDIA
+                else -> TAG_OTHER
+            }
+            else -> TAG_OTHER
+        }
+        7 -> when (c0) {
+            'a' -> when {
+                html.regionMatches(start, "article", 0, 7, ignoreCase = true) -> TAG_BLOCK_BREAK
+                html.regionMatches(start, "address", 0, 7, ignoreCase = true) -> TAG_BLOCK_BREAK
+                else -> TAG_OTHER
+            }
+            'c' -> if (html.regionMatches(start, "caption", 0, 7, ignoreCase = true)) TAG_BLOCK_BREAK else TAG_OTHER
+            'p' -> if (html.regionMatches(start, "picture", 0, 7, ignoreCase = true)) TAG_SKIP_BASE + 1 else TAG_OTHER
+            's' -> if (html.regionMatches(start, "section", 0, 7, ignoreCase = true)) TAG_BLOCK_BREAK else TAG_OTHER
+            else -> TAG_OTHER
+        }
+        8 -> when (c0) {
+            'n' -> if (html.regionMatches(start, "noscript", 0, 8, ignoreCase = true)) TAG_SKIP_BASE + 12 else TAG_OTHER
+            't' -> if (html.regionMatches(start, "template", 0, 8, ignoreCase = true)) TAG_SKIP_BASE + 11 else TAG_OTHER
+            else -> TAG_OTHER
+        }
+        10 -> if (c0 == 'b' && html.regionMatches(start, "blockquote", 0, 10, ignoreCase = true)) TAG_BLOCK_BREAK else TAG_OTHER
+        else -> TAG_OTHER
     }
-    flushParagraph()
+}
 
+private fun isReaderWhitespace(ch: Char): Boolean =
+    if (ch <= ' ') {
+        ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t' || ch == '\u000C'
+    } else if (ch < '\u007F') {
+        false
+    } else {
+        ch == '\u00A0' || ch.isWhitespace()
+    }
+
+/**
+ * Single-pass streaming HTML-to-blocks parser using `indexOf('<')` scanning,
+ * zero-allocation tag classification, bulk ASCII run copying, and lazy inline HTML buffering.
+ */
+private fun parseReaderHtmlBlocks(html: String, baseUrl: String?): List<ReaderTextBlock> {
+    val baseUri = baseUrl?.takeIf(String::isNotBlank)?.let { runCatching { URI(it) }.getOrNull() }
+    val len = html.length
+    val blocks = ArrayList<ReaderTextBlock>(32)
+    val plainBuf = StringBuilder(256)
+    val inlineBuf = StringBuilder(256)
+    val openAnchorStack = ArrayDeque<Boolean>()
+
+    var blockKind = BLOCK_NONE
+    var hasInlineTags = false
+    var plainHasEscapable = false
+    var plainTrailingSpace = false
+    var inlineTrailingSpace = false
+    var skipTag: String? = null
+    var skipDepth = 0
+
+    fun trimEndSpace(sb: StringBuilder) {
+        while (sb.isNotEmpty() && sb[sb.length - 1] == ' ') {
+            sb.setLength(sb.length - 1)
+        }
+    }
+
+    fun ensureInlineMode() {
+        if (hasInlineTags) return
+        hasInlineTags = true
+        if (!plainHasEscapable) {
+            inlineBuf.append(plainBuf)
+        } else {
+            for (idx in 0 until plainBuf.length) {
+                when (val c = plainBuf[idx]) {
+                    '&' -> inlineBuf.append("&amp;")
+                    '<' -> inlineBuf.append("&lt;")
+                    '>' -> inlineBuf.append("&gt;")
+                    else -> inlineBuf.append(c)
+                }
+            }
+        }
+        inlineTrailingSpace = plainTrailingSpace
+    }
+
+    fun appendTextRange(start: Int, end: Int) {
+        if (start >= end) return
+        var i = start
+        while (i < end) {
+            val runStart = i
+            while (i < end) {
+                val c = html[i]
+                if (c > ' ' && c != '&' && c != '>' && c < '\u007F') {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if (i > runStart) {
+                plainBuf.append(html, runStart, i)
+                plainTrailingSpace = false
+                if (hasInlineTags) {
+                    inlineBuf.append(html, runStart, i)
+                    inlineTrailingSpace = false
+                }
+                if (i >= end) break
+            }
+            val ch = html[i]
+            if (ch == '\uFFFC') {
+                i += 1
+                continue
+            }
+            if (isReaderWhitespace(ch)) {
+                if (plainBuf.isNotEmpty() && !plainTrailingSpace) {
+                    plainBuf.append(' ')
+                    plainTrailingSpace = true
+                }
+                if (hasInlineTags && inlineBuf.isNotEmpty() && !inlineTrailingSpace) {
+                    inlineBuf.append(' ')
+                    inlineTrailingSpace = true
+                }
+                i += 1
+                continue
+            }
+            if (ch == '&') {
+                val semi = html.indexOf(';', i + 1)
+                if (semi in (i + 2)..minOf(end - 1, i + 12)) {
+                    val decoded = decodeHtmlEntity(html, i + 1, semi)
+                    if (decoded != null) {
+                        for (c in decoded) {
+                            if (c == '\uFFFC') continue
+                            if (c == ' ' || c == '\u00A0' || isReaderWhitespace(c)) {
+                                if (plainBuf.isNotEmpty() && !plainTrailingSpace) {
+                                    plainBuf.append(' ')
+                                    plainTrailingSpace = true
+                                }
+                            } else {
+                                if (c == '&' || c == '<' || c == '>') plainHasEscapable = true
+                                plainBuf.append(c)
+                                plainTrailingSpace = false
+                            }
+                        }
+                        if (hasInlineTags) {
+                            inlineBuf.append(html, i, semi + 1)
+                            inlineTrailingSpace = false
+                        }
+                        i = semi + 1
+                        continue
+                    }
+                }
+                plainHasEscapable = true
+            } else if (ch == '>') {
+                plainHasEscapable = true
+            }
+            plainBuf.append(ch)
+            plainTrailingSpace = false
+            if (hasInlineTags) {
+                inlineBuf.append(ch)
+                inlineTrailingSpace = false
+            }
+            i += 1
+        }
+    }
+
+    fun flushBlock() {
+        trimEndSpace(plainBuf)
+        if (plainBuf.isEmpty()) {
+            if (hasInlineTags) inlineBuf.setLength(0)
+            openAnchorStack.clear()
+            hasInlineTags = false
+            plainHasEscapable = false
+            plainTrailingSpace = false
+            inlineTrailingSpace = false
+            if (blockKind == BLOCK_PARAGRAPH) blockKind = BLOCK_NONE
+            return
+        }
+        if (hasInlineTags) {
+            while (openAnchorStack.isNotEmpty()) {
+                if (openAnchorStack.removeLast()) inlineBuf.append("</a>")
+            }
+            trimEndSpace(inlineBuf)
+        } else {
+            openAnchorStack.clear()
+        }
+        val plainText = plainBuf.toString()
+        val inlineHtml = if (hasInlineTags) inlineBuf.toString() else null
+        when (blockKind) {
+            BLOCK_HEADING -> blocks += ReaderTextBlock.Heading(plainText, inlineHtml)
+            BLOCK_BULLET -> blocks += ReaderTextBlock.Bullet(plainText, inlineHtml)
+            else -> {
+                if (inlineHtml != null) {
+                    blocks += ReaderTextBlock.Paragraph(plainText, inlineHtml)
+                } else {
+                    splitLongReaderParagraph(plainText).forEach { blocks += ReaderTextBlock.Paragraph(it) }
+                }
+            }
+        }
+        plainBuf.setLength(0)
+        if (hasInlineTags) inlineBuf.setLength(0)
+        openAnchorStack.clear()
+        hasInlineTags = false
+        plainHasEscapable = false
+        plainTrailingSpace = false
+        inlineTrailingSpace = false
+        blockKind = BLOCK_NONE
+    }
+
+    var pos = 0
+    while (pos < len) {
+        val lt = html.indexOf('<', pos)
+        if (lt < 0) {
+            if (skipTag == null) appendTextRange(pos, len)
+            break
+        }
+        if (skipTag == null && lt > pos) {
+            appendTextRange(pos, lt)
+        }
+        // HTML comment: <!-- ... -->
+        if (lt + 3 < len && html[lt + 1] == '!' && html[lt + 2] == '-' && html[lt + 3] == '-') {
+            val endComment = html.indexOf("-->", lt + 4)
+            pos = if (endComment >= 0) endComment + 3 else len
+            continue
+        }
+        val gt = html.indexOf('>', lt + 1)
+        if (gt < 0) {
+            if (skipTag == null) appendTextRange(lt, len)
+            break
+        }
+        pos = gt + 1
+
+        // Parse tag name range in-place without String allocation
+        var cursor = lt + 1
+        while (cursor < gt && html[cursor] <= ' ') cursor += 1
+        var isClosing = false
+        if (cursor < gt && html[cursor] == '/') {
+            isClosing = true
+            cursor += 1
+            while (cursor < gt && html[cursor] <= ' ') cursor += 1
+        }
+        val nameStart = cursor
+        while (cursor < gt) {
+            val c = html[cursor]
+            if ((c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9')) cursor += 1 else break
+        }
+        if (cursor == nameStart) continue
+        val isSelfClosing = !isClosing && gt > cursor && html[gt - 1] == '/'
+
+        val activeSkip = skipTag
+        if (activeSkip != null) {
+            if (cursor - nameStart == activeSkip.length &&
+                html.regionMatches(nameStart, activeSkip, 0, activeSkip.length, ignoreCase = true)
+            ) {
+                if (isClosing) {
+                    skipDepth -= 1
+                    if (skipDepth <= 0) {
+                        skipTag = null
+                        skipDepth = 0
+                    }
+                } else if (!isSelfClosing) {
+                    skipDepth += 1
+                }
+            }
+            continue
+        }
+
+        val tagId = classifyTag(html, nameStart, cursor)
+        when {
+            tagId == TAG_OTHER -> Unit
+
+            tagId in TAG_SKIP_BASE until (TAG_SKIP_BASE + SKIP_TAG_NAMES.size) -> {
+                val skipName = SKIP_TAG_NAMES[tagId - TAG_SKIP_BASE]
+                flushBlock()
+                if (!isClosing && !isSelfClosing && hasClosingTagAhead(html, skipName, pos)) {
+                    skipTag = skipName
+                    skipDepth = 1
+                }
+            }
+
+            tagId == TAG_VOID_MEDIA -> {
+                flushBlock()
+            }
+
+            tagId == TAG_HEADING -> {
+                if (isClosing) {
+                    flushBlock()
+                } else {
+                    flushBlock()
+                    blockKind = BLOCK_HEADING
+                }
+            }
+
+            tagId == TAG_LI -> {
+                if (isClosing) {
+                    flushBlock()
+                } else {
+                    flushBlock()
+                    blockKind = BLOCK_BULLET
+                }
+            }
+
+            tagId == TAG_BR -> {
+                if (blockKind == BLOCK_HEADING || blockKind == BLOCK_BULLET) {
+                    flushBlock()
+                } else if (plainBuf.isNotEmpty() && !plainTrailingSpace) {
+                    plainBuf.append(' ')
+                    plainTrailingSpace = true
+                    if (hasInlineTags && inlineBuf.isNotEmpty() && !inlineTrailingSpace) {
+                        inlineBuf.append(' ')
+                        inlineTrailingSpace = true
+                    }
+                }
+            }
+
+            tagId == TAG_BLOCK_BREAK -> {
+                // Preserve headings/bullets that wrap inner <p> or <div> elements (e.g. <li><p>...</p></li>).
+                if ((blockKind == BLOCK_HEADING || blockKind == BLOCK_BULLET) && plainBuf.isEmpty()) {
+                    // Keep active heading/bullet kind until content arrives.
+                } else {
+                    flushBlock()
+                }
+            }
+
+            tagId == TAG_A -> {
+                if (!isClosing) {
+                    val safeHref = extractHrefAttributeRange(html, cursor, gt)
+                        ?.let { resolveSafeHttpUrl(it, baseUri) }
+                    if (safeHref != null) {
+                        openAnchorStack.addLast(true)
+                        ensureInlineMode()
+                        inlineBuf.append("<a href=\"").append(escapeHtmlAttribute(safeHref)).append("\">")
+                    } else {
+                        openAnchorStack.addLast(false)
+                    }
+                } else if (openAnchorStack.isNotEmpty() && openAnchorStack.removeLast()) {
+                    inlineBuf.append("</a>")
+                }
+            }
+
+            tagId == TAG_CODE -> {
+                ensureInlineMode()
+                inlineBuf.append(if (isClosing) "</tt>" else "<tt>")
+            }
+
+            tagId >= TAG_INLINE_BASE -> {
+                val idx = tagId - TAG_INLINE_BASE
+                ensureInlineMode()
+                inlineBuf.append(if (isClosing) INLINE_CLOSE_TAGS[idx] else INLINE_OPEN_TAGS[idx])
+            }
+        }
+    }
+    flushBlock()
     return blocks
 }
 
-private fun extractInlineBlock(rawHtml: String, baseUri: URI?): Pair<String, String?>? {
-    val sanitized = sanitizeReaderInlineHtml(rawHtml, baseUri)
-    if (sanitized.isEmpty()) return null
-    val hasLt = sanitized.contains('<')
-    val hasInlineTags = hasLt && READER_INLINE_TAG_PRESENT_REGEX.containsMatchIn(sanitized)
-    val plainText = stripInlineTagsAndDecodeEntities(sanitized, hasLt).normalizeReaderText()
-    if (plainText.isBlank()) return null
-    val inlineHtml = if (hasInlineTags) sanitized else null
-    return plainText to inlineHtml
+private fun hasClosingTagAhead(html: String, tagName: String, fromIndex: Int): Boolean {
+    var search = fromIndex
+    val len = html.length
+    val tagLen = tagName.length
+    while (search < len) {
+        val idx = html.indexOf("</", search)
+        if (idx < 0) return false
+        var c = idx + 2
+        while (c < len && html[c].isWhitespace()) c += 1
+        if (c + tagLen <= len && html.regionMatches(c, tagName, 0, tagLen, ignoreCase = true)) {
+            val after = c + tagLen
+            if (after < len && (html[after] == '>' || html[after].isWhitespace())) return true
+        }
+        search = idx + 2
+    }
+    return false
 }
 
-/**
- * Strips the small allowlisted inline tags emitted by [sanitizeReaderInlineHtml]
- * and decodes HTML entities directly without spinning up TagSoup / Spannable.
- */
-private fun stripInlineTagsAndDecodeEntities(html: String, hasLt: Boolean): String {
-    val hasAmp = html.contains('&')
-    if (!hasLt && !hasAmp) {
-        return if (html.contains('\uFFFC')) html.replace("\uFFFC", "") else html
+/** Zero-regex `href` attribute extractor over `html[start..end)`. */
+private fun extractHrefAttributeRange(html: String, start: Int, end: Int): String? {
+    var i = start
+    while (i < end) {
+        while (i < end && (html[i].isWhitespace() || html[i] == '/')) i += 1
+        if (i >= end) return null
+        val nameStart = i
+        while (i < end && html[i] != '=' && !html[i].isWhitespace() && html[i] != '/') i += 1
+        val nameEnd = i
+        while (i < end && html[i].isWhitespace()) i += 1
+        if (i >= end || html[i] != '=') continue
+        i += 1
+        while (i < end && html[i].isWhitespace()) i += 1
+        if (i >= end) return null
+        val quote = html[i]
+        val valStart: Int
+        val valEnd: Int
+        if (quote == '"' || quote == '\'') {
+            i += 1
+            valStart = i
+            val close = html.indexOf(quote, i)
+            valEnd = if (close in i until end) close else end
+            i = if (close in i until end) close + 1 else end
+        } else {
+            valStart = i
+            while (i < end && !html[i].isWhitespace() && html[i] != '"' && html[i] != '\'' && html[i] != '`') {
+                i += 1
+            }
+            valEnd = i
+        }
+        if (nameEnd - nameStart == 4 && html.regionMatches(nameStart, "href", 0, 4, ignoreCase = true)) {
+            if (valEnd <= valStart) return null
+            val raw = html.substring(valStart, valEnd)
+            val decoded = if (raw.contains('&')) decodeEntitiesInText(raw) else raw
+            return decoded.trim().takeIf(String::isNotBlank)
+        }
     }
-    val len = html.length
+    return null
+}
+
+private fun decodeEntitiesInText(text: String): String {
+    val len = text.length
     val sb = StringBuilder(len)
     var i = 0
-    var inTag = false
     while (i < len) {
-        val ch = html[i]
-        if (inTag) {
-            if (ch == '>') inTag = false
-            i += 1
-            continue
-        }
-        if (hasLt && ch == '<') {
-            inTag = true
-            i += 1
-            continue
-        }
-        if (hasAmp && ch == '&') {
-            val semi = html.indexOf(';', i + 1)
-            if (semi in (i + 2)..(i + 12)) {
-                val decoded = decodeHtmlEntity(html, i + 1, semi)
+        val ch = text[i]
+        if (ch == '&') {
+            val semi = text.indexOf(';', i + 1)
+            if (semi in (i + 2)..minOf(len - 1, i + 12)) {
+                val decoded = decodeHtmlEntity(text, i + 1, semi)
                 if (decoded != null) {
-                    if (decoded != "\uFFFC") sb.append(decoded)
+                    sb.append(decoded)
                     i = semi + 1
                     continue
                 }
             }
         }
-        if (ch != '\uFFFC') sb.append(ch)
+        sb.append(ch)
         i += 1
     }
     return sb.toString()
 }
 
 private fun decodeHtmlEntity(source: String, start: Int, end: Int): String? {
+    val len = end - start
+    if (len <= 0) return null
     if (source[start] == '#') {
         val codePoint = if (start + 1 < end && (source[start + 1] == 'x' || source[start + 1] == 'X')) {
             source.substring(start + 2, end).toIntOrNull(16)
@@ -391,6 +805,32 @@ private fun decodeHtmlEntity(source: String, start: Int, end: Int): String? {
         } ?: return null
         if (codePoint == 0xA0) return " "
         return if (Character.isValidCodePoint(codePoint)) String(Character.toChars(codePoint)) else null
+    }
+    // Fast zero-allocation lookup for common HTML entities
+    when (len) {
+        2 -> {
+            if (source.regionMatches(start, "lt", 0, 2, ignoreCase = true)) return "<"
+            if (source.regionMatches(start, "gt", 0, 2, ignoreCase = true)) return ">"
+        }
+        3 -> {
+            if (source.regionMatches(start, "amp", 0, 3, ignoreCase = true)) return "&"
+        }
+        4 -> {
+            if (source.regionMatches(start, "nbsp", 0, 4, ignoreCase = true)) return " "
+            if (source.regionMatches(start, "quot", 0, 4, ignoreCase = true)) return "\""
+            if (source.regionMatches(start, "apos", 0, 4, ignoreCase = true)) return "'"
+        }
+        5 -> {
+            if (source.regionMatches(start, "rsquo", 0, 5, ignoreCase = true)) return "\u2019"
+            if (source.regionMatches(start, "lsquo", 0, 5, ignoreCase = true)) return "\u2018"
+            if (source.regionMatches(start, "ldquo", 0, 5, ignoreCase = true)) return "\u201C"
+            if (source.regionMatches(start, "rdquo", 0, 5, ignoreCase = true)) return "\u201D"
+            if (source.regionMatches(start, "mdash", 0, 5, ignoreCase = true)) return "\u2014"
+            if (source.regionMatches(start, "ndash", 0, 5, ignoreCase = true)) return "\u2013"
+        }
+        6 -> {
+            if (source.regionMatches(start, "hellip", 0, 6, ignoreCase = true)) return "\u2026"
+        }
     }
     val name = source.substring(start, end)
     return COMMON_HTML_ENTITIES[name] ?: COMMON_HTML_ENTITIES[name.lowercase()] ?: run {
@@ -426,65 +866,6 @@ private val COMMON_HTML_ENTITIES = mapOf(
     "emsp" to " ",
     "thinsp" to " ",
 )
-
-/**
- * Retains only safe inline formatting and resolved http/https links so
- * [AnnotatedString.fromHtml] renders crisp links, emphasis, and inline code
- * without leaking publisher styles, scripts, or unsafe URI schemes.
- */
-private fun sanitizeReaderInlineHtml(rawHtml: String, baseUri: URI?): String {
-    if (!rawHtml.contains('<')) return rawHtml.normalizeReaderText()
-    val result = StringBuilder(rawHtml.length)
-    var lastIndex = 0
-    val openAnchorStack = ArrayDeque<Boolean>()
-
-    READER_HTML_TAG_REGEX.findAll(rawHtml).forEach { match ->
-        result.append(rawHtml, lastIndex, match.range.first)
-        lastIndex = match.range.last + 1
-
-        val isClosing = match.groupValues[1] == "/"
-        val tagName = match.groupValues[2].lowercase()
-        val attributes = match.groupValues[3]
-
-        when (tagName) {
-            "a" -> if (!isClosing) {
-                val safeHref = extractHrefAttribute(attributes)?.let { resolveSafeHttpUrl(it, baseUri) }
-                if (safeHref != null) {
-                    openAnchorStack.addLast(true)
-                    result.append("<a href=\"").append(escapeHtmlAttribute(safeHref)).append("\">")
-                } else {
-                    openAnchorStack.addLast(false)
-                }
-            } else if (openAnchorStack.isNotEmpty() && openAnchorStack.removeLast()) {
-                result.append("</a>")
-            }
-
-            "code" -> result.append(if (isClosing) "</tt>" else "<tt>")
-
-            "b", "strong", "i", "em", "u", "s", "del", "tt", "sub", "sup" -> {
-                result.append(if (isClosing) "</$tagName>" else "<$tagName>")
-            }
-
-            else -> Unit
-        }
-    }
-    result.append(rawHtml, lastIndex, rawHtml.length)
-    while (openAnchorStack.isNotEmpty()) {
-        if (openAnchorStack.removeLast()) result.append("</a>")
-    }
-    return result.toString().normalizeReaderText()
-}
-
-private fun extractHrefAttribute(attributes: String): String? {
-    val match = READER_HREF_ATTRIBUTE_REGEX.find(attributes) ?: return null
-    val raw = match.groupValues[1].ifEmpty { match.groupValues[2] }.ifEmpty { match.groupValues[3] }
-    val decoded = if (raw.contains('&')) {
-        HtmlCompat.fromHtml(raw, HtmlCompat.FROM_HTML_MODE_LEGACY).toString()
-    } else {
-        raw
-    }
-    return decoded.trim().takeIf(String::isNotBlank)
-}
 
 private fun resolveSafeHttpUrl(href: String, baseUri: URI?): String? {
     val resolved = if (
@@ -577,68 +958,7 @@ private fun splitLongReaderParagraph(paragraph: String): List<String> {
     return chunks
 }
 
-private const val READER_HEADING_MARKER = "\uE000heading\uE001"
-private const val READER_BULLET_MARKER = "\uE000bullet\uE001"
-private const val READER_LINE_BREAK_MARKER = "\uE000br\uE001"
-private const val READER_PARAGRAPH_BREAK_MARKER = "\uE000para\uE001"
 private const val READER_MIN_PARAGRAPH_LENGTH = 280
 private const val READER_IDEAL_PARAGRAPH_LENGTH = 520
 private const val READER_MAX_PARAGRAPH_LENGTH = 640
 private val READER_SENTENCE_ENDINGS = setOf('.', '!', '?', '…')
-
-private val READER_HTML_COMMENT_REGEX = Regex(
-    """<!--.*?-->""",
-    RegexOption.DOT_MATCHES_ALL,
-)
-
-private val READER_LEADING_BULLET_BREAK_REGEX = Regex(
-    """${Regex.escape(READER_BULLET_MARKER)}(?:\s*(?:${Regex.escape(READER_PARAGRAPH_BREAK_MARKER)}|${Regex.escape(READER_LINE_BREAK_MARKER)}))+""",
-)
-
-private val READER_LEADING_HEADING_BREAK_REGEX = Regex(
-    """${Regex.escape(READER_HEADING_MARKER)}(?:\s*(?:${Regex.escape(READER_PARAGRAPH_BREAK_MARKER)}|${Regex.escape(READER_LINE_BREAK_MARKER)}))+""",
-)
-
-private val READER_MEDIA_OR_NON_TEXT_HINT_REGEX = Regex(
-    """<\s*/?\s*(?:figure|picture|video|audio|iframe|object|embed|svg|canvas|img|source|track|script|style|template|noscript)\b""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_MEDIA_CONTAINER_REGEX = Regex(
-    """<\s*(figure|picture|video|audio|iframe|object|embed|svg|canvas)\b[^>]*>.*?<\s*/\s*\1\s*>""",
-    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-)
-
-private val READER_MEDIA_TAG_REGEX = Regex(
-    """<\s*/?\s*(?:img|source|track|video|audio|iframe|object|embed|picture|figure|svg|canvas)\b[^>]*>""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_NON_TEXT_HINT_REGEX = Regex(
-    """<\s*(?:script|style|template|noscript)\b""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_NON_TEXT_CONTAINER_REGEX = Regex(
-    """<\s*(?:script|style|template|noscript)\b[^>]*>.*?<\s*/\s*(?:script|style|template|noscript)\s*>""",
-    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-)
-
-private val READER_STRUCTURAL_TAG_REGEX = Regex(
-    """<\s*(/?)\s*(h[1-6]|li|br|address|article|aside|blockquote|caption|dd|div|dl|dt|footer|header|hr|main|ol|p|pre|section|table|tbody|td|tfoot|th|thead|tr|ul)\b[^>]*>""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_HTML_TAG_REGEX = Regex(
-    """<\s*(/?)\s*([a-zA-Z0-9]+)([^>]*)>""",
-)
-
-private val READER_HREF_ATTRIBUTE_REGEX = Regex(
-    """\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
-    RegexOption.IGNORE_CASE,
-)
-
-private val READER_INLINE_TAG_PRESENT_REGEX = Regex(
-    """<\s*(?:a\b|b>|strong>|i>|em>|u>|s>|del>|tt>|sub>|sup>)""",
-    RegexOption.IGNORE_CASE,
-)

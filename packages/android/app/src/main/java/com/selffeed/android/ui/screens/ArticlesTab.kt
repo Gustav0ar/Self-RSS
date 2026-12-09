@@ -526,43 +526,39 @@ private fun ArticleListRow(
 
     LaunchedEffect(dismissState) {
         var armed = dismissState.targetValue != SwipeToDismissBoxValue.Settled
-        snapshotFlow { dismissState.targetValue != SwipeToDismissBoxValue.Settled }
+        snapshotFlow { dismissState.targetValue to dismissState.settledValue }
             .distinctUntilChanged()
-            .collect { crossed ->
-                if (crossed && !armed && dismissState.settledValue == SwipeToDismissBoxValue.Settled) {
+            .collect { (target, settled) ->
+                val crossed = target != SwipeToDismissBoxValue.Settled
+                if (crossed && !armed && settled == SwipeToDismissBoxValue.Settled) {
                     haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
                 }
                 armed = crossed
-            }
-    }
-
-    LaunchedEffect(dismissState) {
-        snapshotFlow { dismissState.settledValue }.collect { value ->
-            when (value) {
-                SwipeToDismissBoxValue.EndToStart -> {
-                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                    val read = !currentIsRead
-                    pendingRead = read
-                    // Apply the action before resetting, since it can remove this row from the list.
-                    currentOnToggleRead(read)
-                    dismissState.reset()
-                    pendingRead = null
-                }
-                SwipeToDismissBoxValue.StartToEnd -> {
-                    val toggleSaved = currentOnToggleSaved
-                    if (toggleSaved != null) {
-                        haptic.performHapticFeedback(
-                            if (currentIsSaved) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn,
-                        )
-                        pendingSave = true
-                        toggleSaved()
+                when (settled) {
+                    SwipeToDismissBoxValue.EndToStart -> {
+                        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                        val read = !currentIsRead
+                        pendingRead = read
+                        // Apply the action before resetting, since it can remove this row from the list.
+                        currentOnToggleRead(read)
+                        dismissState.reset()
+                        pendingRead = null
                     }
-                    dismissState.reset()
-                    pendingSave = false
+                    SwipeToDismissBoxValue.StartToEnd -> {
+                        val toggleSaved = currentOnToggleSaved
+                        if (toggleSaved != null) {
+                            haptic.performHapticFeedback(
+                                if (currentIsSaved) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn,
+                            )
+                            pendingSave = true
+                            toggleSaved()
+                        }
+                        dismissState.reset()
+                        pendingSave = false
+                    }
+                    SwipeToDismissBoxValue.Settled -> Unit
                 }
-                SwipeToDismissBoxValue.Settled -> Unit
             }
-        }
     }
 
     val effectiveIsRead = pendingRead ?: isRead

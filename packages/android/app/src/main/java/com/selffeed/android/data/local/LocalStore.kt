@@ -54,6 +54,19 @@ private data class ReadableTextEntry(
     val hasReadableText: Boolean,
 )
 
+private data class FtsMetaEntry(
+    val title: String,
+    val excerpt: String,
+    val contentHash: Int,
+    val contentLength: Int,
+    val contentText: String,
+)
+
+private class ArticleTextSignal(
+    val flow: MutableStateFlow<Long> = MutableStateFlow(0L),
+    var refCount: Int = 0,
+)
+
 /**
  * Room-backed local source for offline reads and stale-while-revalidate flows.
  *
@@ -75,7 +88,9 @@ class LocalStore internal constructor(
         processingDispatcher,
     )
     private val dao = database.localStoreDao()
-    private val counts = LocalCountStore(dao, json)
+    private val counts = LocalCountStore(dao, json) { feedDeltas ->
+        LocalStoreBulkSql.bulkApplyFeedUnreadDeltas(database.openHelper.writableDatabase, feedDeltas)
+    }
 
     private val categoryChildrenSerializer = ListSerializer(CategoryWithCounts.serializer())
 
@@ -105,10 +120,71 @@ class LocalStore internal constructor(
     private val categoriesSnapshotVersion = AtomicLong(0)
     private val feedsSnapshotVersion = AtomicLong(0)
     private val mayHaveReadOverrides = AtomicBoolean(true)
+    private val mayHavePendingReadMutations = AtomicBoolean(true)
+    private val mayHavePendingSavedMutations = AtomicBoolean(true)
+    @Volatile private var lastExpiredDetailSweepMs: Long = 0L
     private val readableTextCache = ConcurrentHashMap<String, ReadableTextEntry>()
-    private val detailTextGeneration = MutableStateFlow(0L)
+    private val ftsMetaCache = ConcurrentHashMap<String, FtsMetaEntry>()
+    private val articleTextSignalsLock = Any()
+    private val articleTextSignals = HashMap<String, ArticleTextSignal>()
     // Accessed only inside Room transactions. A collector owns its references until cancellation cleanup.
     private val observedArticleReferences = mutableMapOf<String, Int>()
+
+    private fun writableDb() = database.openHelper.writableDatabase
+
+    private fun notifyArticleTextChanged(articleIds: Collection<String>) {
+        if (articleIds.isEmpty()) return
+        val targets = synchronized(articleTextSignalsLock) {
+            articleIds.mapNotNull { articleTextSignals[it]?.flow }
+        }
+        for (target in targets) target.update { it + 1 }
+    }
+
+    private fun notifyAllArticleTextChanged() {
+        val targets = synchronized(articleTextSignalsLock) {
+            articleTextSignals.values.map { it.flow }
+        }
+        for (target in targets) target.update { it + 1 }
+    }
+
+    private suspend fun readPendingReadsByIdsFast(
+        allIds: List<String>,
+        out: MutableMap<String, PendingReadStateMutationEntity>,
+    ) {
+        if (!mayHavePendingReadMutations.get()) return
+        if (!dao.hasPendingReadStateMutations()) {
+            mayHavePendingReadMutations.set(false)
+            return
+        }
+        allIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
+            dao.readPendingReadStateMutationsByIds(batch).forEach { out[it.articleId] = it }
+        }
+    }
+
+    private suspend fun readPendingSavesByIdsFast(
+        allIds: List<String>,
+        out: MutableMap<String, PendingSavedStateMutationEntity>,
+    ) {
+        if (!mayHavePendingSavedMutations.get()) return
+        if (!dao.hasPendingSavedStateMutations()) {
+            mayHavePendingSavedMutations.set(false)
+            return
+        }
+        allIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
+            dao.readPendingSavedStateMutationsByIds(batch).forEach { out[it.articleId] = it }
+        }
+    }
+
+    /** Synchronous in-memory peek for UI initial state without hitting SQLite. */
+    fun peekArticleTextAvailability(articleId: String): Boolean? {
+        val cached = readableTextCache[articleId] ?: return null
+        if (cached.writtenAt == ABSENT_DETAIL_STAMP) return false
+        return if (System.currentTimeMillis() - cached.writtenAt <= MAX_ARTICLE_DETAIL_AGE_MS) {
+            cached.hasReadableText
+        } else {
+            null
+        }
+    }
 
     val articleStateRetentionEpoch: Long get() = articleStateEpoch.get()
 
@@ -134,7 +210,7 @@ class LocalStore internal constructor(
 
     suspend fun readOwner(): LocalOwnerEntity? = dao.readOwner()
 
-    suspend fun captureCountSnapshot(): CountSnapshotTicket = database.withTransaction { counts.capture() }
+    suspend fun captureCountSnapshot(): CountSnapshotTicket = counts.capture()
 
     suspend fun invalidateCountSnapshots() = database.withTransaction { counts.invalidateCountSnapshot() }
 
@@ -185,7 +261,9 @@ class LocalStore internal constructor(
             val incoming = feeds.map { feed ->
                 if (acceptCounts) feed else feed.copy(unreadCount = previous[feed.id]?.unreadCount ?: feed.unreadCount)
             }
-            if (merge) mergeFeeds(incoming) else writeFeeds(incoming)
+            if (previous.isNotEmpty() || incoming.isNotEmpty()) {
+                if (merge) mergeFeeds(incoming) else writeFeeds(incoming)
+            }
             incoming.map { it.copy(unreadCount = it.unreadCount.coerceAtLeast(0)) }
         }
 
@@ -272,9 +350,9 @@ class LocalStore internal constructor(
             val pendingSavesById = mutableMapOf<String, PendingSavedStateMutationEntity>()
             allIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
                 dao.readArticleStateRevisions(batch).forEach { revisionsById[it.articleId] = it }
-                dao.readPendingReadStateMutationsByIds(batch).forEach { pendingReadsById[it.articleId] = it }
-                dao.readPendingSavedStateMutationsByIds(batch).forEach { pendingSavesById[it.articleId] = it }
             }
+            readPendingReadsByIdsFast(allIds, pendingReadsById)
+            readPendingSavesByIdsFast(allIds, pendingSavesById)
             val missingIds = allIds.filter { it !in revisionsById }
             val existingArticlesById = mutableMapOf<String, ArticleEntity>()
             val recoveredDetailsById = mutableMapOf<String, ArticleDetail>()
@@ -384,13 +462,24 @@ class LocalStore internal constructor(
                 bumpBothLibrarySnapshots()
             }
             if (dirtyRevisions.isNotEmpty()) {
-                dao.upsertArticleStateRevisions(dirtyRevisions.map { revisionsById.getValue(it) })
+                LocalStoreBulkSql.bulkUpsertArticleStateRevisions(
+                    writableDb(),
+                    dirtyRevisions.map { revisionsById.getValue(it) },
+                )
             }
             if (dirtyPendingReads.isNotEmpty()) {
-                dao.upsertPendingReadStateMutations(dirtyPendingReads.map { pendingReadsById.getValue(it) })
+                mayHavePendingReadMutations.set(true)
+                LocalStoreBulkSql.bulkUpsertPendingReadStateMutations(
+                    writableDb(),
+                    dirtyPendingReads.map { pendingReadsById.getValue(it) },
+                )
             }
             if (dirtyPendingSaves.isNotEmpty()) {
-                dao.upsertPendingSavedStateMutations(dirtyPendingSaves.map { pendingSavesById.getValue(it) })
+                mayHavePendingSavedMutations.set(true)
+                LocalStoreBulkSql.bulkUpsertPendingSavedStateMutations(
+                    writableDb(),
+                    dirtyPendingSaves.map { pendingSavesById.getValue(it) },
+                )
             }
             if (readTrueIds.isNotEmpty()) {
                 readTrueIds.distinct().chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesReadState(it, true) }
@@ -407,12 +496,15 @@ class LocalStore internal constructor(
             if (overridesToUpsert.isNotEmpty()) {
                 val now = System.currentTimeMillis()
                 mayHaveReadOverrides.set(true)
-                dao.upsertArticleReadOverrides(overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) })
+                LocalStoreBulkSql.bulkUpsertArticleReadOverrides(
+                    writableDb(),
+                    overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) },
+                )
             }
             if (overridesToDelete.isNotEmpty() && mayHaveReadOverrides.get()) {
                 overridesToDelete.chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleReadOverrides(it) }
             }
-            patchCachedDetailsBatch(detailReadPatches, detailSavedPatches)
+            patchCachedDetailsBatch(detailReadPatches, detailSavedPatches, recoveredDetailsById)
             if (removedSave) pruneOrphanArticlesAndSearch()
             if (createdState || removedSave) pruneArticleStateHistory()
             changedIds
@@ -465,6 +557,10 @@ class LocalStore internal constructor(
         if (replaced) {
             bumpBothLibrarySnapshots()
             mayHaveReadOverrides.set(true)
+            mayHavePendingReadMutations.set(true)
+            mayHavePendingSavedMutations.set(true)
+            lastExpiredDetailSweepMs = 0L
+            ftsMetaCache.clear()
             notifyInvalidation("all")
         }
         return replaced
@@ -576,7 +672,10 @@ class LocalStore internal constructor(
         )
         val key = query.remoteKey()
         dao.clearArticleQueryEntries(key)
-        dao.upsertArticleQueryEntries(ids.mapIndexed { index, id -> ArticleQueryEntryEntity(key, id, index) })
+        LocalStoreBulkSql.bulkUpsertArticleQueryEntries(
+            writableDb(),
+            ids.mapIndexed { index, id -> ArticleQueryEntryEntity(key, id, index) },
+        )
         dao.upsertArticleRemoteKey(ArticleRemoteKeyEntity(key, nextCursor = null, endReached = true, updatedAt = 0))
     }
 
@@ -621,32 +720,41 @@ class LocalStore internal constructor(
     ): List<ArticleListItem> {
         val articles = database.withTransaction {
             val existingArticlesById = mutableMapOf<String, ArticleEntity>()
-            if (payload.data.isNotEmpty()) {
-                payload.data.map { it.id }.distinct().chunked(SQL_BATCH_SIZE).forEach { batch ->
+            val incomingIds = payload.data.map { it.id }
+            if (incomingIds.isNotEmpty()) {
+                incomingIds.distinct().chunked(SQL_BATCH_SIZE).forEach { batch ->
                     dao.readArticlesByIds(batch).forEach { existingArticlesById[it.id] = it }
                 }
             }
-            val effective = mergeArticleSnapshots(payload.data, existingArticlesById)
-            if (clearExisting) {
+            val (effective, createdState) = mergeArticleSnapshotsInternal(
+                articles = payload.data,
+                preloadedArticlesById = existingArticlesById,
+                skipArticleRowUpdates = true,
+            )
+            val queryEntriesUnchanged = clearExisting && dao.readArticleQueryEntryIds(queryKey) == incomingIds
+            if (clearExisting && !queryEntriesUnchanged) {
                 dao.clearArticleQueryEntries(queryKey)
             }
             if (payload.data.isNotEmpty()) {
                 val entities = effective.map { it.toEntity() }
                 val changedEntities = entities.filter { existingArticlesById[it.id] != it }
                 if (changedEntities.isNotEmpty()) {
-                    dao.upsertArticles(changedEntities)
+                    LocalStoreBulkSql.bulkUpsertArticles(writableDb(), changedEntities)
                     indexArticleMetadata(changedEntities)
                 }
-                val startPosition = if (clearExisting) 0 else dao.maxArticleQueryPosition(queryKey) + 1
-                dao.upsertArticleQueryEntries(
-                    payload.data.mapIndexed { index, article ->
-                        ArticleQueryEntryEntity(
-                            queryKey = queryKey,
-                            articleId = article.id,
-                            position = startPosition + index,
-                        )
-                    },
-                )
+                if (!queryEntriesUnchanged) {
+                    val startPosition = if (clearExisting) 0 else dao.maxArticleQueryPosition(queryKey) + 1
+                    LocalStoreBulkSql.bulkUpsertArticleQueryEntries(
+                        writableDb(),
+                        payload.data.mapIndexed { index, article ->
+                            ArticleQueryEntryEntity(
+                                queryKey = queryKey,
+                                articleId = article.id,
+                                position = startPosition + index,
+                            )
+                        },
+                    )
+                }
             }
             dao.upsertArticleRemoteKey(
                 ArticleRemoteKeyEntity(
@@ -656,11 +764,16 @@ class LocalStore internal constructor(
                     updatedAt = System.currentTimeMillis(),
                 ),
             )
-            if (dao.pruneArticleRemoteKeys(MAX_CACHED_ARTICLE_QUERIES) > 0) {
-                dao.pruneArticleQueryEntries()
+            var prunedArticles = false
+            if (!queryEntriesUnchanged) {
+                if (dao.pruneArticleRemoteKeys(MAX_CACHED_ARTICLE_QUERIES) > 0) {
+                    dao.pruneArticleQueryEntries()
+                }
+                prunedArticles = pruneOrphanArticlesAndSearch()
             }
-            pruneOrphanArticlesAndSearch()
-            pruneArticleStateHistory()
+            if (createdState || prunedArticles) {
+                pruneArticleStateHistory()
+            }
             effective
         }
         notifyInvalidation(TABLE_ARTICLES)
@@ -669,7 +782,11 @@ class LocalStore internal constructor(
 
     /** Accept server snapshots without adding search results to a paged query. */
     suspend fun reconcileArticleSnapshots(articles: List<ArticleListItem>): List<ArticleListItem> =
-        database.withTransaction { mergeArticleSnapshots(articles).also { pruneArticleStateHistory() } }
+        database.withTransaction {
+            val (projected, createdState) = mergeArticleSnapshotsInternal(articles)
+            if (createdState) pruneArticleStateHistory()
+            projected
+        }
 
     /**
      * Persists article list metadata during background offline sync so Room's
@@ -683,34 +800,39 @@ class LocalStore internal constructor(
             articles.map { it.id }.distinct().chunked(SQL_BATCH_SIZE).forEach { batch ->
                 dao.readArticlesByIds(batch).forEach { existingArticlesById[it.id] = it }
             }
-            val merged = mergeArticleSnapshots(articles, existingArticlesById)
+            val (merged, createdState) = mergeArticleSnapshotsInternal(
+                articles = articles,
+                preloadedArticlesById = existingArticlesById,
+                skipArticleRowUpdates = true,
+            )
             val entities = merged.map { it.toEntity() }
             val changedEntities = entities.filter { existingArticlesById[it.id] != it }
             if (changedEntities.isNotEmpty()) {
-                dao.upsertArticles(changedEntities)
+                LocalStoreBulkSql.bulkUpsertArticles(writableDb(), changedEntities)
                 indexArticleMetadata(changedEntities)
             }
-            pruneArticleStateHistory()
+            if (createdState) pruneArticleStateHistory()
             merged
         }
         notifyInvalidation(TABLE_ARTICLES)
         return effective
     }
 
-    private suspend fun mergeArticleSnapshots(
+    private suspend fun mergeArticleSnapshotsInternal(
         articles: List<ArticleListItem>,
         preloadedArticlesById: Map<String, ArticleEntity>? = null,
-    ): List<ArticleListItem> {
-        if (articles.isEmpty()) return emptyList()
+        skipArticleRowUpdates: Boolean = false,
+    ): Pair<List<ArticleListItem>, Boolean> {
+        if (articles.isEmpty()) return emptyList<ArticleListItem>() to false
         val allIds = articles.map { it.id }.distinct()
         val revisionsById = mutableMapOf<String, ArticleStateRevisionEntity>()
         val pendingReadsById = mutableMapOf<String, PendingReadStateMutationEntity>()
         val pendingSavesById = mutableMapOf<String, PendingSavedStateMutationEntity>()
         allIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
             dao.readArticleStateRevisions(batch).forEach { revisionsById[it.articleId] = it }
-            dao.readPendingReadStateMutationsByIds(batch).forEach { pendingReadsById[it.articleId] = it }
-            dao.readPendingSavedStateMutationsByIds(batch).forEach { pendingSavesById[it.articleId] = it }
         }
+        readPendingReadsByIdsFast(allIds, pendingReadsById)
+        readPendingSavesByIdsFast(allIds, pendingSavesById)
         val missingIds = allIds.filter { it !in revisionsById }
         val existingArticlesById = mutableMapOf<String, ArticleEntity>()
         val recoveredDetailsById = mutableMapOf<String, ArticleDetail>()
@@ -734,6 +856,7 @@ class LocalStore internal constructor(
             }
         }
 
+        var createdState = false
         var confirmedReadChanged = false
         val dirtyRevisions = mutableSetOf<String>()
         val dirtyPendingReads = mutableSetOf<String>()
@@ -768,6 +891,7 @@ class LocalStore internal constructor(
                 )
                 revisionsById[id] = state
                 dirtyRevisions += id
+                createdState = true
             }
             if (state.articleFeedId != article.feedId) {
                 state = state.copy(articleFeedId = article.feedId)
@@ -789,7 +913,9 @@ class LocalStore internal constructor(
                 }
                 val visible = pending?.read ?: nextRead.value
                 if (visible != null) {
-                    if (visible) readTrueIds += id else readFalseIds += id
+                    if (!skipArticleRowUpdates) {
+                        if (visible) readTrueIds += id else readFalseIds += id
+                    }
                     detailReadPatches[id] = visible to nextRead.revision
                 }
                 if (pending != null) {
@@ -813,7 +939,9 @@ class LocalStore internal constructor(
                 }
                 val visible = pending?.saved ?: nextSaved.value
                 if (visible != null) {
-                    if (visible) savedTrueIds += id else savedFalseIds += id
+                    if (!skipArticleRowUpdates) {
+                        if (visible) savedTrueIds += id else savedFalseIds += id
+                    }
                     detailSavedPatches[id] = visible to nextSaved.revision
                 }
             }
@@ -832,13 +960,24 @@ class LocalStore internal constructor(
             bumpBothLibrarySnapshots()
         }
         if (dirtyRevisions.isNotEmpty()) {
-            dao.upsertArticleStateRevisions(dirtyRevisions.map { revisionsById.getValue(it) })
+            LocalStoreBulkSql.bulkUpsertArticleStateRevisions(
+                writableDb(),
+                dirtyRevisions.map { revisionsById.getValue(it) },
+            )
         }
         if (dirtyPendingReads.isNotEmpty()) {
-            dao.upsertPendingReadStateMutations(dirtyPendingReads.map { pendingReadsById.getValue(it) })
+            mayHavePendingReadMutations.set(true)
+            LocalStoreBulkSql.bulkUpsertPendingReadStateMutations(
+                writableDb(),
+                dirtyPendingReads.map { pendingReadsById.getValue(it) },
+            )
         }
         if (dirtyPendingSaves.isNotEmpty()) {
-            dao.upsertPendingSavedStateMutations(dirtyPendingSaves.map { pendingSavesById.getValue(it) })
+            mayHavePendingSavedMutations.set(true)
+            LocalStoreBulkSql.bulkUpsertPendingSavedStateMutations(
+                writableDb(),
+                dirtyPendingSaves.map { pendingSavesById.getValue(it) },
+            )
         }
         if (readTrueIds.isNotEmpty()) {
             readTrueIds.distinct().chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesReadState(it, true) }
@@ -854,25 +993,34 @@ class LocalStore internal constructor(
         }
         if (overridesToUpsert.isNotEmpty()) {
             val now = System.currentTimeMillis()
-            dao.upsertArticleReadOverrides(overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) })
+            mayHaveReadOverrides.set(true)
+            LocalStoreBulkSql.bulkUpsertArticleReadOverrides(
+                writableDb(),
+                overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) },
+            )
         }
-        if (overridesToDelete.isNotEmpty()) {
+        if (overridesToDelete.isNotEmpty() && mayHaveReadOverrides.get()) {
             overridesToDelete.chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleReadOverrides(it) }
         }
-        patchCachedDetailsBatch(detailReadPatches, detailSavedPatches)
-        return projected
+        patchCachedDetailsBatch(detailReadPatches, detailSavedPatches, recoveredDetailsById)
+        return projected to createdState
     }
 
     private suspend fun patchCachedDetailsBatch(
         readPatches: Map<String, Pair<Boolean, Int?>>,
         savedPatches: Map<String, Pair<Boolean, Int?>>,
+        preDecodedById: Map<String, ArticleDetail> = emptyMap(),
     ) {
         if (readPatches.isEmpty() && savedPatches.isEmpty()) return
-        val idsToPatch = (readPatches.keys + savedPatches.keys).toList()
+        val idsToPatch = (readPatches.keys + savedPatches.keys).filter { id ->
+            val cached = readableTextCache[id]
+            cached == null || cached.writtenAt != ABSENT_DETAIL_STAMP
+        }
+        if (idsToPatch.isEmpty()) return
         val updated = mutableListOf<ArticleDetailEntity>()
         idsToPatch.chunked(SQL_BATCH_SIZE).forEach { batch ->
             dao.readArticleDetailsByIds(batch).forEach { entity ->
-                val detail = decodeDetail(entity) ?: return@forEach
+                val detail = preDecodedById[entity.id] ?: decodeDetail(entity) ?: return@forEach
                 val readPatch = readPatches[entity.id]
                 val savedPatch = savedPatches[entity.id]
                 val patched = detail.copy(
@@ -881,7 +1029,9 @@ class LocalStore internal constructor(
                     isSaved = savedPatch?.first ?: detail.isSaved,
                     savedRevision = if (savedPatch != null) savedPatch.second else detail.savedRevision,
                 )
-                updated += entity.copy(payloadJson = encodeArticleDetail(patched))
+                if (patched != detail) {
+                    updated += entity.copy(payloadJson = encodeArticleDetail(patched))
+                }
             }
         }
         if (updated.isNotEmpty()) dao.upsertArticleDetails(updated)
@@ -897,9 +1047,9 @@ class LocalStore internal constructor(
             val pendingSavesById = mutableMapOf<String, PendingSavedStateMutationEntity>()
             ids.chunked(SQL_BATCH_SIZE).forEach { batch ->
                 dao.readArticleStateRevisions(batch).forEach { revisionsById[it.articleId] = it }
-                dao.readPendingReadStateMutationsByIds(batch).forEach { pendingReadsById[it.articleId] = it }
-                dao.readPendingSavedStateMutationsByIds(batch).forEach { pendingSavesById[it.articleId] = it }
             }
+            readPendingReadsByIdsFast(ids, pendingReadsById)
+            readPendingSavesByIdsFast(ids, pendingSavesById)
             articles.map { article ->
                 val state = revisionsById[article.id]
                 article.copy(
@@ -1015,7 +1165,13 @@ class LocalStore internal constructor(
     /** The offline bulk choice is atomic and covers only articles available in the chosen scope. */
     suspend fun queueCachedArticlesRead(feedIds: List<String>, allFeeds: Boolean): List<String> {
         val marked = database.withTransaction {
-            val pending = dao.readPendingReadStateMutations().associateBy { it.articleId }
+            val pending = if (mayHavePendingReadMutations.get()) {
+                val list = dao.readPendingReadStateMutations()
+                if (list.isEmpty()) mayHavePendingReadMutations.set(false)
+                list.associateBy { it.articleId }
+            } else {
+                emptyMap()
+            }
             val feedIdSet = if (allFeeds) emptySet() else feedIds.toSet()
             val unread = dao.readArticleStatesByFeeds(feedIds, allFeeds).filter { row ->
                 (allFeeds || row.feedId in feedIdSet) &&
@@ -1033,8 +1189,8 @@ class LocalStore internal constructor(
                 val missingIds = missingStateRows.map { it.state.articleId }
                 val pendingSaves = mutableMapOf<String, PendingSavedStateMutationEntity>()
                 val articlesById = mutableMapOf<String, ArticleEntity>()
+                readPendingSavesByIdsFast(missingIds, pendingSaves)
                 missingIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
-                    dao.readPendingSavedStateMutationsByIds(batch).forEach { pendingSaves[it.articleId] = it }
                     dao.readArticlesByIds(batch).forEach { articlesById[it.id] = it }
                 }
                 missingIds.associateWith { id ->
@@ -1057,7 +1213,7 @@ class LocalStore internal constructor(
                 }
             }
 
-            val scopesByFeedId = counts.captureReadScopes(unread.map { row ->
+            val capturedScopes = counts.captureReadScopesBatch(unread.map { row ->
                 row.feedId ?: row.state.articleFeedId ?: detailsById[row.state.articleId]?.feedId
             })
 
@@ -1066,7 +1222,7 @@ class LocalStore internal constructor(
             val mutations = ArrayList<PendingReadStateMutationEntity>(unread.size)
             val updatedRevisions = ArrayList<ArticleStateRevisionEntity>(unread.size)
             val updatedDetails = mutableListOf<ArticleDetailEntity>()
-            val countChanges = ArrayList<Triple<String?, Boolean?, Boolean?>>(unread.size)
+            val countChanges = ArrayList<Triple<ReadCountScope?, Boolean?, Boolean?>>(unread.size)
 
             for (row in unread) {
                 val articleId = row.state.articleId
@@ -1074,10 +1230,16 @@ class LocalStore internal constructor(
                 val state = if (row.hasStateRecord) row.state else recoveredStates.getValue(articleId)
                 val detailEntity = detailsById[articleId]
                 val resolvedFeedId = row.feedId ?: state.articleFeedId ?: detailEntity?.feedId
-                val scopeJson = if (previous == null && state.confirmedReadState != null) {
-                    scopesByFeedId[resolvedFeedId]
+                val useCaptured = previous == null && state.confirmedReadState != null
+                val scopeJson = if (useCaptured) {
+                    capturedScopes.jsonByFeedId[resolvedFeedId]
                 } else {
                     previous?.countScopeJson
+                }
+                val scopeObj = if (useCaptured) {
+                    capturedScopes.scopeByFeedId[resolvedFeedId]
+                } else {
+                    counts.decodeReadScope(previous?.countScopeJson)
                 }
                 val queued = PendingReadStateMutationEntity(
                     articleId = articleId,
@@ -1101,17 +1263,19 @@ class LocalStore internal constructor(
                         }
                     }
                 }
-                countChanges += Triple(queued.countScopeJson, previous?.read ?: state.confirmedReadState, true)
+                countChanges += Triple(scopeObj, previous?.read ?: state.confirmedReadState, true)
             }
 
             mayHaveReadOverrides.set(true)
-            dao.upsertArticleReadOverrides(overrides)
+            mayHavePendingReadMutations.set(true)
+            val db = writableDb()
+            LocalStoreBulkSql.bulkUpsertArticleReadOverrides(db, overrides)
             unreadIds.chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesReadState(it, true) }
             if (updatedDetails.isNotEmpty()) dao.upsertArticleDetails(updatedDetails)
-            dao.upsertPendingReadStateMutations(mutations)
-            dao.upsertArticleStateRevisions(updatedRevisions)
-            counts.recordBatchedLocalReadChanges(countChanges)
-            pruneArticleStateHistory()
+            LocalStoreBulkSql.bulkUpsertPendingReadStateMutations(db, mutations)
+            LocalStoreBulkSql.bulkUpsertArticleStateRevisions(db, updatedRevisions)
+            counts.recordBatchedLocalReadChanges(countChanges, capturedScopes)
+            if (missingStateRows.isNotEmpty()) pruneArticleStateHistory()
             unreadIds
         }
         if (marked.isNotEmpty()) {
@@ -1140,6 +1304,7 @@ class LocalStore internal constructor(
             countScopeJson = if (previous == null && state.confirmedReadState != null) counts.captureReadScope(articleFeedId(articleId)) else previous?.countScopeJson,
         )
         mayHaveReadOverrides.set(true)
+        mayHavePendingReadMutations.set(true)
         dao.upsertArticleReadOverride(articleId.toReadOverride(read))
         dao.updateArticleReadState(articleId, read)
         if (detailEntity != null && detail != null) {
@@ -1188,6 +1353,7 @@ class LocalStore internal constructor(
                 previousState = previousState,
                 updatedAt = System.currentTimeMillis(),
             )
+            mayHavePendingSavedMutations.set(true)
             dao.updateArticleSavedState(articleId, saved)
             if (detailEntity != null && detail != null) {
                 dao.upsertArticleDetail(
@@ -1262,9 +1428,10 @@ class LocalStore internal constructor(
                 if (visible != null) overrides += state.articleId.toReadOverride(visible)
                 if (visible == false && feedId != null) unreadArticleFeeds[state.articleId] = feedId
             }
-            dao.upsertArticleStateRevisions(states)
+            val db = writableDb()
+            LocalStoreBulkSql.bulkUpsertArticleStateRevisions(db, states)
             if (overrides.isNotEmpty()) mayHaveReadOverrides.set(true)
-            dao.upsertArticleReadOverrides(overrides)
+            LocalStoreBulkSql.bulkUpsertArticleReadOverrides(db, overrides)
             BulkReadReconciliation(unreadArticleFeeds, affectedArticleIds)
         }
         bumpBothLibrarySnapshots()
@@ -1432,19 +1599,44 @@ class LocalStore internal constructor(
      */
     suspend fun writeArticleDetails(details: List<ArticleDetail>): List<ArticleDetail> {
         if (details.isEmpty()) return emptyList()
+        val dedupedDetails = if (details.size <= 1) details else {
+            val byId = LinkedHashMap<String, ArticleDetail>(details.size)
+            for (d in details) byId[d.id] = d
+            byId.values.toList()
+        }
+        val changedTextIds = mutableListOf<String>()
         val storedList = database.withTransaction {
-            val allIds = details.map { it.id }.distinct()
+            val allIds = dedupedDetails.map { it.id }
             val revisionsById = mutableMapOf<String, ArticleStateRevisionEntity>()
             val pendingReadsById = mutableMapOf<String, PendingReadStateMutationEntity>()
             val pendingSavesById = mutableMapOf<String, PendingSavedStateMutationEntity>()
             val existingArticlesById = mutableMapOf<String, ArticleEntity>()
-            val existingFtsById = mutableMapOf<String, ArticleSearchMetaRow>()
+            val existingFtsById = mutableMapOf<String, FtsMetaEntry>()
+            val uncachedFtsIds = mutableListOf<String>()
+            for (id in allIds) {
+                val cached = ftsMetaCache[id]
+                if (cached != null) existingFtsById[id] = cached else uncachedFtsIds += id
+            }
             allIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
                 dao.readArticleStateRevisions(batch).forEach { revisionsById[it.articleId] = it }
-                dao.readPendingReadStateMutationsByIds(batch).forEach { pendingReadsById[it.articleId] = it }
-                dao.readPendingSavedStateMutationsByIds(batch).forEach { pendingSavesById[it.articleId] = it }
                 dao.readArticlesByIds(batch).forEach { existingArticlesById[it.id] = it }
-                dao.readArticleSearchMeta(batch).forEach { existingFtsById[it.articleId] = it }
+            }
+            readPendingReadsByIdsFast(allIds, pendingReadsById)
+            readPendingSavesByIdsFast(allIds, pendingSavesById)
+            if (uncachedFtsIds.isNotEmpty()) {
+                uncachedFtsIds.chunked(SQL_BATCH_SIZE).forEach { batch ->
+                    dao.readArticleSearchMeta(batch).forEach { row ->
+                        val entry = FtsMetaEntry(
+                            title = row.title,
+                            excerpt = row.excerpt,
+                            contentHash = row.contentText.hashCode(),
+                            contentLength = row.contentText.length,
+                            contentText = row.contentText,
+                        )
+                        existingFtsById[row.articleId] = entry
+                        cacheFtsMeta(row.articleId, entry)
+                    }
+                }
             }
 
             val now = System.currentTimeMillis()
@@ -1460,13 +1652,13 @@ class LocalStore internal constructor(
             val overridesToUpsert = mutableMapOf<String, Boolean>()
             val overridesToDelete = mutableSetOf<String>()
             val updatedArticleRows = mutableMapOf<String, ArticleEntity>()
-            val detailEntities = ArrayList<ArticleDetailEntity>(details.size)
+            val detailEntities = ArrayList<ArticleDetailEntity>(dedupedDetails.size)
             val ftsToDelete = mutableListOf<String>()
             val ftsToInsert = mutableListOf<ArticleSearchFtsEntity>()
-            val writtenTextEntries = ArrayList<Pair<String, ReadableTextEntry>>(details.size)
-            val result = ArrayList<ArticleDetail>(details.size)
+            val writtenTextEntries = ArrayList<Pair<String, ReadableTextEntry>>(dedupedDetails.size)
+            val result = ArrayList<ArticleDetail>(dedupedDetails.size)
 
-            for (detail in details) {
+            for (detail in dedupedDetails) {
                 val id = detail.id
                 var state = revisionsById[id]
                 val existingArticle = existingArticlesById[id]
@@ -1506,7 +1698,7 @@ class LocalStore internal constructor(
                     dirtyPendingReads += id
                 }
                 val visibleRead = pendingRead?.read ?: nextRead.value
-                if (visibleRead != null) {
+                if (visibleRead != null && existingArticle != null && existingArticle.isRead != visibleRead) {
                     if (visibleRead) readTrueIds += id else readFalseIds += id
                 }
                 if (pendingRead != null) {
@@ -1529,7 +1721,7 @@ class LocalStore internal constructor(
                     dirtyPendingSaves += id
                 }
                 val visibleSaved = pendingSave?.saved ?: nextSaved.value
-                if (visibleSaved != null) {
+                if (visibleSaved != null && existingArticle != null && existingArticle.isSaved != visibleSaved) {
                     if (visibleSaved) savedTrueIds += id else savedFalseIds += id
                 }
 
@@ -1572,11 +1764,14 @@ class LocalStore internal constructor(
                 val boundedBody = if (body.length > MAX_FTS_BODY_CHARS) body.substring(0, MAX_FTS_BODY_CHARS) else body
                 val existingFts = existingFtsById[stored.id]
                 val excerpt = stored.excerpt.orEmpty()
-                if (existingFts == null ||
-                    existingFts.title != stored.title ||
-                    existingFts.excerpt != excerpt ||
-                    existingFts.contentText != boundedBody
-                ) {
+                val bodyHash = boundedBody.hashCode()
+                val ftsMatches = existingFts != null &&
+                    existingFts.title == stored.title &&
+                    existingFts.excerpt == excerpt &&
+                    existingFts.contentLength == boundedBody.length &&
+                    existingFts.contentHash == bodyHash &&
+                    existingFts.contentText == boundedBody
+                if (!ftsMatches) {
                     if (existingFts != null) ftsToDelete += stored.id
                     ftsToInsert += ArticleSearchFtsEntity(
                         articleId = stored.id,
@@ -1584,7 +1779,9 @@ class LocalStore internal constructor(
                         excerpt = excerpt,
                         contentText = boundedBody,
                     )
-                    existingFtsById[stored.id] = ArticleSearchMetaRow(stored.id, stored.title, excerpt, boundedBody)
+                    val nextMeta = FtsMetaEntry(stored.title, excerpt, bodyHash, boundedBody.length, boundedBody)
+                    existingFtsById[stored.id] = nextMeta
+                    cacheFtsMeta(stored.id, nextMeta)
                 }
             }
 
@@ -1592,17 +1789,29 @@ class LocalStore internal constructor(
                 counts.invalidateCountSnapshot()
                 bumpBothLibrarySnapshots()
             }
+            val db = writableDb()
             if (dirtyRevisions.isNotEmpty()) {
-                dao.upsertArticleStateRevisions(dirtyRevisions.map { revisionsById.getValue(it) })
+                LocalStoreBulkSql.bulkUpsertArticleStateRevisions(
+                    db,
+                    dirtyRevisions.map { revisionsById.getValue(it) },
+                )
             }
             if (dirtyPendingReads.isNotEmpty()) {
-                dao.upsertPendingReadStateMutations(dirtyPendingReads.map { pendingReadsById.getValue(it) })
+                mayHavePendingReadMutations.set(true)
+                LocalStoreBulkSql.bulkUpsertPendingReadStateMutations(
+                    db,
+                    dirtyPendingReads.map { pendingReadsById.getValue(it) },
+                )
             }
             if (dirtyPendingSaves.isNotEmpty()) {
-                dao.upsertPendingSavedStateMutations(dirtyPendingSaves.map { pendingSavesById.getValue(it) })
+                mayHavePendingSavedMutations.set(true)
+                LocalStoreBulkSql.bulkUpsertPendingSavedStateMutations(
+                    db,
+                    dirtyPendingSaves.map { pendingSavesById.getValue(it) },
+                )
             }
             if (updatedArticleRows.isNotEmpty()) {
-                dao.upsertArticles(updatedArticleRows.values.toList())
+                LocalStoreBulkSql.bulkUpsertArticles(db, updatedArticleRows.values.toList())
             }
             val remainingReadTrue = readTrueIds.filter { it !in updatedArticleRows }.distinct()
             val remainingReadFalse = readFalseIds.filter { it !in updatedArticleRows }.distinct()
@@ -1614,7 +1823,10 @@ class LocalStore internal constructor(
             if (remainingSavedFalse.isNotEmpty()) remainingSavedFalse.chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesSavedState(it, false) }
             if (overridesToUpsert.isNotEmpty()) {
                 mayHaveReadOverrides.set(true)
-                dao.upsertArticleReadOverrides(overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) })
+                LocalStoreBulkSql.bulkUpsertArticleReadOverrides(
+                    db,
+                    overridesToUpsert.map { (id, r) -> ArticleReadOverrideEntity(id, r, now) },
+                )
             }
             if (overridesToDelete.isNotEmpty() && mayHaveReadOverrides.get()) {
                 overridesToDelete.chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleReadOverrides(it) }
@@ -1624,24 +1836,33 @@ class LocalStore internal constructor(
                 if (ftsToDelete.isNotEmpty()) {
                     ftsToDelete.distinct().chunked(SQL_BATCH_SIZE).forEach { dao.deleteArticleSearchFtsByIds(it) }
                 }
-                dao.insertArticleSearchFts(ftsToInsert)
+                LocalStoreBulkSql.bulkInsertArticleSearchFts(db, ftsToInsert)
             }
 
             var clearedExpired = false
-            for (expired in dao.readExpiredArticleDetails(now - MAX_ARTICLE_DETAIL_AGE_MS)) {
-                val cached = decodeArticleDetail(expired.payloadJson)
-                if (cached?.isSaved != true) {
-                    dao.clearArticleDetail(expired.id)
-                    readableTextCache[expired.id] = ReadableTextEntry(ABSENT_DETAIL_STAMP, false)
-                    clearedExpired = true
+            val lastSweep = lastExpiredDetailSweepMs
+            if (lastSweep == 0L || now < lastSweep || now - lastSweep >= EXPIRED_DETAIL_SWEEP_INTERVAL_MS) {
+                val expiredList = dao.readExpiredArticleDetails(now - MAX_ARTICLE_DETAIL_AGE_MS)
+                for (expired in expiredList) {
+                    val cached = decodeArticleDetail(expired.payloadJson)
+                    if (cached?.isSaved != true) {
+                        dao.clearArticleDetail(expired.id)
+                        readableTextCache[expired.id] = ReadableTextEntry(ABSENT_DETAIL_STAMP, false)
+                        changedTextIds += expired.id
+                        clearedExpired = true
+                    }
                 }
+                if (expiredList.isEmpty()) lastExpiredDetailSweepMs = now
             }
-            writtenTextEntries.forEach { (id, entry) -> readableTextCache[id] = entry }
+            writtenTextEntries.forEach { (id, entry) ->
+                readableTextCache[id] = entry
+                changedTextIds += id
+            }
             if (clearedExpired) pruneOrphanArticlesAndSearch()
             if (createdAnyState || clearedExpired) pruneArticleStateHistory()
             result
         }
-        detailTextGeneration.update { it + 1 }
+        notifyArticleTextChanged(changedTextIds)
         notifyInvalidation(TABLE_ARTICLE_DETAILS)
         return storedList
     }
@@ -1662,16 +1883,30 @@ class LocalStore internal constructor(
     fun observePendingArticleChanges(): Flow<Int> = dao.observePendingArticleChanges().distinctUntilChanged()
 
     /** Only persisted, reopenable body content counts, independent of bookmark state. */
-    fun observeArticleTextAvailability(articleId: String): Flow<Boolean> =
-        detailTextGeneration.map {
-            val cached = readableTextCache[articleId]
-            val now = System.currentTimeMillis()
-            when {
-                cached != null && cached.writtenAt == ABSENT_DETAIL_STAMP -> false
-                cached != null && now - cached.writtenAt <= MAX_ARTICLE_DETAIL_AGE_MS -> cached.hasReadableText
-                else -> resolveAndCacheReadableText(articleId)
+    fun observeArticleTextAvailability(articleId: String): Flow<Boolean> = flow {
+        val signal = synchronized(articleTextSignalsLock) {
+            val entry = articleTextSignals.getOrPut(articleId) { ArticleTextSignal() }
+            entry.refCount += 1
+            entry
+        }
+        try {
+            signal.flow.collect {
+                val cached = readableTextCache[articleId]
+                val now = System.currentTimeMillis()
+                val available = when {
+                    cached != null && cached.writtenAt == ABSENT_DETAIL_STAMP -> false
+                    cached != null && now - cached.writtenAt <= MAX_ARTICLE_DETAIL_AGE_MS -> cached.hasReadableText
+                    else -> resolveAndCacheReadableText(articleId)
+                }
+                emit(available)
             }
-        }.distinctUntilChanged().flowOn(Dispatchers.IO)
+        } finally {
+            synchronized(articleTextSignalsLock) {
+                signal.refCount -= 1
+                if (signal.refCount <= 0) articleTextSignals.remove(articleId, signal)
+            }
+        }
+    }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
     private suspend fun resolveAndCacheReadableText(articleId: String): Boolean {
         val entity = dao.readArticleDetail(articleId)
@@ -1747,6 +1982,7 @@ class LocalStore internal constructor(
 
     suspend fun savedArticleIdsWithoutText(): List<String> = withContext(processingDispatcher) {
         dao.readSavedArticleContent().mapNotNull { row ->
+            if (peekArticleTextAvailability(row.id) == true) return@mapNotNull null
             val detail = row.payloadJson?.let(::decodeArticleDetail)
             row.id.takeUnless { detail?.hasReadableText() == true || detail?.contentStatus == "failed" }
         }
@@ -1782,17 +2018,41 @@ class LocalStore internal constructor(
         articleDetailWrittenAt(articleId)?.let { System.currentTimeMillis() - it < maxAgeMs } == true
 
     override suspend fun readArticleDetail(articleId: String): ArticleDetail? = withContext(processingDispatcher) {
-        readableArticleDetail(dao.readArticleDetail(articleId))
+        readableArticleDetailFromJoined(dao.readArticleDetailWithState(articleId))
     }
 
-    /** Reads, projects, and checks TTL freshness of a cached article detail in one lookup. */
+    /** Reads, projects, and checks TTL freshness of a cached article detail in one SQLite query. */
     suspend fun readArticleDetailWithFreshness(articleId: String, maxAgeMs: Long): CachedArticleDetail? =
         withContext(processingDispatcher) {
-            val entity = dao.readArticleDetail(articleId) ?: return@withContext null
-            val detail = readableArticleDetail(entity) ?: return@withContext null
-            val isFresh = System.currentTimeMillis() - entity.writtenAt < maxAgeMs
+            val row = dao.readArticleDetailWithState(articleId) ?: return@withContext null
+            val detail = readableArticleDetailFromJoined(row) ?: return@withContext null
+            val isFresh = System.currentTimeMillis() - row.writtenAt < maxAgeMs
             CachedArticleDetail(detail, isFresh)
         }
+
+    private suspend fun readableArticleDetailFromJoined(row: ArticleDetailWithStateRow?): ArticleDetail? {
+        row ?: return null
+        val parsed = decodeArticleDetail(row.payloadJson)?.let { detail ->
+            detail.copy(
+                isRead = row.pendingRead ?: row.confirmedReadState ?: detail.isRead,
+                isSaved = row.pendingSaved ?: row.confirmedSavedState ?: detail.isSaved,
+                readRevision = if (row.confirmedReadState != null) row.readRevision else detail.readRevision,
+                savedRevision = if (row.confirmedSavedState != null) row.savedRevision else detail.savedRevision,
+            )
+        }
+        if (System.currentTimeMillis() - row.writtenAt > MAX_ARTICLE_DETAIL_AGE_MS) {
+            if (parsed?.isSaved == true || dao.isLegacyOfflineArticle(row.id)) return parsed
+            database.withTransaction {
+                dao.clearArticleDetail(row.id)
+                readableTextCache[row.id] = ReadableTextEntry(ABSENT_DETAIL_STAMP, false)
+                pruneOrphanArticlesAndSearch()
+                pruneArticleStateHistory()
+            }
+            notifyArticleTextChanged(listOf(row.id))
+            return null
+        }
+        return parsed
+    }
 
     private suspend fun readableArticleDetail(detail: ArticleDetailEntity?): ArticleDetail? {
         detail ?: return null
@@ -1807,7 +2067,7 @@ class LocalStore internal constructor(
                 pruneOrphanArticlesAndSearch()
                 pruneArticleStateHistory()
             }
-            detailTextGeneration.update { it + 1 }
+            notifyArticleTextChanged(listOf(detail.id))
             return null
         }
         return parsed
@@ -1820,7 +2080,7 @@ class LocalStore internal constructor(
             pruneOrphanArticlesAndSearch()
             pruneArticleStateHistory()
         }
-        detailTextGeneration.update { it + 1 }
+        notifyArticleTextChanged(listOf(articleId))
         notifyInvalidation(TABLE_ARTICLE_DETAILS)
     }
 
@@ -1831,7 +2091,7 @@ class LocalStore internal constructor(
             pruneOrphanArticlesAndSearch()
             pruneArticleStateHistory()
         }
-        detailTextGeneration.update { it + 1 }
+        notifyAllArticleTextChanged()
         notifyInvalidation(TABLE_ARTICLE_DETAILS)
     }
 
@@ -1850,35 +2110,66 @@ class LocalStore internal constructor(
         val term = query.trim()
         if (term.isEmpty()) return emptyList()
         val ftsQuery = buildFtsMatchQuery(term)
-        suspend fun runQuery(batch: List<String>, allCategories: Boolean): List<ArticleEntity> =
-            if (ftsQuery != null) {
-                dao.searchArticlesFts(ftsQuery, batch, allCategories, limit)
+        if (categoryIds == null) {
+            return if (ftsQuery != null) {
+                dao.searchArticlesFtsAll(ftsQuery, limit)
             } else {
-                dao.searchArticles(term, batch, allCategories, limit)
+                dao.searchArticles(term, emptyList(), true, limit).map { it.toModel() }
             }
-
-        if (categoryIds == null) return runQuery(emptyList(), true).map { it.toModel() }
+        }
+        if (categoryIds.isEmpty()) return emptyList()
         // Room expands IN lists into bind parameters. Bound each query on older SQLite versions.
         val batches = categoryIds.chunked(900)
-        val matches = batches.flatMap { runQuery(it, false) }
+        if (ftsQuery != null) {
+            val matches = batches.flatMap { dao.searchArticlesFtsByCategories(ftsQuery, it, limit) }
+            return if (batches.size <= 1) matches else matches.sortedWith(
+                compareByDescending<ArticleListItem> { it.displayedAt ?: it.publishedAt }.thenByDescending { it.id },
+            ).take(limit)
+        }
+        val matches = batches.flatMap { dao.searchArticles(term, it, false, limit) }
         val ordered = if (batches.size <= 1) matches else matches.sortedWith(
             compareByDescending<ArticleEntity> { it.displayedAt ?: it.publishedAt }.thenByDescending { it.id },
         )
         return ordered.take(limit).map { it.toModel() }
     }
 
-    private suspend fun pruneOrphanArticlesAndSearch() {
+    private suspend fun pruneOrphanArticlesAndSearch(): Boolean {
         if (dao.pruneOrphanArticles() > 0) {
             dao.pruneOrphanArticleSearchFts()
+            ftsMetaCache.clear()
+            return true
         }
+        return false
+    }
+
+    private fun cacheFtsMeta(articleId: String, entry: FtsMetaEntry) {
+        if (ftsMetaCache.size >= MAX_FTS_META_CACHE_ENTRIES) ftsMetaCache.clear()
+        ftsMetaCache[articleId] = entry
     }
 
     private suspend fun indexArticleMetadata(articles: List<ArticleEntity>) {
         if (articles.isEmpty()) return
+        val db = writableDb()
         for (batch in articles.chunked(500)) {
-            val ids = batch.map { it.id }
-            val existingById = dao.readArticleSearchMeta(ids)
-                .associateBy { it.articleId }
+            val existingById = HashMap<String, FtsMetaEntry>(batch.size * 2)
+            val missingIds = mutableListOf<String>()
+            for (article in batch) {
+                val cached = ftsMetaCache[article.id]
+                if (cached != null) existingById[article.id] = cached else missingIds += article.id
+            }
+            if (missingIds.isNotEmpty()) {
+                dao.readArticleSearchMeta(missingIds).forEach { row ->
+                    val entry = FtsMetaEntry(
+                        title = row.title,
+                        excerpt = row.excerpt,
+                        contentHash = row.contentText.hashCode(),
+                        contentLength = row.contentText.length,
+                        contentText = row.contentText,
+                    )
+                    existingById[row.articleId] = entry
+                    cacheFtsMeta(row.articleId, entry)
+                }
+            }
             val changed = batch.filter { article ->
                 val existing = existingById[article.id]
                 existing == null ||
@@ -1892,16 +2183,21 @@ class LocalStore internal constructor(
             if (changedExistingIds.isNotEmpty()) {
                 dao.deleteArticleSearchFtsByIds(changedExistingIds)
             }
-            dao.insertArticleSearchFts(
-                changed.map { article ->
-                    ArticleSearchFtsEntity(
-                        articleId = article.id,
-                        title = article.title,
-                        excerpt = article.excerpt.orEmpty(),
-                        contentText = existingById[article.id]?.contentText.orEmpty(),
-                    )
-                },
-            )
+            val entries = changed.map { article ->
+                val excerpt = article.excerpt.orEmpty()
+                val contentText = existingById[article.id]?.contentText.orEmpty()
+                cacheFtsMeta(
+                    article.id,
+                    FtsMetaEntry(article.title, excerpt, contentText.hashCode(), contentText.length, contentText),
+                )
+                ArticleSearchFtsEntity(
+                    articleId = article.id,
+                    title = article.title,
+                    excerpt = excerpt,
+                    contentText = contentText,
+                )
+            }
+            LocalStoreBulkSql.bulkInsertArticleSearchFts(db, entries)
         }
     }
 
@@ -1912,14 +2208,34 @@ class LocalStore internal constructor(
         // Queries containing literal symbols like "50%" or "C++" cannot be
         // represented accurately by unicode61 token prefixes; fall back to
         // exact substring matching across title, excerpt, and cached body.
-        if (FTS_NON_WORD_SYMBOL_REGEX.containsMatchIn(raw)) return null
-        val tokens = FTS_TOKEN_REGEX.findAll(raw)
-            .map { it.value }
-            .filter(String::isNotBlank)
-            .take(12)
-            .toList()
-        if (tokens.isEmpty()) return null
-        return tokens.joinToString(" ") { "$it*" }
+        val len = raw.length
+        val out = StringBuilder(len + 16)
+        var tokenCount = 0
+        var tokenStart = -1
+        for (i in 0 until len) {
+            val ch = raw[i]
+            if (Character.isLetterOrDigit(ch)) {
+                if (tokenStart < 0) tokenStart = i
+            } else {
+                if (tokenStart >= 0) {
+                    if (tokenCount < 12) {
+                        if (tokenCount > 0) out.append(' ')
+                        out.append(raw, tokenStart, i).append('*')
+                        tokenCount += 1
+                    }
+                    tokenStart = -1
+                }
+                if (ch != '\'' && ch != '-' && !Character.isWhitespace(ch)) {
+                    return null
+                }
+            }
+        }
+        if (tokenStart >= 0 && tokenCount < 12) {
+            if (tokenCount > 0) out.append(' ')
+            out.append(raw, tokenStart, len).append('*')
+            tokenCount += 1
+        }
+        return if (tokenCount == 0) null else out.toString()
     }
 
     override suspend fun clearAll() {
@@ -1946,7 +2262,7 @@ class LocalStore internal constructor(
                 }
                 if (expired.isNotEmpty()) {
                     evicted = dao.deleteArticleStateRevisions(expired) > 0 || evicted
-                    dao.deleteArticleReadOverrides(expired)
+                    if (mayHaveReadOverrides.get()) dao.deleteArticleReadOverrides(expired)
                 }
                 beforeRowId = batch.lastOrNull()?.writeOrder
             } while (beforeRowId != null)
@@ -1974,8 +2290,12 @@ class LocalStore internal constructor(
         articleStateEpoch.incrementAndGet()
         bumpBothLibrarySnapshots()
         mayHaveReadOverrides.set(false)
+        mayHavePendingReadMutations.set(false)
+        mayHavePendingSavedMutations.set(false)
+        lastExpiredDetailSweepMs = 0L
         readableTextCache.clear()
-        detailTextGeneration.update { it + 1 }
+        ftsMetaCache.clear()
+        notifyAllArticleTextChanged()
         dao.clearCategories()
         dao.clearFeeds()
         dao.clearArticles()
@@ -2029,12 +2349,13 @@ class LocalStore internal constructor(
                     dao.clearArticleSearchFts()
                     dao.clearArticleQueryEntries()
                     dao.clearArticleRemoteKeys()
+                    ftsMetaCache.clear()
                 }
 
                 TABLE_ARTICLE_DETAILS -> {
                     dao.clearArticleDetails()
                     readableTextCache.clear()
-                    detailTextGeneration.update { it + 1 }
+                    notifyAllArticleTextChanged()
                 }
                 TABLE_ARTICLE_READ_OVERRIDES -> {
                     dao.clearArticleReadOverrides()
@@ -2173,8 +2494,8 @@ class LocalStore internal constructor(
         private const val SQL_BATCH_SIZE = 250
         private const val ABSENT_DETAIL_STAMP = -1L
         private const val MAX_FTS_BODY_CHARS = 65_536
-        private val FTS_TOKEN_REGEX = Regex("[\\p{L}\\p{N}]+")
-        private val FTS_NON_WORD_SYMBOL_REGEX = Regex("[^\\p{L}\\p{N}\\s'\\-]")
+        private const val MAX_FTS_META_CACHE_ENTRIES = 2_000
+        private const val EXPIRED_DETAIL_SWEEP_INTERVAL_MS = 60_000L
         private val HTML_TAG_REGEX = Regex("<[^>]+>")
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val NON_TEXT_BLOCK_HINT_REGEX = Regex(

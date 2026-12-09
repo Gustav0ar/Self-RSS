@@ -12,26 +12,47 @@ private const val MAX_URL_CACHE_ENTRIES = 64
 
 private data class ParsedApiBase(
     val url: HttpUrl,
-    val nonBlankSegments: List<String>,
+    val encodedPrefix: String,
 )
 
 private val apiBaseCache = ConcurrentHashMap<String, ParsedApiBase>()
 private val configuredBaseCache = ConcurrentHashMap<String, ConfiguredApiBaseUrl>()
+@Volatile private var lastApiBaseEntry: Pair<String, ParsedApiBase>? = null
+@Volatile private var lastConfiguredBaseEntry: Pair<String, ConfiguredApiBaseUrl>? = null
+
+private fun normalizeEncodedPrefix(url: HttpUrl): String {
+    val raw = url.encodedPath
+    val trimmed = raw.trimEnd('/')
+    return if (trimmed == "/") "" else trimmed
+}
 
 private fun cachedParsedApiBase(rawBaseUrl: String): ParsedApiBase {
-    apiBaseCache[rawBaseUrl]?.let { return it }
+    lastApiBaseEntry?.let { (key, value) -> if (key == rawBaseUrl) return value }
+    apiBaseCache[rawBaseUrl]?.let {
+        lastApiBaseEntry = rawBaseUrl to it
+        return it
+    }
     val url = computeApiBaseUrlToHttpUrl(rawBaseUrl)
-    val parsed = ParsedApiBase(url = url, nonBlankSegments = url.pathSegments.filter(String::isNotBlank))
+    val parsed = ParsedApiBase(
+        url = url,
+        encodedPrefix = normalizeEncodedPrefix(url),
+    )
     if (apiBaseCache.size >= MAX_URL_CACHE_ENTRIES) apiBaseCache.clear()
     apiBaseCache[rawBaseUrl] = parsed
+    lastApiBaseEntry = rawBaseUrl to parsed
     return parsed
 }
 
 private fun cachedConfiguredBase(rawBaseUrl: String): ConfiguredApiBaseUrl {
-    configuredBaseCache[rawBaseUrl]?.let { return it }
+    lastConfiguredBaseEntry?.let { (key, value) -> if (key == rawBaseUrl) return value }
+    configuredBaseCache[rawBaseUrl]?.let {
+        lastConfiguredBaseEntry = rawBaseUrl to it
+        return it
+    }
     val parsed = parseConfiguredApiBaseUrl(rawBaseUrl)
     if (configuredBaseCache.size >= MAX_URL_CACHE_ENTRIES) configuredBaseCache.clear()
     configuredBaseCache[rawBaseUrl] = parsed
+    lastConfiguredBaseEntry = rawBaseUrl to parsed
     return parsed
 }
 
@@ -89,13 +110,33 @@ private fun parseConfiguredApiBaseUrl(rawBaseUrl: String): ConfiguredApiBaseUrl 
 
     val pathSegments = configuredApiPathSegments(uri.path.orEmpty())
     val url = buildHttpUrl(scheme = scheme, host = host, port = uri.port, pathSegments = pathSegments)
-    return ConfiguredApiBaseUrl(url = url, explicitPort = uri.port, pathSegments = pathSegments)
+    return ConfiguredApiBaseUrl(
+        url = url,
+        explicitPort = uri.port,
+        pathSegments = pathSegments,
+        encodedPrefix = normalizeEncodedPrefix(url),
+    )
 }
 
 fun apiEndpointUrl(baseUrl: String, endpointPath: String): HttpUrl {
     val base = cachedParsedApiBase(baseUrl).url
     val builder = base.newBuilder()
     endpointPath.pathSegments().forEach { builder.addPathSegment(it) }
+    return builder.build()
+}
+
+private fun matchesEncodedPrefix(path: String, prefix: String): Boolean {
+    if (prefix.isEmpty()) return true
+    if (!path.startsWith(prefix)) return false
+    return path.length == prefix.length || path[prefix.length] == '/'
+}
+
+private fun buildRewrittenUrl(targetUrl: HttpUrl, original: HttpUrl, encodedPath: String): HttpUrl {
+    // Start from targetUrl (already canonicalized scheme/host/port) so OkHttp skips
+    // re-running expensive IDNA/punycode host canonicalization on every request.
+    val builder = targetUrl.newBuilder().encodedPath(encodedPath)
+    original.encodedQuery?.let { builder.encodedQuery(it) }
+    original.encodedFragment?.let { builder.encodedFragment(it) }
     return builder.build()
 }
 
@@ -106,42 +147,41 @@ fun rewriteApiRequestUrl(
 ): HttpUrl {
     val targetBase = cachedParsedApiBase(configuredBaseUrl)
     val defaultBase = cachedConfiguredBase(defaultBaseUrl)
-    val originalSegments = original.pathSegments
-    val targetBaseSegments = targetBase.nonBlankSegments
-    val defaultBaseSegments = defaultBase.pathSegments
+    val origPath = original.encodedPath
+    val targetPrefix = targetBase.encodedPrefix
+    val targetUrl = targetBase.url
 
-    // Fast path: already targeting the configured origin and base prefix.
-    if (original.scheme == targetBase.url.scheme &&
-        original.host == targetBase.url.host &&
-        original.port == targetBase.url.port &&
-        startsWithNonBlankSegments(originalSegments, targetBaseSegments)
+    // Fast path 1: already targeting the configured origin and base prefix.
+    if (original.scheme == targetUrl.scheme &&
+        original.host == targetUrl.host &&
+        original.port == targetUrl.port &&
+        matchesEncodedPrefix(origPath, targetPrefix)
     ) {
         return original
     }
 
-    val filteredOriginal = originalSegments.filter(String::isNotBlank)
-    val relativeSegments = when {
-        filteredOriginal.startsWithSegments(defaultBaseSegments) -> filteredOriginal.drop(defaultBaseSegments.size)
-        filteredOriginal.startsWithSegments(targetBaseSegments) -> filteredOriginal.drop(targetBaseSegments.size)
-        else -> filteredOriginal
+    val defaultPrefix = defaultBase.encodedPrefix
+    // Fast path 2: same API path prefix (e.g. /api/v1 -> /api/v1), swap origin without path decoding.
+    if (defaultPrefix == targetPrefix && matchesEncodedPrefix(origPath, defaultPrefix)) {
+        return buildRewrittenUrl(targetUrl, original, origPath)
     }
 
-    val builder = targetBase.url.newBuilder()
-        .encodedQuery(original.encodedQuery)
-    relativeSegments.forEach { builder.addPathSegment(it) }
-    return builder.build()
-}
-
-private fun startsWithNonBlankSegments(segments: List<String>, prefix: List<String>): Boolean {
-    if (prefix.isEmpty()) return true
-    var prefixIdx = 0
-    for (seg in segments) {
-        if (seg.isEmpty()) continue
-        if (seg != prefix[prefixIdx]) return false
-        prefixIdx += 1
-        if (prefixIdx == prefix.size) return true
+    // Fast path 3: encoded path prefix swap without decoding/allocating pathSegments lists.
+    val relativeSuffix = when {
+        defaultPrefix.isNotEmpty() && matchesEncodedPrefix(origPath, defaultPrefix) ->
+            origPath.substring(defaultPrefix.length)
+        targetPrefix.isNotEmpty() && matchesEncodedPrefix(origPath, targetPrefix) ->
+            origPath.substring(targetPrefix.length)
+        else -> origPath
     }
-    return false
+    val newEncodedPath = if (relativeSuffix.isEmpty() || relativeSuffix == "/") {
+        if (targetPrefix.isEmpty()) "/" else targetPrefix
+    } else if (relativeSuffix.startsWith('/')) {
+        targetPrefix + relativeSuffix
+    } else {
+        "$targetPrefix/$relativeSuffix"
+    }
+    return buildRewrittenUrl(targetUrl, original, newEncodedPath)
 }
 
 private fun computeApiBaseUrlToHttpUrl(rawBaseUrl: String): HttpUrl {
@@ -258,6 +298,7 @@ private data class ConfiguredApiBaseUrl(
     val url: HttpUrl,
     val explicitPort: Int,
     val pathSegments: List<String>,
+    val encodedPrefix: String,
 )
 
 private enum class HostKind {

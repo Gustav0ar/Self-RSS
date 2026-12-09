@@ -296,20 +296,34 @@ private val READER_DOC_SCRIPT_BODY_AND_CLOSE = """'
                 return (lighter + 0.05) / (darker + 0.05);
             }
 
+            let activeBgCache = null;
+
             function effectiveBackground(element) {
+                if (activeBgCache && activeBgCache.has(element)) {
+                    return activeBgCache.get(element);
+                }
                 const pageBackground = parseCssColor(readerColors.background) || { r: 255, g: 255, b: 255, a: 1 };
                 const chain = [];
                 let current = element;
+                let baseBackground = pageBackground;
 
                 while (current && current.nodeType === Node.ELEMENT_NODE) {
-                    chain.unshift(current);
+                    if (activeBgCache && activeBgCache.has(current)) {
+                        baseBackground = activeBgCache.get(current);
+                        break;
+                    }
+                    chain.push(current);
                     current = current.parentElement;
                 }
 
-                return chain.reduce((background, node) => {
+                let resolved = baseBackground;
+                for (let i = chain.length - 1; i >= 0; i -= 1) {
+                    const node = chain[i];
                     const color = parseCssColor(window.getComputedStyle(node).backgroundColor);
-                    return color && color.a > 0 ? blend(color, background) : background;
-                }, pageBackground);
+                    resolved = color && color.a > 0 ? blend(color, resolved) : resolved;
+                    if (activeBgCache) activeBgCache.set(node, resolved);
+                }
+                return resolved;
             }
 
             function hasReadableText(element) {
@@ -389,28 +403,40 @@ private val READER_DOC_SCRIPT_BODY_AND_CLOSE = """'
 
                 markReaderSummaryBlocks(container);
                 const candidates = [container, ...container.querySelectorAll('[style], [bgcolor], [color], mark, .reader-summary-block, .reader-summary-block *')];
-                candidates.forEach(element => {
-                    if (!hasReadableText(element)) {
-                        return;
-                    }
+                const defaultForeground = parseCssColor(readerColors.text);
+                const pendingUpdates = [];
+                activeBgCache = new WeakMap();
+                try {
+                    // Read phase: compute all contrast adjustments before mutating inline styles to avoid layout thrash.
+                    candidates.forEach(element => {
+                        if (!hasReadableText(element)) {
+                            return;
+                        }
 
-                    const style = window.getComputedStyle(element);
-                    if (style.display === 'none' || style.visibility === 'hidden') {
-                        return;
-                    }
+                        const style = window.getComputedStyle(element);
+                        if (style.display === 'none' || style.visibility === 'hidden') {
+                            return;
+                        }
 
-                    const background = effectiveBackground(element);
-                    const foreground = parseCssColor(style.color) || parseCssColor(readerColors.text);
-                    if (!foreground) {
-                        return;
-                    }
+                        const background = effectiveBackground(element);
+                        const foreground = parseCssColor(style.color) || defaultForeground;
+                        if (!foreground) {
+                            return;
+                        }
 
-                    if (contrastRatio(foreground, background) < minimumReadableContrast) {
-                        const readableColor = readableColorFor(background, element);
-                        element.style.setProperty('color', readableColor, 'important');
-                        element.style.setProperty('-webkit-text-fill-color', readableColor, 'important');
-                    }
-                });
+                        if (contrastRatio(foreground, background) < minimumReadableContrast) {
+                            pendingUpdates.push([element, readableColorFor(background, element)]);
+                        }
+                    });
+                } finally {
+                    activeBgCache = null;
+                }
+                // Write phase: apply all computed overrides in a single batch.
+                for (let i = 0; i < pendingUpdates.length; i += 1) {
+                    const pair = pendingUpdates[i];
+                    pair[0].style.setProperty('color', pair[1], 'important');
+                    pair[0].style.setProperty('-webkit-text-fill-color', pair[1], 'important');
+                }
             }
 
             function prepareEmbeds() {
@@ -437,14 +463,27 @@ private val READER_DOC_SCRIPT_BODY_AND_CLOSE = """'
             }
 
             function measureContentHeight() {
+                const container = document.getElementById('content-container');
                 if (domNeedsNormalization) {
                     domNeedsNormalization = false;
-                    prepareEmbeds();
-                    wrapTables();
-                    normalizeReadableColors();
+                    // Pause observer during our own DOM normalization so it does not re-trigger itself.
+                    mutationObserver.disconnect();
+                    try {
+                        prepareEmbeds();
+                        wrapTables();
+                        normalizeReadableColors();
+                    } finally {
+                        if (container) {
+                            mutationObserver.observe(container, {
+                                attributes: true,
+                                attributeFilter: ['class', 'style', 'bgcolor', 'color'],
+                                childList: true,
+                                subtree: true
+                            });
+                        }
+                    }
                 }
 
-                const container = document.getElementById('content-container');
                 if (!container) {
                     return 0;
                 }

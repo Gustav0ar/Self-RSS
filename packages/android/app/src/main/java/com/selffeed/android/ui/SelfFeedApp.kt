@@ -471,8 +471,13 @@ fun SelfFeedApp(
             ).remoteKey(),
         )
     }
+    val searchArticleStates = if (state.chrome.activeTab == HomeTab.SEARCH) {
+        state.articles.articleStates
+    } else {
+        emptyMap()
+    }
     val searchTabState = remember(
-        state.articles.articleStates,
+        searchArticleStates,
         state.search.query,
         state.search.results,
         selectedArticle?.id,
@@ -487,7 +492,7 @@ fun SelfFeedApp(
     ) {
         SearchTabState(
             query = state.search.query,
-            results = state.search.results.map { it.withArticleFlags(state.articles.articleStates[it.id]) },
+            results = state.search.results.map { it.withArticleFlags(searchArticleStates[it.id]) },
             selectedArticleId = selectedArticle?.id,
             hasMoreResults = state.search.hasMore,
             loadingResults = state.search.loading,

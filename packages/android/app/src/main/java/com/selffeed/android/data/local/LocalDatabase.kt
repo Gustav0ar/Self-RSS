@@ -33,6 +33,24 @@ data class ArticleSearchMetaRow(
     val contentText: String,
 )
 
+data class CountSnapshotRow(
+    val readEpoch: Long,
+    val hadPendingReads: Boolean,
+)
+
+data class ArticleDetailWithStateRow(
+    val id: String,
+    val feedId: String?,
+    val payloadJson: String,
+    val writtenAt: Long,
+    val readRevision: Int?,
+    val savedRevision: Int?,
+    val confirmedReadState: Boolean?,
+    val confirmedSavedState: Boolean?,
+    val pendingRead: Boolean?,
+    val pendingSaved: Boolean?,
+)
+
 object LocalTables {
     const val CATEGORIES = "categories"
     const val FEEDS = "feeds"
@@ -285,6 +303,15 @@ interface LocalStoreDao {
     @Query("SELECT EXISTS(SELECT 1 FROM pending_read_state_mutations)")
     suspend fun hasPendingReadStateMutations(): Boolean
 
+    @Query("SELECT EXISTS(SELECT 1 FROM pending_saved_state_mutations)")
+    suspend fun hasPendingSavedStateMutations(): Boolean
+
+    @Query("""
+        SELECT COALESCE((SELECT readEpoch FROM local_count_state WHERE `key` = 'current'), 0) AS readEpoch,
+               EXISTS(SELECT 1 FROM pending_read_state_mutations) AS hadPendingReads
+    """)
+    suspend fun readCountSnapshot(): CountSnapshotRow
+
     @Query("SELECT * FROM feeds WHERE id = :feedId")
     suspend fun readFeed(feedId: String): FeedEntity?
 
@@ -410,21 +437,33 @@ interface LocalStoreDao {
 
     @Query(
         """
-        SELECT articles.* FROM article_search_fts
+        SELECT articles.*, NULL AS readRevision, NULL AS savedRevision FROM article_search_fts
         INNER JOIN articles ON articles.id = article_search_fts.articleId
-        LEFT JOIN feeds ON feeds.id = articles.feedId
         WHERE article_search_fts MATCH :ftsQuery
-          AND (:allCategories OR feeds.categoryId IN (:categoryIds))
         ORDER BY COALESCE(articles.displayedAt, articles.publishedAt) DESC, articles.id DESC
         LIMIT :limit
         """,
     )
-    suspend fun searchArticlesFts(
+    suspend fun searchArticlesFtsAll(
+        ftsQuery: String,
+        limit: Int,
+    ): List<ArticleListItem>
+
+    @Query(
+        """
+        SELECT articles.*, NULL AS readRevision, NULL AS savedRevision FROM article_search_fts
+        INNER JOIN articles ON articles.id = article_search_fts.articleId
+        WHERE article_search_fts MATCH :ftsQuery
+          AND articles.feedId IN (SELECT id FROM feeds WHERE categoryId IN (:categoryIds))
+        ORDER BY COALESCE(articles.displayedAt, articles.publishedAt) DESC, articles.id DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun searchArticlesFtsByCategories(
         ftsQuery: String,
         categoryIds: List<String>,
-        allCategories: Boolean,
         limit: Int,
-    ): List<ArticleEntity>
+    ): List<ArticleListItem>
 
     @Insert
     suspend fun insertArticleSearchFts(entries: List<ArticleSearchFtsEntity>)
@@ -519,6 +558,9 @@ interface LocalStoreDao {
 
     @Query("SELECT COALESCE(MAX(position), -1) FROM article_query_entries WHERE queryKey = :queryKey")
     suspend fun maxArticleQueryPosition(queryKey: String): Int
+
+    @Query("SELECT articleId FROM article_query_entries WHERE queryKey = :queryKey ORDER BY position ASC")
+    suspend fun readArticleQueryEntryIds(queryKey: String): List<String>
 
     @Query("DELETE FROM article_query_entries WHERE queryKey = :queryKey")
     suspend fun clearArticleQueryEntries(queryKey: String)
@@ -704,6 +746,19 @@ interface LocalStoreDao {
 
     @Query("SELECT * FROM article_details WHERE id = :articleId LIMIT 1")
     suspend fun readArticleDetail(articleId: String): ArticleDetailEntity?
+
+    @Query("""
+        SELECT d.id, d.feedId, d.payloadJson, d.writtenAt,
+               s.readRevision, s.savedRevision, s.confirmedReadState, s.confirmedSavedState,
+               pr.read AS pendingRead, ps.saved AS pendingSaved
+        FROM article_details d
+        LEFT JOIN article_state_revisions s ON s.articleId = d.id
+        LEFT JOIN pending_read_state_mutations pr ON pr.articleId = d.id
+        LEFT JOIN pending_saved_state_mutations ps ON ps.articleId = d.id
+        WHERE d.id = :articleId
+        LIMIT 1
+    """)
+    suspend fun readArticleDetailWithState(articleId: String): ArticleDetailWithStateRow?
 
     @Query("SELECT * FROM article_details WHERE id IN (:articleIds)")
     suspend fun readArticleDetailsByIds(articleIds: List<String>): List<ArticleDetailEntity>

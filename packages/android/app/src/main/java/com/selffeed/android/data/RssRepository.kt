@@ -388,6 +388,18 @@ class RssRepository @Inject constructor(
     }
 
     override suspend fun categories() = safeReadCall { session ->
+        if (offlineReadStore === localStore) {
+            val version = localStore.categoriesSnapshotVersion()
+            runtime.getCached<List<CategoryWithCounts>>("categories")?.let { cached ->
+                if (libraryCacheKeyVersions["categories"] == version &&
+                    localStore.categoriesSnapshotVersion() == version &&
+                    sessionStore.isCurrentSession(session)
+                ) {
+                    runtime.recordCacheHit()
+                    return@safeReadCall cached
+                }
+            }
+        }
         categoryCacheMutex.withLock {
             runtime.getCached<List<CategoryWithCounts>>("categories")?.let { cached ->
                 runtime.recordCacheHit()
@@ -777,21 +789,39 @@ class RssRepository @Inject constructor(
             }
         }
 
-        // Fast path: in-memory hit. Instant.
-        articleStateProjectionMutex.withLock {
-            runtime.getCached<ArticleDetail>("article:$articleId")?.let { return@safeReadCall it }
+        // Fast path: lock-free in-memory hit. ArticleDetail is immutable and MemoryCache is thread-safe.
+        runtime.getCached<ArticleDetail>("article:$articleId")?.let { cached ->
+            if (sessionStore.isCurrentSession(session)) {
+                runtime.recordCacheHit()
+                return@safeReadCall cached
+            }
         }
 
-        // Return durable content immediately. Revalidate only stale bodies.
-        val cachedEntry: Pair<ArticleDetail, Boolean>? = articleStateProjectionMutex.withLock {
-            account.commit(session) {
-                if (offlineReadStore === localStore) {
-                    localStore.readArticleDetailWithFreshness(articleId, ARTICLE_DETAIL_TTL_MS)?.let { found ->
-                        runtime.putCached("article:$articleId", ARTICLE_DETAIL_TTL_MS, found.detail)
-                        val isFresh = found.isFresh && synchronized(articleLoadsLock) { articleId !in staleArticleDetails }
-                        found.detail to isFresh
+        // Return durable content immediately without blocking on background sync writes;
+        // SQLite WAL serves concurrent readers while writes hold articleStateProjectionMutex.
+        val cachedEntry: Pair<ArticleDetail, Boolean>? = if (offlineReadStore === localStore) {
+            val found = account.commit(session) {
+                localStore.readArticleDetailWithFreshness(articleId, ARTICLE_DETAIL_TTL_MS)
+            }
+            if (found != null) {
+                val isFresh = found.isFresh && synchronized(articleLoadsLock) { articleId !in staleArticleDetails }
+                val stored = if (articleStateProjectionMutex.tryLock()) {
+                    try {
+                        runtime.getCached<ArticleDetail>("article:$articleId")
+                            ?: found.detail.also { runtime.putCached("article:$articleId", ARTICLE_DETAIL_TTL_MS, it) }
+                    } finally {
+                        articleStateProjectionMutex.unlock()
                     }
                 } else {
+                    found.detail
+                }
+                stored to isFresh
+            } else {
+                null
+            }
+        } else {
+            articleStateProjectionMutex.withLock {
+                account.commit(session) {
                     offlineReadStore.readArticleDetail(articleId)?.let { cached ->
                         localStore.applyPendingArticleState(cached).also { projected ->
                             runtime.putCached("article:$articleId", ARTICLE_DETAIL_TTL_MS, projected)

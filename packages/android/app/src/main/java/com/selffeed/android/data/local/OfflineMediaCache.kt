@@ -81,6 +81,7 @@ class OfflineMediaCache(
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val recentFailures = ConcurrentHashMap<String, Long>()
     private val urlToKeyCache = ConcurrentHashMap<String, String>()
+    private val knownPresentFiles = ConcurrentHashMap<String, File>()
     private val lastTouchedAtMs = ConcurrentHashMap<String, Long>()
     private val backgroundPrefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val backgroundPrefetchSemaphore = Semaphore(BACKGROUND_PREFETCH_CONCURRENCY)
@@ -90,7 +91,16 @@ class OfflineMediaCache(
     /** Fast existence check without reading file payloads. */
     fun contains(url: String): Boolean {
         val key = keyForRawUrl(url) ?: return false
-        return dataFile(key).isFile && metaFile(key).isFile
+        if (knownPresentFiles.containsKey(key)) return true
+        val data = dataFile(key)
+        val present = data.isFile && metaFile(key).isFile
+        if (present) recordPresentFile(key, data)
+        return present
+    }
+
+    private fun recordPresentFile(key: String, data: File) {
+        if (knownPresentFiles.size >= MAX_KEY_CACHE_ENTRIES) knownPresentFiles.clear()
+        knownPresentFiles[key] = data
     }
 
     private fun keyForRawUrl(url: String): String? {
@@ -288,8 +298,13 @@ class OfflineMediaCache(
     /** Returns the cached local payload file when present so offline image viewers avoid network I/O. */
     fun cachedFile(url: String): File? {
         val key = keyForRawUrl(url) ?: return null
+        knownPresentFiles[key]?.let { cached ->
+            touchIfStale(key, cached)
+            return cached
+        }
         val data = dataFile(key)
         if (!data.isFile || !metaFile(key).isFile) return null
+        recordPresentFile(key, data)
         touchIfStale(key, data)
         return data
     }
@@ -308,6 +323,7 @@ class OfflineMediaCache(
 
     suspend fun clearAll() = withContext(Dispatchers.IO) {
         recentFailures.clear()
+        knownPresentFiles.clear()
         lastTouchedAtMs.clear()
         synchronized(pruneLock) {
             rootDir.listFiles()?.forEach { it.delete() }
@@ -379,6 +395,7 @@ class OfflineMediaCache(
                 throw e
             }
 
+            recordPresentFile(key, dataTarget)
             if (writesSincePrune.incrementAndGet() >= PRUNE_EVERY_N_WRITES) {
                 pruneIfNeeded(force = false)
             }
@@ -412,6 +429,7 @@ class OfflineMediaCache(
                 val key = victim.name.removeSuffix(".bin")
                 if (victim.delete()) {
                     metaFile(key).delete()
+                    knownPresentFiles.remove(key)
                     totalBytes -= size
                     remainingCount -= 1
                 }

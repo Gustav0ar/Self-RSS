@@ -1083,38 +1083,60 @@ private fun ZoomableImageOverlay(
 internal fun estimateReadingMinutes(html: String?, text: String?): Int? {
     val plain = text?.takeIf(String::isNotBlank)
     val words = if (plain != null) {
-        countWords(plain, stripHtml = false)
+        countWordsPlain(plain)
     } else {
         val rawHtml = html?.takeIf(String::isNotBlank) ?: return null
-        countWords(rawHtml, stripHtml = true)
+        countWordsHtml(rawHtml)
     }
     if (words < MIN_WORDS_FOR_READING_TIME) return null
     return ((words + WORDS_PER_MINUTE - 1) / WORDS_PER_MINUTE).coerceAtLeast(1)
 }
 
-private fun countWords(source: String, stripHtml: Boolean): Int {
+private val ASCII_WORD_CHAR = BooleanArray(128).apply {
+    for (c in '0'..'9') this[c.code] = true
+    for (c in 'A'..'Z') this[c.code] = true
+    for (c in 'a'..'z') this[c.code] = true
+}
+
+private fun isWordCharFast(ch: Char): Boolean {
+    val code = ch.code
+    return if (code < 128) ASCII_WORD_CHAR[code] else Character.isLetterOrDigit(ch)
+}
+
+private fun countWordsPlain(source: String): Int {
     var words = 0
     var inWord = false
-    var inTag = false
-    var i = 0
     val len = source.length
+    var i = 0
+    while (i < len) {
+        if (isWordCharFast(source[i])) {
+            if (!inWord) {
+                inWord = true
+                words += 1
+            }
+        } else {
+            inWord = false
+        }
+        i += 1
+    }
+    return words
+}
+
+private fun countWordsHtml(source: String): Int {
+    var words = 0
+    var inWord = false
+    val len = source.length
+    var i = 0
     while (i < len) {
         val ch = source[i]
-        if (stripHtml) {
-            if (ch == '<') {
-                inTag = true
-                inWord = false
-                i += 1
-                continue
-            }
-            if (inTag) {
-                if (ch == '>') inTag = false
-                i += 1
-                continue
-            }
+        if (ch == '<') {
+            inWord = false
+            val close = source.indexOf('>', i + 1)
+            if (close < 0) break
+            i = close + 1
+            continue
         }
-        val isWordChar = Character.isLetterOrDigit(ch)
-        if (isWordChar) {
+        if (isWordCharFast(ch)) {
             if (!inWord) {
                 inWord = true
                 words += 1
