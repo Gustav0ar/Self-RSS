@@ -39,8 +39,11 @@
 		"android:check": "bash ./scripts/android-check.sh",
 		"android:test:device": "bash ./scripts/android-device-test.sh"
 	},
+	"overrides": {
+		"esbuild": "^0.28.2"
+	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.9",
+		"@biomejs/biome": "^2.6.10",
 		"typescript": "^7.0.2"
 	}
 }

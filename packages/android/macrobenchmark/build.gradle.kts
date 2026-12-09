@@ -47,8 +47,8 @@ baselineProfile {
 
 dependencies {
     implementation("com.squareup.okhttp3:mockwebserver3:5.5.1")
-    implementation("androidx.benchmark:benchmark-macro-junit4:1.5.0-alpha07")
+    implementation("androidx.benchmark:benchmark-macro-junit4:1.5.0")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("androidx.test.ext:junit:1.3.0")
-    implementation("androidx.test.uiautomator:uiautomator:2.3.0")
+    implementation("androidx.test.uiautomator:uiautomator:2.4.1")
 }
