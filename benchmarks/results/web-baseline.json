@@ -1,0 +1,241 @@
+{
+	"suite": "web",
+	"label": "baseline",
+	"gitSha": "d0affbb8",
+	"timestamp": "2026-12-09T17:26:33.487Z",
+	"environment": {
+		"bun": "1.3.14"
+	},
+	"metrics": [
+		{
+			"name": "micro.sanitizeArticleHtml.cold20",
+			"unit": "ms",
+			"median": 165.609,
+			"p95": 178.92,
+			"mean": 166.67,
+			"min": 160.432,
+			"max": 178.92,
+			"samples": 5
+		},
+		{
+			"name": "micro.sanitizeArticleHtml.repeat20",
+			"unit": "ms",
+			"median": 158.472,
+			"p95": 161.094,
+			"mean": 158.42,
+			"min": 155.634,
+			"max": 161.094,
+			"samples": 8
+		},
+		{
+			"name": "micro.offlinePersist250",
+			"unit": "ms",
+			"median": 8.942,
+			"p95": 14.112,
+			"mean": 9.709,
+			"min": 7.118,
+			"max": 14.112,
+			"samples": 5
+		},
+		{
+			"name": "micro.offlineSnapshotRead250",
+			"unit": "ms",
+			"median": 354.255,
+			"p95": 364.629,
+			"mean": 355.189,
+			"min": 350.522,
+			"max": 364.629,
+			"samples": 6
+		},
+		{
+			"name": "micro.cacheReadAndUnreadUpdate30",
+			"unit": "ms",
+			"median": 2.237,
+			"p95": 2.895,
+			"mean": 2.223,
+			"min": 1.954,
+			"max": 2.895,
+			"samples": 12,
+			"meta": {
+				"queryNotificationsPer30Updates": 330
+			}
+		},
+		{
+			"name": "micro.articleListMergeSort1000x50",
+			"unit": "ms",
+			"median": 9.876,
+			"p95": 10.096,
+			"mean": 9.91,
+			"min": 9.808,
+			"max": 10.096,
+			"samples": 10
+		},
+		{
+			"name": "browser.startup.coldWall",
+			"unit": "ms",
+			"median": 222.511,
+			"p95": 223.104,
+			"mean": 222.089,
+			"min": 220.651,
+			"max": 223.104,
+			"samples": 3,
+			"meta": {
+				"avgRequests": 10
+			}
+		},
+		{
+			"name": "browser.startup.coldScript",
+			"unit": "ms",
+			"median": 41.547,
+			"p95": 41.714,
+			"mean": 41.549,
+			"min": 41.385,
+			"max": 41.714,
+			"samples": 3
+		},
+		{
+			"name": "browser.startup.networkRequests",
+			"unit": "count",
+			"median": 10,
+			"p95": 10,
+			"mean": 10,
+			"min": 10,
+			"max": 10,
+			"samples": 3
+		},
+		{
+			"name": "browser.articleNav.burst20MainThread",
+			"unit": "ms",
+			"median": 83.352,
+			"p95": 190.571,
+			"mean": 96.514,
+			"min": 15.62,
+			"max": 190.571,
+			"samples": 3
+		},
+		{
+			"name": "browser.articleNav.burst20Script",
+			"unit": "ms",
+			"median": 66.345,
+			"p95": 150.02,
+			"mean": 77.328,
+			"min": 15.62,
+			"max": 150.02,
+			"samples": 3
+		},
+		{
+			"name": "browser.articleNav.burst20IdbTx",
+			"unit": "count",
+			"median": 108,
+			"p95": 240,
+			"mean": 116,
+			"min": 0,
+			"max": 240,
+			"samples": 3
+		},
+		{
+			"name": "browser.articleNav.revisit15MainThread",
+			"unit": "ms",
+			"median": 67.888,
+			"p95": 71.091,
+			"mean": 67.244,
+			"min": 62.753,
+			"max": 71.091,
+			"samples": 3
+		},
+		{
+			"name": "browser.articleNav.revisit15Script",
+			"unit": "ms",
+			"median": 51.804,
+			"p95": 53.853,
+			"mean": 51.464,
+			"min": 48.735,
+			"max": 53.853,
+			"samples": 3
+		},
+		{
+			"name": "browser.markRead.burst15MainThreadWithPersist",
+			"unit": "ms",
+			"median": 39.327,
+			"p95": 40.886,
+			"mean": 39.705,
+			"min": 38.902,
+			"max": 40.886,
+			"samples": 3
+		},
+		{
+			"name": "browser.markRead.burst15IdbTx",
+			"unit": "count",
+			"median": 182,
+			"p95": 182,
+			"mean": 182,
+			"min": 182,
+			"max": 182,
+			"samples": 3
+		},
+		{
+			"name": "browser.search.typing12MainThread",
+			"unit": "ms",
+			"median": 19.181,
+			"p95": 21.426,
+			"mean": 19.897,
+			"min": 19.085,
+			"max": 21.426,
+			"samples": 3
+		},
+		{
+			"name": "browser.search.typing12Script",
+			"unit": "ms",
+			"median": 16.16,
+			"p95": 18.123,
+			"mean": 16.806,
+			"min": 16.135,
+			"max": 18.123,
+			"samples": 3
+		},
+		{
+			"name": "browser.search.typing12Layouts",
+			"unit": "count",
+			"median": 15,
+			"p95": 15,
+			"mean": 15,
+			"min": 15,
+			"max": 15,
+			"samples": 3
+		},
+		{
+			"name": "browser.scroll.sweep25MainThread",
+			"unit": "ms",
+			"median": 10.988,
+			"p95": 12.287,
+			"mean": 11.034,
+			"min": 9.827,
+			"max": 12.287,
+			"samples": 3
+		},
+		{
+			"name": "browser.scroll.warmDetailRequests",
+			"unit": "count",
+			"median": 0,
+			"p95": 0,
+			"mean": 0,
+			"min": 0,
+			"max": 0,
+			"samples": 3
+		},
+		{
+			"name": "bundle.initialGzipBytes",
+			"unit": "bytes",
+			"median": 212751,
+			"p95": 212751,
+			"mean": 212751,
+			"min": 212751,
+			"max": 212751,
+			"samples": 1,
+			"meta": {
+				"rawBytes": 714207,
+				"assetCount": 7
+			}
+		}
+	]
+}
