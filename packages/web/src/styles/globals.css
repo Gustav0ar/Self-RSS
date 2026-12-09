@@ -352,6 +352,7 @@ a:focus-visible {
 	line-height: 1.82;
 	word-break: break-word;
 	overflow-wrap: anywhere;
+	contain: layout style;
 }
 
 .reader-content > * + * {
@@ -363,7 +364,6 @@ a:focus-visible {
 	margin-bottom: 0.75rem;
 	font-weight: 700;
 	line-height: 1.18;
-	text-wrap: balance;
 }
 
 .reader-content :is(h1, h2) {

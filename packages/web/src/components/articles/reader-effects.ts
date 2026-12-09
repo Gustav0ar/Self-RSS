@@ -1,7 +1,25 @@
 import type { ArticleDetail } from '@self-feed/shared';
 import type { RefObject } from 'react';
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useEnrichArticle } from '@/hooks/queries';
+
+/** Tracks whether the viewport meets the 2xl wide-reader breakpoint (1536px). */
+export function useIsWideReaderViewport(): boolean {
+	const [isWide, setIsWide] = useState(() =>
+		typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+			? window.matchMedia('(min-width: 1536px)').matches
+			: false,
+	);
+	useEffect(() => {
+		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+		const mql = window.matchMedia('(min-width: 1536px)');
+		setIsWide(mql.matches);
+		const onChange = (event: MediaQueryListEvent) => setIsWide(event.matches);
+		mql.addEventListener('change', onChange);
+		return () => mql.removeEventListener('change', onChange);
+	}, []);
+	return isWide;
+}
 
 const ENRICHMENT_SELECTION_DELAY_MS = 300;
 
@@ -79,16 +97,21 @@ export function useReaderScrollProgress(
 			completionRecorded = true;
 			onCompleted?.(articleId);
 		};
+		const readCompletionRatio = () => {
+			const max = node.scrollHeight - node.clientHeight;
+			const ratio = max <= 0 ? 0 : Math.min(1, Math.max(0, node.scrollTop / max));
+			completionRatio = max <= 0 ? 1 : ratio;
+			return ratio;
+		};
 		const minimumReadTimer = window.setTimeout(() => {
 			minimumReadTimeReached = true;
+			readCompletionRatio();
 			recordCompletion();
 		}, 5_000);
 
 		const updateProgress = () => {
 			scrollProgressFrame.current = null;
-			const max = node.scrollHeight - node.clientHeight;
-			const ratio = max <= 0 ? 0 : Math.min(1, Math.max(0, node.scrollTop / max));
-			completionRatio = max <= 0 ? 1 : ratio;
+			const ratio = readCompletionRatio();
 			if (scrollProgressRef.current) {
 				scrollProgressRef.current.style.transform = `scaleX(${ratio})`;
 			}
@@ -106,7 +129,8 @@ export function useReaderScrollProgress(
 			scrollProgressFrame.current = window.requestAnimationFrame(updateProgress);
 		};
 
-		updateProgress();
+		// Avoid a forced synchronous layout right after article innerHTML commit;
+		// useLayoutEffect already reset scaleX(0) and ResizeObserver/scroll update asynchronously.
 		node.addEventListener('scroll', scheduleProgressUpdate, { passive: true });
 		const observer =
 			typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleProgressUpdate) : null;

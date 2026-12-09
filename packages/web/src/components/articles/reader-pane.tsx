@@ -1,5 +1,5 @@
 import { useRouter } from '@tanstack/react-router';
-import { ArrowLeft, ArrowRight, BookOpen, RefreshCw, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, RefreshCw, Sparkles } from 'lucide-react';
 import type { MouseEvent, RefObject } from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -9,6 +9,7 @@ import {
 	useSetArticleSaved,
 	useUpdatePreferences,
 } from '@/hooks/queries';
+import { registerArticleHtmlPrewarmer } from '@/hooks/queries/article-hooks';
 import { normalizeAutoMarkReadPreference } from '@/lib/preferences';
 import { trackArticleCompletion } from '@/lib/product-analytics';
 import { sanitizeArticleHtml } from '@/lib/sanitize-article';
@@ -23,13 +24,38 @@ import {
 	ReaderSkeleton,
 } from './reader-chrome';
 import {
+	useIsWideReaderViewport,
 	useReaderScrollProgress,
 	useSelectedArticleEnrichment,
 	useTwitterEmbedResize,
 } from './reader-effects';
+import { ReaderEmptyState } from './reader-empty-state';
 import { getReaderPanelMedia, ReaderMediaPanel } from './reader-media-panel';
 
-interface ReaderPaneProps {
+// Register client-side HTML sanitizer for idle warming once the reader chunk loads.
+registerArticleHtmlPrewarmer(sanitizeArticleHtml);
+
+const ReaderContentBody = memo(function ReaderContentBody({
+	html,
+	onClick,
+}: {
+	html: string;
+	onClick: (event: MouseEvent<HTMLDivElement>) => void;
+}) {
+	const markup = useMemo(() => ({ __html: html }), [html]);
+	return (
+		// biome-ignore lint/a11y/noStaticElementInteractions: Delegated click-to-zoom for sanitized article images
+		// biome-ignore lint/a11y/useKeyWithClickEvents: Delegated image click handler
+		<div
+			onClick={onClick}
+			className="reader-content motion-enter mt-5 max-w-[82ch] border-t border-border/70 pt-5"
+			// biome-ignore lint/security/noDangerouslySetInnerHtml: Sanitized content from API
+			dangerouslySetInnerHTML={markup}
+		/>
+	);
+});
+
+export interface ReaderPaneProps {
 	articleId: string | null;
 	articles?: ReaderArticleSummary[];
 	onSelectArticle?: (id: string) => void;
@@ -63,6 +89,8 @@ export const ReaderPane = memo(function ReaderPane({
 	const markRead = useMarkRead();
 	const markReadMutate = markRead.mutate;
 	const setArticleSaved = useSetArticleSaved();
+	const setArticleSavedMutate = setArticleSaved.mutate;
+	const isWideViewport = useIsWideReaderViewport();
 	const router = useRouter();
 	const lastAutoMarkedId = useRef<string | null>(null);
 	const [lightboxImage, setLightboxImage] = useState<{
@@ -129,30 +157,45 @@ export const ReaderPane = memo(function ReaderPane({
 		[article?.canonicalUrl],
 	);
 	const hasContent = useMemo(() => Boolean(readerHtml.trim()), [readerHtml]);
-	const currentIndex = useMemo(
-		() => (article ? articles.findIndex((item) => item.id === article.id) : -1),
-		[articles, article],
+	const articleIndexById = useMemo(() => {
+		const map = new Map<string, number>();
+		for (let i = 0; i < articles.length; i += 1) {
+			map.set(articles[i]!.id, i);
+		}
+		return map;
+	}, [articles]);
+	const currentIndex = article ? (articleIndexById.get(article.id) ?? -1) : -1;
+	const previousArticle = currentIndex > 0 ? (articles[currentIndex - 1] ?? null) : null;
+	const nextArticle =
+		currentIndex >= 0 && currentIndex < articles.length - 1
+			? (articles[currentIndex + 1] ?? null)
+			: null;
+	const fontFamily = prefs?.fontFamily ?? 'Inter';
+	const textSize = prefs?.textSize ?? 16;
+	const typography = useMemo(
+		() => ({ fontFamily, textSize, onUpdateTypography: handleUpdateTypography }),
+		[fontFamily, textSize, handleUpdateTypography],
 	);
-	const previousArticle = useMemo(
-		() => (currentIndex > 0 ? (articles[currentIndex - 1] ?? null) : null),
-		[currentIndex, articles],
-	);
-	const nextArticle = useMemo(
-		() =>
-			currentIndex >= 0 && currentIndex < articles.length - 1
-				? (articles[currentIndex + 1] ?? null)
-				: null,
-		[currentIndex, articles],
-	);
-	const moreFromFeed = useMemo(
-		() =>
-			article
-				? articles
-						.filter((item) => item.feedId === article.feedId && item.id !== article.id)
-						.slice(0, 4)
-				: [],
-		[articles, article],
-	);
+	const isArticleSaved = article?.isSaved;
+	const toggleRead = useCallback(() => {
+		if (!articleId) return;
+		markReadMutate({ articleId, read: !isRead });
+	}, [articleId, isRead, markReadMutate]);
+	const toggleSaved = useCallback(() => {
+		if (!articleId) return;
+		setArticleSavedMutate({ articleId, saved: !isArticleSaved });
+	}, [articleId, isArticleSaved, setArticleSavedMutate]);
+	const moreFromFeed = useMemo(() => {
+		if (!isWideViewport || !article) return [];
+		const out: ReaderArticleSummary[] = [];
+		for (let i = 0; i < articles.length && out.length < 4; i += 1) {
+			const item = articles[i]!;
+			if (item.feedId === article.feedId && item.id !== article.id) {
+				out.push(item);
+			}
+		}
+		return out;
+	}, [isWideViewport, articles, article]);
 	const autoMarkReadMode = normalizeAutoMarkReadPreference(prefs?.autoMarkReadMode);
 
 	useEffect(() => {
@@ -199,27 +242,7 @@ export const ReaderPane = memo(function ReaderPane({
 	}, [articleId, isRead, article, autoMarkReadMode, markReadMutate]);
 
 	if (!articleId) {
-		return (
-			<div className="flex h-full items-center justify-center px-6 py-10">
-				<div className="motion-scale max-w-md text-center text-muted-foreground">
-					<div className="mx-auto flex h-20 w-20 items-center justify-center rounded-[1.75rem] bg-primary/10 text-primary">
-						<BookOpen className="h-8 w-8" />
-					</div>
-					<h2 className="mt-6 text-xl font-semibold text-foreground">Select an article to read</h2>
-					<p className="mt-3 text-sm leading-7">
-						Choose a story from the left to open the focused reading view.
-					</p>
-					<p className="mt-4 text-xs">
-						Use{' '}
-						<kbd className="rounded-full border border-border px-2 py-1 font-mono text-xs">j</kbd> /
-						<kbd className="ml-1 rounded-full border border-border px-2 py-1 font-mono text-xs">
-							k
-						</kbd>{' '}
-						to navigate
-					</p>
-				</div>
-			</div>
-		);
+		return <ReaderEmptyState />;
 	}
 
 	const mobileBar = (
@@ -277,18 +300,6 @@ export const ReaderPane = memo(function ReaderPane({
 				)}
 			</div>
 		);
-	}
-
-	function toggleRead() {
-		if (!articleId) {
-			return;
-		}
-		markRead.mutate({ articleId, read: !article?.isRead });
-	}
-
-	function toggleSaved() {
-		if (!articleId) return;
-		setArticleSaved.mutate({ articleId, saved: !article?.isSaved });
 	}
 
 	return (
@@ -357,24 +368,13 @@ export const ReaderPane = memo(function ReaderPane({
 							saveDisabled={setArticleSaved.isPending}
 							onToggleRead={toggleRead}
 							onToggleSaved={toggleSaved}
-							typography={{
-								fontFamily: prefs?.fontFamily ?? 'Inter',
-								textSize: prefs?.textSize ?? 16,
-								onUpdateTypography: handleUpdateTypography,
-							}}
+							typography={typography}
 						/>
 						<OfflineTextStatus articleId={article.id} />
 					</header>
 
 					{hasContent ? (
-						// biome-ignore lint/a11y/noStaticElementInteractions: Delegated click-to-zoom for sanitized article images
-						// biome-ignore lint/a11y/useKeyWithClickEvents: Delegated image click handler
-						<div
-							onClick={handleContentClick}
-							className="reader-content motion-enter mt-5 max-w-[82ch] border-t border-border/70 pt-5"
-							// biome-ignore lint/security/noDangerouslySetInnerHtml: Sanitized content from API
-							dangerouslySetInnerHTML={{ __html: readerHtml }}
-						/>
+						<ReaderContentBody html={readerHtml} onClick={handleContentClick} />
 					) : article.excerpt ? (
 						<div className="motion-enter mt-5 max-w-[82ch] border-t border-border/70 pt-5 leading-8 text-foreground [font-size:var(--reader-text-size,1rem)]">
 							<p>{article.excerpt}</p>
@@ -384,107 +384,109 @@ export const ReaderPane = memo(function ReaderPane({
 					<ReaderMediaPanel media={mediaToRender} />
 				</div>
 
-				<aside className="hidden min-w-0 2xl:block">
-					<div className="sticky top-4 space-y-3">
-						{article.heroImageUrl ? (
-							<button
-								type="button"
-								onClick={() =>
-									setLightboxImage({
-										articleId,
-										src: article.heroImageUrl!,
-										alt: article.title,
-									})
-								}
-								aria-label="Inspect hero image"
-								className="block w-full cursor-zoom-in overflow-hidden rounded-xl"
-							>
-								<img
-									src={article.heroImageUrl}
-									alt=""
-									className="aspect-video w-full object-cover"
-									loading="lazy"
-									decoding="async"
-									referrerPolicy="no-referrer"
+				{isWideViewport ? (
+					<aside className="min-w-0">
+						<div className="sticky top-4 space-y-3">
+							{article.heroImageUrl ? (
+								<button
+									type="button"
+									onClick={() =>
+										setLightboxImage({
+											articleId,
+											src: article.heroImageUrl!,
+											alt: article.title,
+										})
+									}
+									aria-label="Inspect hero image"
+									className="block w-full cursor-zoom-in overflow-hidden rounded-xl"
+								>
+									<img
+										src={article.heroImageUrl}
+										alt=""
+										className="aspect-video w-full object-cover"
+										loading="lazy"
+										decoding="async"
+										referrerPolicy="no-referrer"
+									/>
+								</button>
+							) : null}
+
+							<div className="surface-card surface-compact rounded-xl p-4">
+								<p className="text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
+									Article
+								</p>
+								<div className="mt-3 space-y-3 text-sm">
+									<MetadataLine label="Source" value={article.feedTitle} />
+									{article.author ? <MetadataLine label="Author" value={article.author} /> : null}
+									{publishedAt ? <MetadataLine label="Published" value={publishedAt} /> : null}
+									{readingMinutes ? (
+										<MetadataLine label="Reading time" value={`${readingMinutes} min read`} />
+									) : null}
+								</div>
+								<ReaderCompactActions
+									canonicalUrl={safeCanonicalUrl}
+									isRead={article.isRead}
+									isSaved={article.isSaved}
+									saveDisabled={setArticleSaved.isPending}
+									onToggleRead={toggleRead}
+									onToggleSaved={toggleSaved}
 								/>
-							</button>
-						) : null}
-
-						<div className="surface-card surface-compact rounded-xl p-4">
-							<p className="text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
-								Article
-							</p>
-							<div className="mt-3 space-y-3 text-sm">
-								<MetadataLine label="Source" value={article.feedTitle} />
-								{article.author ? <MetadataLine label="Author" value={article.author} /> : null}
-								{publishedAt ? <MetadataLine label="Published" value={publishedAt} /> : null}
-								{readingMinutes ? (
-									<MetadataLine label="Reading time" value={`${readingMinutes} min read`} />
-								) : null}
 							</div>
-							<ReaderCompactActions
-								canonicalUrl={safeCanonicalUrl}
-								isRead={article.isRead}
-								isSaved={article.isSaved}
-								saveDisabled={setArticleSaved.isPending}
-								onToggleRead={toggleRead}
-								onToggleSaved={toggleSaved}
-							/>
-						</div>
 
-						{onSelectArticle && (previousArticle || nextArticle) ? (
-							<div className="surface-card surface-compact rounded-xl p-3">
-								<p className="px-1 text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
-									Queue
-								</p>
-								<div className="mt-2 grid gap-2">
-									<QueueButton
-										article={previousArticle}
-										icon={<ArrowLeft className="h-3.5 w-3.5" />}
-										label="Previous"
-										onSelectArticle={onSelectArticle}
-									/>
-									<QueueButton
-										article={nextArticle}
-										icon={<ArrowRight className="h-3.5 w-3.5" />}
-										label="Next"
-										onSelectArticle={onSelectArticle}
-									/>
+							{onSelectArticle && (previousArticle || nextArticle) ? (
+								<div className="surface-card surface-compact rounded-xl p-3">
+									<p className="px-1 text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
+										Queue
+									</p>
+									<div className="mt-2 grid gap-2">
+										<QueueButton
+											article={previousArticle}
+											icon={<ArrowLeft className="h-3.5 w-3.5" />}
+											label="Previous"
+											onSelectArticle={onSelectArticle}
+										/>
+										<QueueButton
+											article={nextArticle}
+											icon={<ArrowRight className="h-3.5 w-3.5" />}
+											label="Next"
+											onSelectArticle={onSelectArticle}
+										/>
+									</div>
 								</div>
-							</div>
-						) : null}
+							) : null}
 
-						{onSelectArticle && moreFromFeed.length > 0 ? (
-							<div className="surface-card surface-compact rounded-xl p-3">
-								<p className="px-1 text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
-									More from this feed
-								</p>
-								<div className="mt-2 space-y-1">
-									{moreFromFeed.map((item) => {
-										const itemPublishedAt = formatRelativeTime(item.publishedAt);
-										return (
-											<button
-												key={item.id}
-												type="button"
-												onClick={() => onSelectArticle(item.id)}
-												className="w-full rounded-lg px-2 py-2 text-left text-xs leading-5 hover:bg-accent"
-											>
-												<span className="line-clamp-2 font-medium text-foreground">
-													{item.title}
-												</span>
-												{itemPublishedAt ? (
-													<span className="mt-0.5 block text-muted-foreground">
-														{itemPublishedAt}
+							{onSelectArticle && moreFromFeed.length > 0 ? (
+								<div className="surface-card surface-compact rounded-xl p-3">
+									<p className="px-1 text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
+										More from this feed
+									</p>
+									<div className="mt-2 space-y-1">
+										{moreFromFeed.map((item) => {
+											const itemPublishedAt = formatRelativeTime(item.publishedAt);
+											return (
+												<button
+													key={item.id}
+													type="button"
+													onClick={() => onSelectArticle(item.id)}
+													className="w-full rounded-lg px-2 py-2 text-left text-xs leading-5 hover:bg-accent"
+												>
+													<span className="line-clamp-2 font-medium text-foreground">
+														{item.title}
 													</span>
-												) : null}
-											</button>
-										);
-									})}
+													{itemPublishedAt ? (
+														<span className="mt-0.5 block text-muted-foreground">
+															{itemPublishedAt}
+														</span>
+													) : null}
+												</button>
+											);
+										})}
+									</div>
 								</div>
-							</div>
-						) : null}
-					</div>
-				</aside>
+							) : null}
+						</div>
+					</aside>
+				) : null}
 			</article>
 			{activeLightboxImage ? (
 				<ReaderImageLightbox image={activeLightboxImage} onClose={handleCloseLightbox} />

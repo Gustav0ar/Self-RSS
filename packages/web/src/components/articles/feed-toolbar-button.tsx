@@ -26,8 +26,10 @@ export function FeedToolbarButton({
 			disabled={disabled}
 			title={title}
 			className={cn(
-				'inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-muted-foreground hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50',
-				active && 'bg-primary text-primary-foreground shadow-lg shadow-primary/20 hover:bg-primary',
+				'inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50',
+				active
+					? 'bg-primary text-primary-foreground shadow-lg shadow-primary/20 hover:bg-primary'
+					: 'text-muted-foreground hover:bg-accent',
 				className,
 			)}
 		>

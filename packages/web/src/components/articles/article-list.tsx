@@ -391,8 +391,8 @@ function ArticleRowImpl({
 				aria-label={article.isSaved ? 'Remove from saved' : 'Save article'}
 				aria-pressed={article.isSaved}
 				className={cn(
-					'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40',
-					article.isSaved && 'text-primary',
+					'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40',
+					article.isSaved ? 'text-primary' : 'text-muted-foreground',
 				)}
 			>
 				{article.isSaved ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}

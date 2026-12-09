@@ -60,7 +60,6 @@ export function useUpdatePreferences() {
 		},
 		onSuccess: (preferences) => {
 			qc.setQueryData(['preferences'], preferences);
-			qc.invalidateQueries({ queryKey: ['preferences'] });
 		},
 	});
 }

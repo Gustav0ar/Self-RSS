@@ -24,8 +24,14 @@ const SHORTCUTS: ShortcutRow[] = [
 	{ keys: ['Esc'], label: 'Close dialogs and panels' },
 ];
 
-export function KeyboardHelp() {
-	const [open, setOpen] = useState(false);
+export function KeyboardHelp({
+	initialOpen = false,
+	onClose,
+}: {
+	initialOpen?: boolean;
+	onClose?: () => void;
+} = {}) {
+	const [open, setOpen] = useState(initialOpen);
 	const shortcutsEnabled = usePreferences().data?.keyboardShortcutsEnabled ?? true;
 
 	useEffect(() => {
@@ -43,9 +49,14 @@ export function KeyboardHelp() {
 
 	if (!open) return null;
 
+	const close = () => {
+		setOpen(false);
+		onClose?.();
+	};
+
 	return createPortal(
 		<Dialog
-			onClose={() => setOpen(false)}
+			onClose={close}
 			ariaLabel="Keyboard shortcuts"
 			className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/60 px-4 py-6"
 			panelClassName="surface-card motion-scale w-full max-w-lg rounded-[1.75rem] p-6 shadow-2xl sm:p-7"
@@ -62,7 +73,7 @@ export function KeyboardHelp() {
 				</div>
 				<button
 					type="button"
-					onClick={() => setOpen(false)}
+					onClick={close}
 					className="inline-flex h-10 w-10 items-center justify-center rounded-2xl text-muted-foreground hover:bg-accent hover:text-foreground"
 					aria-label="Close"
 				>

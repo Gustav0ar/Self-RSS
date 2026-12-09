@@ -7,6 +7,7 @@ import type {
 } from '@self-feed/shared';
 import {
 	type InfiniteData,
+	notifyManager,
 	type QueryClient,
 	useInfiniteQuery,
 	useMutation,
@@ -96,6 +97,68 @@ const MAX_PRELOADED_IMAGE_URLS = 500;
 const preloadedImagesByClient = new WeakMap<QueryClient, Set<string>>();
 /** Shared across warming hooks per QueryClient so visible + next-article warmers don't double-fetch. */
 const warmingArticleIdsByClient = new WeakMap<QueryClient, Set<string>>();
+
+type ArticleHtmlPrewarmer = (dirty: string | null | undefined, articleTitle?: string) => string;
+let registeredHtmlPrewarmer: ArticleHtmlPrewarmer | null = null;
+const pendingPrewarmQueue: Array<{ html: string; title: string }> = [];
+let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Registers the reader HTML sanitizer once its lazy chunk loads so warmed articles pre-sanitize during idle time. */
+export function registerArticleHtmlPrewarmer(fn: ArticleHtmlPrewarmer): void {
+	registeredHtmlPrewarmer = fn;
+	schedulePrewarmDrain();
+}
+
+function schedulePrewarmDrain(delayMs = 250): void {
+	if (!registeredHtmlPrewarmer || pendingPrewarmQueue.length === 0) return;
+	if (prewarmTimer !== null) clearTimeout(prewarmTimer);
+	prewarmTimer = setTimeout(() => {
+		prewarmTimer = null;
+		const run = () => {
+			const prewarmer = registeredHtmlPrewarmer;
+			if (!prewarmer) return;
+			const next = pendingPrewarmQueue.shift();
+			if (next) {
+				try {
+					prewarmer(next.html, next.title);
+				} catch {
+					// Best-effort warming must never disrupt navigation.
+				}
+			}
+			if (pendingPrewarmQueue.length > 0) schedulePrewarmDrain(80);
+		};
+		if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+			window.requestIdleCallback(run, { timeout: 500 });
+		} else {
+			run();
+		}
+	}, delayMs);
+}
+
+function enqueueArticleHtmlPrewarm(details: readonly ArticleDetail[]): void {
+	if (!registeredHtmlPrewarmer) return;
+	for (const detail of details) {
+		if (!detail.contentHtml) continue;
+		if (pendingPrewarmQueue.length >= 4) pendingPrewarmQueue.shift();
+		pendingPrewarmQueue.push({ html: detail.contentHtml, title: detail.title });
+	}
+	schedulePrewarmDrain(250);
+}
+
+function cancelIfFetching(
+	qc: QueryClient,
+	keys: readonly (readonly unknown[] | null | undefined)[],
+): Promise<void> | undefined {
+	let pending: Promise<void>[] | null = null;
+	for (const queryKey of keys) {
+		if (!queryKey) continue;
+		if (qc.isFetching({ queryKey }) > 0) {
+			if (!pending) pending = [];
+			pending.push(qc.cancelQueries({ queryKey }));
+		}
+	}
+	return pending ? Promise.all(pending).then(() => undefined) : undefined;
+}
 
 function getWarmingArticleIds(qc: QueryClient): Set<string> {
 	let set = warmingArticleIdsByClient.get(qc);
@@ -345,6 +408,7 @@ export function useWarmNextArticles() {
 					for (const detail of details) {
 						qc.setQueryData(articleQueryKey(detail.id), detail);
 					}
+					enqueueArticleHtmlPrewarm(details);
 					preloadImages(
 						qc,
 						details.flatMap((detail) => [
@@ -425,6 +489,7 @@ export function useWarmVisibleArticles() {
 					for (const detail of fetched) {
 						qc.setQueryData(articleQueryKey(detail.id), detail);
 					}
+					enqueueArticleHtmlPrewarm(fetched);
 					handleDetails([...cachedDetails, ...fetched]);
 				})
 				.catch(() => undefined)
@@ -458,13 +523,14 @@ export function useMarkRead() {
 		},
 		onMutate: async ({ articleId, read }) => {
 			const activeArticlesKey = findActiveQueryKey(qc, ['articles']);
-			await Promise.all([
-				qc.cancelQueries({ queryKey: articleQueryKey(articleId) }),
-				activeArticlesKey ? qc.cancelQueries({ queryKey: activeArticlesKey }) : Promise.resolve(),
-				qc.cancelQueries({ queryKey: ['search'] }),
-				qc.cancelQueries({ queryKey: ['feeds'] }),
-				qc.cancelQueries({ queryKey: ['categories'] }),
+			const cancelPromise = cancelIfFetching(qc, [
+				articleQueryKey(articleId),
+				activeArticlesKey,
+				['search'],
+				['feeds'],
+				['categories'],
 			]);
+			if (cancelPromise) await cancelPromise;
 			const baseline = beginArticleMutation(
 				qc,
 				articleId,
@@ -472,7 +538,9 @@ export function useMarkRead() {
 				(findCachedArticleSnapshot(qc, articleId) ?? getSavedMutationSnapshot(qc, articleId))
 					?.isRead,
 			);
-			reconcileArticleReadState(qc, articleId, read);
+			notifyManager.batch(() => {
+				reconcileArticleReadState(qc, articleId, read);
+			});
 			return baseline;
 		},
 		onError: async (_error, { articleId }, baseline) => {
@@ -490,9 +558,11 @@ export function useMarkRead() {
 		},
 		onSettled: (_data, _error, { articleId }, baseline) => {
 			finishArticleMutation(qc, articleId, 'read', baseline);
-			qc.invalidateQueries({ queryKey: ['feeds'], refetchType: 'none' });
-			qc.invalidateQueries({ queryKey: ['categories'], refetchType: 'none' });
-			qc.invalidateQueries({ queryKey: ['stats'], refetchType: 'none' });
+			notifyManager.batch(() => {
+				qc.invalidateQueries({ queryKey: ['feeds'], refetchType: 'none' });
+				qc.invalidateQueries({ queryKey: ['categories'], refetchType: 'none' });
+				qc.invalidateQueries({ queryKey: ['stats'], refetchType: 'none' });
+			});
 		},
 	});
 }
@@ -506,11 +576,12 @@ export function useSetArticleSaved() {
 			return flushOfflineArticleMutations();
 		},
 		onMutate: async ({ articleId, saved }) => {
-			await Promise.all([
-				qc.cancelQueries({ queryKey: articleQueryKey(articleId) }),
-				qc.cancelQueries({ queryKey: ['articles'] }),
-				qc.cancelQueries({ queryKey: ['search'] }),
+			const cancelPromise = cancelIfFetching(qc, [
+				articleQueryKey(articleId),
+				['articles'],
+				['search'],
 			]);
+			if (cancelPromise) await cancelPromise;
 
 			const previousArticle = qc.getQueryData<ArticleDetail>(articleQueryKey(articleId));
 			if (saved && previousArticle) {

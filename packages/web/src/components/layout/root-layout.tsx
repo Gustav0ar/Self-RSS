@@ -1,10 +1,10 @@
 import { Outlet, useRouter, useRouterState } from '@tanstack/react-router';
 import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
-import { KeyboardHelp } from '@/components/help/keyboard-help';
 import { isTopmostDialog } from '@/components/ui/dialog';
 import { usePreferences } from '@/hooks/queries';
 import { useReadStateSync } from '@/hooks/use-read-state-sync';
+import { canUseAppShortcut } from '@/lib/keyboard-shortcuts';
 import {
 	ACCENT_COLOR_OPTIONS,
 	fontFamilyCss,
@@ -27,6 +27,33 @@ import { TopBar } from './top-bar';
 const LazyLoginPage = lazy(() =>
 	import('@/components/auth/login-page').then((module) => ({ default: module.LoginPage })),
 );
+const LazyKeyboardHelp = lazy(() =>
+	import('@/components/help/keyboard-help').then((module) => ({ default: module.KeyboardHelp })),
+);
+
+const KeyboardHelpTrigger = memo(function KeyboardHelpTrigger() {
+	const [mounted, setMounted] = useState(false);
+	const shortcutsEnabled = usePreferences().data?.keyboardShortcutsEnabled ?? true;
+
+	useEffect(() => {
+		if (!shortcutsEnabled || mounted) return;
+		function handleKey(event: KeyboardEvent) {
+			if (event.key === '?' && canUseAppShortcut(event)) {
+				event.preventDefault();
+				setMounted(true);
+			}
+		}
+		window.addEventListener('keydown', handleKey);
+		return () => window.removeEventListener('keydown', handleKey);
+	}, [shortcutsEnabled, mounted]);
+
+	if (!mounted) return null;
+	return (
+		<Suspense fallback={null}>
+			<LazyKeyboardHelp initialOpen />
+		</Suspense>
+	);
+});
 
 export function RootLayout() {
 	const router = useRouter();
@@ -229,7 +256,7 @@ export function RootLayout() {
 				</MobileSidebarDrawer>
 			) : null}
 
-			<KeyboardHelp />
+			<KeyboardHelpTrigger />
 		</div>
 	);
 }

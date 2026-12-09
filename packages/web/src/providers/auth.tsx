@@ -14,6 +14,7 @@ import {
 	ApiClientError,
 	apiFetch,
 	clearTokens,
+	consumeRefreshedUser,
 	getAccessToken,
 	getLastRefreshOutcome,
 	loadTokens,
@@ -221,19 +222,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 			}
 
 			try {
-				const response = await apiFetch<ApiResponse<User>>('/auth/me');
+				const refreshedUser = consumeRefreshedUser();
+				const verifiedUser = refreshedUser ?? (await apiFetch<ApiResponse<User>>('/auth/me')).data;
 				if (cancelled) return;
-				if (offlineUser && offlineUser.id !== response.data.id) {
+				if (offlineUser && offlineUser.id !== verifiedUser.id) {
 					queryClient.clear();
 					await clearOfflineState(offlineUser.id, { keepPendingChanges: true });
 				}
-				if (!(await restoreSession(response.data, false))) return;
+				if (!(await restoreSession(verifiedUser, false))) return;
 				// Only invalidate queries if queued offline mutations were actually flushed,
 				// preventing an unconditional double-fetch of every startup query on clean loads.
 				void flushOfflineArticleMutations().then((results) => {
 					if (results.length > 0) void queryClient.invalidateQueries();
 				});
-				void flushProductAnalyticsEvents();
+				if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+					window.requestIdleCallback(() => void flushProductAnalyticsEvents(), { timeout: 2_000 });
+				} else {
+					setTimeout(() => void flushProductAnalyticsEvents(), 0);
+				}
 			} catch (error) {
 				if (cancelled) return;
 				if (offlineUser && isUnavailable(error)) {

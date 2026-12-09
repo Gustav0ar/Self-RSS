@@ -12,6 +12,25 @@ export const OFFLINE_DATABASE_NAME = 'self-feed-offline';
 export const OFFLINE_STORE_NAME = 'state';
 export const OFFLINE_DATABASE_VERSION = 3;
 export const OFFLINE_SCHEMA_VERSION = 2;
+const SIGNED_OUT_HINT_STORAGE_KEY = 'self-feed-signed-out-hint';
+
+/** Synchronous local hint used at boot to skip speculative token refresh after local sign-out. */
+export function isSignedOutHintSet(): boolean {
+	try {
+		return localStorage.getItem(SIGNED_OUT_HINT_STORAGE_KEY) === '1';
+	} catch {
+		return false;
+	}
+}
+
+export function writeSignedOutHint(signedOut: boolean): void {
+	try {
+		if (signedOut) localStorage.setItem(SIGNED_OUT_HINT_STORAGE_KEY, '1');
+		else localStorage.removeItem(SIGNED_OUT_HINT_STORAGE_KEY);
+	} catch {
+		// IndexedDB remains the authoritative marker when localStorage is unavailable.
+	}
+}
 
 export type WriteDurability = 'relaxed' | 'strict';
 
@@ -143,6 +162,101 @@ export async function readOfflineValue<T>(key: string): Promise<T | null> {
 		const request = transaction.objectStore(OFFLINE_STORE_NAME).get(key);
 		request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
 		request.onerror = () => resolve(null);
+	});
+}
+
+export interface BootstrapOfflineRecords {
+	signedOutRaw: unknown;
+	userRaw: unknown;
+	cacheRaw: unknown;
+	outboxRaw: unknown;
+	userIdLoaded: string | null;
+	storeEmpty: boolean;
+}
+
+/**
+ * Reads bootstrap offline identity plus the active user's query cache and outbox
+ * (or detects an empty store on cold start) in a single readonly IDB transaction.
+ */
+export async function readBootstrapRecords(
+	signedOutKey: string,
+	userKey: string,
+	extractUserId: (userRaw: unknown) => string | null,
+	cacheKeyForUser: (userId: string) => string,
+	outboxKeyForUser: (userId: string) => string,
+): Promise<BootstrapOfflineRecords> {
+	const database = await openOfflineDatabase();
+	if (!database) {
+		const signedOutRaw = memoryFallbackStore.get(signedOutKey) ?? null;
+		const userRaw = memoryFallbackStore.get(userKey) ?? null;
+		const userIdLoaded = !signedOutRaw ? extractUserId(userRaw) : null;
+		return {
+			signedOutRaw,
+			userRaw,
+			cacheRaw: userIdLoaded
+				? (memoryFallbackStore.get(cacheKeyForUser(userIdLoaded)) ?? null)
+				: null,
+			outboxRaw: userIdLoaded
+				? (memoryFallbackStore.get(outboxKeyForUser(userIdLoaded)) ?? null)
+				: null,
+			userIdLoaded,
+			storeEmpty: memoryFallbackStore.size === 0,
+		};
+	}
+	return new Promise((resolve) => {
+		let transaction: IDBTransaction;
+		try {
+			transaction = database.transaction(OFFLINE_STORE_NAME, 'readonly');
+		} catch {
+			resetPooledDb(database);
+			resolve({
+				signedOutRaw: null,
+				userRaw: null,
+				cacheRaw: null,
+				outboxRaw: null,
+				userIdLoaded: null,
+				storeEmpty: false,
+			});
+			return;
+		}
+		const store = transaction.objectStore(OFFLINE_STORE_NAME);
+		const reqSignedOut = store.get(signedOutKey);
+		const reqUser = store.get(userKey);
+		let reqCache: IDBRequest | null = null;
+		let reqOutbox: IDBRequest | null = null;
+		let reqCount: IDBRequest<number> | null = null;
+		let userIdLoaded: string | null = null;
+
+		reqUser.onsuccess = () => {
+			const userId = extractUserId(reqUser.result);
+			if (userId) {
+				userIdLoaded = userId;
+				reqCache = store.get(cacheKeyForUser(userId));
+				reqOutbox = store.get(outboxKeyForUser(userId));
+			} else {
+				reqCount = store.count();
+			}
+		};
+
+		transaction.oncomplete = () =>
+			resolve({
+				signedOutRaw: reqSignedOut.result ?? null,
+				userRaw: reqUser.result ?? null,
+				cacheRaw: reqCache ? (reqCache.result ?? null) : null,
+				outboxRaw: reqOutbox ? (reqOutbox.result ?? null) : null,
+				userIdLoaded,
+				storeEmpty: reqCount ? reqCount.result === 0 : false,
+			});
+		transaction.onerror = () =>
+			resolve({
+				signedOutRaw: null,
+				userRaw: null,
+				cacheRaw: null,
+				outboxRaw: null,
+				userIdLoaded: null,
+				storeEmpty: false,
+			});
+		transaction.onabort = transaction.onerror;
 	});
 }
 

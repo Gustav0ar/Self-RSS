@@ -34,6 +34,7 @@ vi.mock('../../src/lib/api', () => ({
 	},
 	apiFetch: (...args: unknown[]) => apiFetchMock(...args),
 	clearTokens: () => clearTokensMock(),
+	consumeRefreshedUser: () => null,
 	getAccessToken: () => getAccessTokenMock(),
 	getLastRefreshOutcome: () => getLastRefreshOutcomeMock(),
 	loadTokens: () => loadTokensMock(),

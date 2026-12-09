@@ -143,6 +143,11 @@ const SANITIZE_OPTIONS = {
 	ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
 };
 
+const FRAGMENT_SANITIZE_OPTIONS = {
+	...SANITIZE_OPTIONS,
+	RETURN_DOM_FRAGMENT: true as const,
+};
+
 let cachedPurify: ReturnType<typeof DOMPurify> | null = null;
 
 function parseHttpUrl(rawUrl: string): URL | null {
@@ -431,10 +436,7 @@ export function sanitizeArticleHtml(dirty: string | null | undefined, articleTit
 
 	let fragment: DocumentFragment;
 	try {
-		const result = getPurify().sanitize(dirty, {
-			...SANITIZE_OPTIONS,
-			RETURN_DOM_FRAGMENT: true,
-		});
+		const result = getPurify().sanitize(dirty, FRAGMENT_SANITIZE_OPTIONS);
 		if (typeof result === 'string') {
 			return result;
 		}

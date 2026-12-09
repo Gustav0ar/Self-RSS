@@ -3,13 +3,28 @@ import {
 	createRoute,
 	createRouter,
 	Link,
+	useParams,
 	useRouter,
+	useSearch,
 } from '@tanstack/react-router';
 import { lazy, Suspense, useCallback, useEffect } from 'react';
-import { FeedView } from '@/components/articles/feed-view';
+import { FeedViewCore, type ReaderSlotProps } from '@/components/articles/feed-view-core';
+import { ReaderEmptyState } from '@/components/articles/reader-empty-state';
 import { RootLayout } from '@/components/layout/root-layout';
 import { useAppStateActions } from '@/providers/app-state';
 import { buildArticleRouteSearch, validateArticleRouteSearch } from './article-route-search';
+
+let readerChunkPromise: Promise<typeof import('@/components/articles/reader-pane')> | null = null;
+function loadReaderPaneModule() {
+	if (!readerChunkPromise) {
+		readerChunkPromise = import('@/components/articles/reader-pane');
+	}
+	return readerChunkPromise;
+}
+
+const LazyReaderPane = lazy(() =>
+	loadReaderPaneModule().then((module) => ({ default: module.ReaderPane })),
+);
 
 const LazyAdminPanel = lazy(() =>
 	import('@/components/admin/admin-panel').then((module) => ({ default: module.AdminPanel })),
@@ -26,32 +41,51 @@ function RouteLoadingFallback() {
 	);
 }
 
-function RoutedFeedView({
-	articleId,
-	feedId,
-	categoryId,
-	savedOnly,
-	q,
-	searchScope,
-}: {
-	articleId: string | null;
-	feedId?: string;
-	categoryId?: string;
-	savedOnly?: boolean;
-	q?: string;
-	searchScope?: 'all' | 'category';
-}) {
+function renderLazyReader(props: ReaderSlotProps) {
+	if (!props.articleId) {
+		return <ReaderEmptyState />;
+	}
+	return (
+		<Suspense fallback={<RouteLoadingFallback />}>
+			<LazyReaderPane {...props} />
+		</Suspense>
+	);
+}
+
+function RoutedFeedLayout() {
 	const router = useRouter();
 	const { applySelection } = useAppStateActions();
+	const params = useParams({ strict: false }) as { articleId?: string };
+	const search = useSearch({ from: feedLayoutRoute.id });
+	const articleId = params.articleId ?? null;
+	const { feedId, categoryId, savedOnly, q, searchScope } = search;
 
 	useEffect(() => {
 		applySelection({ feedId, categoryId, articleId });
 	}, [applySelection, articleId, categoryId, feedId]);
 
+	// Preload ReaderPane + DOMPurify chunk after initial list paint so opening an article is instant.
+	useEffect(() => {
+		if (articleId) {
+			void loadReaderPaneModule();
+			return;
+		}
+		if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+			const idleId = window.requestIdleCallback(() => void loadReaderPaneModule(), {
+				timeout: 1_500,
+			});
+			return () => window.cancelIdleCallback(idleId);
+		}
+		const timer = setTimeout(() => void loadReaderPaneModule(), 200);
+		return () => clearTimeout(timer);
+	}, [articleId]);
+
+	const warmReaderChunk = useCallback(() => {
+		void loadReaderPaneModule();
+	}, []);
+
 	const handleSelectArticle = useCallback(
 		(nextArticleId: string | null) => {
-			// `null` is the "clear the active article" signal — drop
-			// the user back to the list view at the current scope.
 			if (nextArticleId == null) {
 				void router.navigate({
 					to: '/',
@@ -59,6 +93,7 @@ function RoutedFeedView({
 				});
 				return;
 			}
+			void loadReaderPaneModule();
 			void router.navigate({
 				to: '/articles/$articleId',
 				params: { articleId: nextArticleId },
@@ -69,7 +104,7 @@ function RoutedFeedView({
 	);
 
 	return (
-		<FeedView
+		<FeedViewCore
 			feedId={feedId}
 			categoryId={categoryId}
 			savedOnly={savedOnly}
@@ -78,6 +113,8 @@ function RoutedFeedView({
 			selectedArticleId={articleId}
 			fromDeepLink={articleId != null}
 			onSelectArticle={handleSelectArticle}
+			renderReader={renderLazyReader}
+			onWarmReaderChunk={warmReaderChunk}
 		/>
 	);
 }
@@ -86,43 +123,25 @@ const rootRoute = createRootRoute({
 	component: RootLayout,
 });
 
-const indexRoute = createRoute({
+// Pathless feed layout keeps FeedViewCore and the virtualized ArticleList mounted
+// across `/` <-> `/articles/$articleId` transitions instead of remounting the list.
+const feedLayoutRoute = createRoute({
 	getParentRoute: () => rootRoute,
-	path: '/',
+	id: '_feed',
 	validateSearch: validateArticleRouteSearch,
-	component: function Index() {
-		const { feedId, categoryId, savedOnly, q, searchScope } = indexRoute.useSearch();
-		return (
-			<RoutedFeedView
-				articleId={null}
-				feedId={feedId}
-				categoryId={categoryId}
-				savedOnly={savedOnly}
-				q={q}
-				searchScope={searchScope}
-			/>
-		);
-	},
+	component: RoutedFeedLayout,
+});
+
+const indexRoute = createRoute({
+	getParentRoute: () => feedLayoutRoute,
+	path: '/',
+	component: () => null,
 });
 
 const articleRoute = createRoute({
-	getParentRoute: () => rootRoute,
+	getParentRoute: () => feedLayoutRoute,
 	path: '/articles/$articleId',
-	validateSearch: validateArticleRouteSearch,
-	component: function Article() {
-		const { articleId } = articleRoute.useParams();
-		const { feedId, categoryId, savedOnly, q, searchScope } = articleRoute.useSearch();
-		return (
-			<RoutedFeedView
-				articleId={articleId}
-				feedId={feedId}
-				categoryId={categoryId}
-				savedOnly={savedOnly}
-				q={q}
-				searchScope={searchScope}
-			/>
-		);
-	},
+	component: () => null,
 });
 
 function RouteNotFound() {
@@ -166,7 +185,11 @@ const adminRoute = createRoute({
 	},
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, articleRoute, statsRoute, adminRoute]);
+const routeTree = rootRoute.addChildren([
+	feedLayoutRoute.addChildren([indexRoute, articleRoute]),
+	statsRoute,
+	adminRoute,
+]);
 
 export const router = createRouter({
 	routeTree,

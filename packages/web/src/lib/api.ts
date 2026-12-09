@@ -1,3 +1,5 @@
+import type { User } from '@self-feed/shared';
+
 const API_BASE = '/api/v1';
 const RETRY_INITIAL_DELAY_MS = 300;
 const RETRY_MAX_DELAY_MS = 2000;
@@ -23,6 +25,7 @@ export class ApiClientError extends Error {
 }
 
 let accessToken: string | null = null;
+let lastRefreshedUser: User | null = null;
 let sessionOwner: string | null = null;
 let sessionGeneration = 0;
 let pendingRefresh: { generation: number; result: Promise<boolean> } | null = null;
@@ -38,6 +41,7 @@ const clientId = crypto.randomUUID();
 export function setTokens(access: string) {
 	sessionGeneration++;
 	accessToken = access;
+	lastRefreshedUser = null;
 }
 
 function tokenOwner(token: string): string | null {
@@ -59,6 +63,7 @@ export function setSessionOwner(ownerId: string) {
 	if (sessionOwner !== ownerId) sessionGeneration++;
 	sessionOwner = ownerId;
 	if (accessToken && tokenOwner(accessToken) !== ownerId) accessToken = null;
+	if (lastRefreshedUser && lastRefreshedUser.id !== ownerId) lastRefreshedUser = null;
 }
 
 export function loadTokens() {
@@ -70,10 +75,18 @@ export function clearTokens() {
 	sessionGeneration++;
 	sessionOwner = null;
 	accessToken = null;
+	lastRefreshedUser = null;
 }
 
 export function getAccessToken() {
 	return accessToken;
+}
+
+/** Return and clear the verified user returned by the latest refresh, if any. */
+export function consumeRefreshedUser(): User | null {
+	const user = lastRefreshedUser;
+	lastRefreshedUser = null;
+	return user;
 }
 
 export function getLastRefreshOutcome(): RefreshOutcome {
@@ -158,10 +171,19 @@ async function requestRefresh(generation: number): Promise<boolean> {
 	if (generation !== sessionGeneration) return false;
 	if (sessionOwner && tokenOwner(data.tokens.accessToken) !== sessionOwner) {
 		accessToken = null;
+		lastRefreshedUser = null;
 		lastRefreshOutcome = 'rejected';
 		return false;
 	}
 	accessToken = data.tokens.accessToken;
+	const refreshedUser = data.user as User | undefined;
+	lastRefreshedUser =
+		refreshedUser &&
+		typeof refreshedUser === 'object' &&
+		typeof refreshedUser.id === 'string' &&
+		typeof refreshedUser.email === 'string'
+			? refreshedUser
+			: null;
 	lastRefreshOutcome = 'success';
 	return true;
 }
