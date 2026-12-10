@@ -1,7 +1,7 @@
 import type { Context, Next } from 'hono';
 import { getMetricsService, type MetricsService } from '../services/metrics.service.js';
 
-const knownPaths = [
+const knownPaths = new Set([
 	'/health',
 	'/ready',
 	'/api/v1/auth',
@@ -14,15 +14,15 @@ const knownPaths = [
 	'/api/v1/events',
 	'/api/v1/admin',
 	'/api/v1/metrics',
-];
+]);
 
 /**
  * Normalize path to a known route pattern for metrics labeling.
  * This prevents high-cardinality labels from unique IDs in paths.
  */
-function normalizePath(path: string): string {
+export function normalizeMetricsPath(path: string): string {
 	// Direct match
-	if (knownPaths.includes(path)) {
+	if (knownPaths.has(path)) {
 		return path;
 	}
 
@@ -38,11 +38,7 @@ function normalizePath(path: string): string {
 	if (path.startsWith('/api/v1/admin')) return '/api/v1/admin';
 	if (path.startsWith('/api/v1/metrics')) return '/api/v1/metrics';
 
-	// Health endpoints
-	if (path === '/health') return '/health';
-	if (path === '/ready') return '/ready';
-
-	// Unknown paths - return a hashed version to prevent explosion
+	// Unknown paths - return a fixed bucket to prevent label explosion
 	return '/unknown';
 }
 
@@ -61,7 +57,7 @@ export function httpMetricsMiddleware(metricsService?: MetricsService) {
 		const durationSeconds = Number(end - start) / 1e9;
 
 		const method = c.req.method;
-		const path = normalizePath(c.req.path);
+		const path = normalizeMetricsPath(c.req.path);
 		const statusCode = c.res.status;
 
 		metrics.recordHttpRequest(method, path, statusCode, durationSeconds);

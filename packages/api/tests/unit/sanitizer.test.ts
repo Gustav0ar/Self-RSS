@@ -537,4 +537,39 @@ describe('extractArticleContentFromPage', () => {
 		expect(media[0]!.provider).toBe('videopress');
 		expect(media[0]!.embedUrl).toBe('https://videopress.com/embed/bskzi1r2');
 	});
+
+	it('preserves lazy data-src images, promotes X/Twitter status links, strips chrome variants, and prunes empty wrappers', () => {
+		const html = `
+			<!doctype html>
+			<html>
+				<body>
+					<article>
+						<div class="post-content">
+							<p>Opening sentence.</p>
+							<img data-src="https://cdn.example.com/photo.jpg" alt="photo" />
+							<p><a href="https://x.com/user/status/1234567890">Post</a></p>
+							<div class="code-block-2">Ad slot</div>
+							<div class="my-social-share-bar">Share</div>
+							<section id="post-comments-wrap">Replies</section>
+							<div><p>   </p></div>
+						</div>
+					</article>
+				</body>
+			</html>
+		`;
+
+		const result = extractArticleContentFromPage(html);
+
+		expect(result).toContain('Opening sentence.');
+		expect(result).toContain(
+			'<img data-src="https://cdn.example.com/photo.jpg" alt="photo" src="https://cdn.example.com/photo.jpg">',
+		);
+		expect(result).toContain(
+			'<blockquote class="twitter-tweet"><a href="https://x.com/user/status/1234567890">https://x.com/user/status/1234567890</a></blockquote>',
+		);
+		expect(result).not.toContain('Ad slot');
+		expect(result).not.toContain('Share');
+		expect(result).not.toContain('Replies');
+		expect(result).not.toContain('<div><p>');
+	});
 });

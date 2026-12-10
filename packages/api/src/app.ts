@@ -3,14 +3,13 @@ import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import type { AppDeps } from './config/deps.js';
 import {
+	applySecurityHeaders,
+	compressResponseIfEligible,
 	createAuthMiddleware,
 	errorHandler,
-	fastCompressMiddleware,
-	httpMetricsMiddleware,
-	requestIdMiddleware,
-	requestLogger,
+	normalizeMetricsPath,
 	requireAdmin,
-	securityHeaders,
+	shouldCompressRequest,
 } from './middleware/index.js';
 import { createAdminRoutes } from './routes/admin.js';
 import { createArticleRoutes, createSearchRoutes } from './routes/articles.js';
@@ -26,6 +25,8 @@ import {
 } from './routes/product-analytics.js';
 import { createStatsRoutes } from './routes/stats.js';
 import type { FeedPipelineMode } from './services/durable-ingestion-ops.types.js';
+import { getMetricsService } from './services/metrics.service.js';
+import { createLogger, isLogLevelEnabled } from './utils/logger.js';
 import type { TokenUtils } from './utils/tokens.js';
 
 interface AppOptions {
@@ -45,12 +46,9 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 	const app = new Hono();
 	const allowedOrigins = getAllowedOrigins();
 
-	// Global middleware
-	app.use('*', fastCompressMiddleware);
-	app.use('*', requestIdMiddleware);
-	app.use('*', requestLogger);
-	app.use('*', httpMetricsMiddleware(deps?.services.metrics));
-	app.use('*', securityHeaders);
+	// Global middleware fused into one dispatch hop to eliminate 6 redundant async
+	// closures per request while preserving exact header, metric, logging, and gzip order.
+	const metrics = deps?.services.metrics ?? getMetricsService();
 	const defaultBodyLimit = bodyLimit({
 		maxSize: 1 * 1024 * 1024, // 1MB
 		onError: (c) => {
@@ -79,15 +77,6 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 			);
 		},
 	});
-	app.use('*', (c, next) => {
-		const method = c.req.method;
-		if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || method === 'DELETE') {
-			return next();
-		}
-		return c.req.path === '/api/v1/feeds/import/opml'
-			? opmlBodyLimit(c, next)
-			: defaultBodyLimit(c, next);
-	});
 	const corsMiddleware = cors({
 		origin: (origin) => {
 			if (!origin) {
@@ -107,11 +96,53 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 		maxAge: 86400,
 		credentials: true,
 	});
-	app.use('*', (c, next) => {
-		if (c.req.method !== 'OPTIONS' && !c.req.header('Origin')) {
-			return next();
+	app.use('*', async (c, next) => {
+		const shouldCompress = shouldCompressRequest(c);
+		const requestId = crypto.randomUUID();
+		c.set('requestId', requestId);
+		c.header('X-Request-Id', requestId);
+		const logEnabled = isLogLevelEnabled('info');
+		const startNs = process.hrtime.bigint();
+		const method = c.req.method;
+		const path = c.req.path;
+
+		const hasBodyLimit =
+			method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && method !== 'DELETE';
+		const needsCors = method === 'OPTIONS' || Boolean(c.req.header('Origin'));
+
+		let earlyRes: unknown;
+		if (hasBodyLimit && needsCors) {
+			const limitMiddleware =
+				path === '/api/v1/feeds/import/opml' ? opmlBodyLimit : defaultBodyLimit;
+			earlyRes = await limitMiddleware(c, async () => {
+				const corsRes = await corsMiddleware(c, next);
+				if (corsRes instanceof Response) c.res = corsRes;
+			});
+		} else if (hasBodyLimit) {
+			const limitMiddleware =
+				path === '/api/v1/feeds/import/opml' ? opmlBodyLimit : defaultBodyLimit;
+			earlyRes = await limitMiddleware(c, next);
+		} else if (needsCors) {
+			earlyRes = await corsMiddleware(c, next);
+		} else {
+			await next();
 		}
-		return corsMiddleware(c, next);
+		if (earlyRes instanceof Response) {
+			c.res = earlyRes;
+		}
+
+		applySecurityHeaders(c);
+		const elapsedNs = Number(process.hrtime.bigint() - startNs);
+		metrics.recordHttpRequest(method, normalizeMetricsPath(path), c.res.status, elapsedNs / 1e9);
+		if (logEnabled) {
+			createLogger(requestId).info(`${method} ${path}`, {
+				status: c.res.status,
+				duration: Math.round(elapsedNs / 1e6),
+			});
+		}
+		if (shouldCompress) {
+			await compressResponseIfEligible(c);
+		}
 	});
 
 	// Health routes (no /api/v1 prefix)

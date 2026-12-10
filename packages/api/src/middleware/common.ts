@@ -73,8 +73,7 @@ export async function requestLogger(c: Context, next: Next): Promise<void> {
 	});
 }
 
-export async function securityHeaders(c: Context, next: Next): Promise<void> {
-	await next();
+export function applySecurityHeaders(c: Context): void {
 	c.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
 	c.header('X-Content-Type-Options', 'nosniff');
 	c.header('X-Frame-Options', 'DENY');
@@ -82,4 +81,9 @@ export async function securityHeaders(c: Context, next: Next): Promise<void> {
 	c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
 	c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 	c.header('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+}
+
+export async function securityHeaders(c: Context, next: Next): Promise<void> {
+	await next();
+	applySecurityHeaders(c);
 }

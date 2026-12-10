@@ -15,24 +15,14 @@ function compressGzip(data: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
 	return out;
 }
 
-/**
- * Synchronous gzip response compression backed by Bun's native zlib binding
- * (falling back to node:zlib). Skips SSE streams, small payloads, and requests
- * that do not advertise gzip support without allocating a Web CompressionStream.
- */
-export async function fastCompressMiddleware(c: Context, next: Next): Promise<void> {
+export function shouldCompressRequest(c: Context): boolean {
 	if (c.req.path.startsWith('/api/v1/events/')) {
-		await next();
-		return;
+		return false;
 	}
-	const acceptEncoding = c.req.header('Accept-Encoding');
-	if (!acceptEncoding?.includes('gzip')) {
-		await next();
-		return;
-	}
+	return Boolean(c.req.header('Accept-Encoding')?.includes('gzip'));
+}
 
-	await next();
-
+export async function compressResponseIfEligible(c: Context): Promise<void> {
 	const res = c.res;
 	if (
 		!res.body ||
@@ -78,4 +68,19 @@ export async function fastCompressMiddleware(c: Context, next: Next): Promise<vo
 		statusText: res.statusText,
 		headers,
 	});
+}
+
+/**
+ * Synchronous gzip response compression backed by Bun's native zlib binding
+ * (falling back to node:zlib). Skips SSE streams, small payloads, and requests
+ * that do not advertise gzip support without allocating a Web CompressionStream.
+ */
+export async function fastCompressMiddleware(c: Context, next: Next): Promise<void> {
+	if (!shouldCompressRequest(c)) {
+		await next();
+		return;
+	}
+
+	await next();
+	await compressResponseIfEligible(c);
 }

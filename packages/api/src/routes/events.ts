@@ -49,11 +49,6 @@ export function createEventRoutes(realtimeService: RealtimeService) {
 
 		const stream = new ReadableStream({
 			async start(controller) {
-				const enqueue = (chunk: string) => {
-					if (!closed) {
-						controller.enqueue(encoder.encode(chunk));
-					}
-				};
 				const close = () => {
 					if (closed) {
 						return;
@@ -66,7 +61,21 @@ export function createEventRoutes(realtimeService: RealtimeService) {
 						// The stream may already be closed by the runtime.
 					}
 				};
+				const enqueue = (chunk: string) => {
+					if (closed) {
+						return;
+					}
+					try {
+						controller.enqueue(encoder.encode(chunk));
+					} catch {
+						close();
+					}
+				};
 
+				if (c.req.raw.signal.aborted) {
+					close();
+					return;
+				}
 				abortHandler = close;
 				c.req.raw.signal.addEventListener('abort', abortHandler, { once: true });
 				try {
@@ -76,8 +85,9 @@ export function createEventRoutes(realtimeService: RealtimeService) {
 							enqueue(encodeSse(eventName, event));
 						},
 					);
-					if (closed) {
+					if (closed || c.req.raw.signal.aborted) {
 						unsubscribe();
+						close();
 						return;
 					}
 					cleanup = unsubscribe;
@@ -103,6 +113,9 @@ export function createEventRoutes(realtimeService: RealtimeService) {
 						updatedAt: new Date().toISOString(),
 					}),
 				);
+				if (closed) {
+					return;
+				}
 				heartbeat = setInterval(() => {
 					enqueue(': keepalive\n\n');
 				}, HEARTBEAT_INTERVAL_MS);

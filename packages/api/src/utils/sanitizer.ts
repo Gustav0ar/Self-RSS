@@ -1,4 +1,4 @@
-import { JSDOM, VirtualConsole } from 'jsdom';
+import { extractArticleContentFromPageHtml } from './html-article-extractor.js';
 import {
 	type ExtractedHtmlMedia,
 	getProviderFromUrl,
@@ -10,16 +10,7 @@ import {
 	VIDEO_LOADER_PLACEHOLDER_PATH,
 } from './html-sanitizer.js';
 import { normalizeBaseCandidates } from './publisher-url.js';
-import { ARTICLE_CHROME_SELECTORS, NAMED_HTML_ENTITIES } from './sanitizer-policy.js';
-
-let lazyJsdomDocument: Document | null = null;
-function getJsdomDocument(): Document {
-	if (!lazyJsdomDocument) {
-		const virtualConsole = new VirtualConsole();
-		lazyJsdomDocument = new JSDOM('', { virtualConsole }).window.document;
-	}
-	return lazyJsdomDocument;
-}
+import { NAMED_HTML_ENTITIES } from './sanitizer-policy.js';
 
 const MEDIA_EXTRACTION_CANDIDATE_REGEX = /<(?:img|iframe|video|source|a)\b/i;
 const AUDIO_TAG_REGEX = /<audio\b[^>]*>/gi;
@@ -40,8 +31,6 @@ const HTML_ENTITY_REGEX = /&(#\d+|#x[\da-f]+|[a-z][a-z0-9]+);/gi;
 const IMG_TAG_REGEX = /<img\b[^>]*>/gi;
 const HERO_IMAGE_ATTRS = ['src', 'data-src', 'data-lazy-src', 'data-original', 'data-original-src'];
 const HERO_IMAGE_SRCSET_ATTRS = ['srcset', 'data-srcset', 'data-lazy-srcset'];
-const TWITTER_STATUS_URL_REGEX =
-	/https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/[^\s"']+\/status\/(\d+)/i;
 
 const TAG_ATTRIBUTE_REGEX_CACHE = new Map<string, RegExp>();
 const IFRAME_SRC_REGEX = /<iframe[^>]+src=["']([^"']+)["'][^>]*>/gi;
@@ -226,213 +215,8 @@ export function extractHeroImage(html: unknown): string | null {
 	return null;
 }
 
-function promoteLazyAttribute(element: Element, attribute: 'src' | 'srcset' | 'poster') {
-	if (element.getAttribute(attribute)) return;
-
-	const lazyValue =
-		element.getAttribute(`data-${attribute}`) ?? element.getAttribute(`data-lazy-${attribute}`);
-	if (lazyValue) {
-		element.setAttribute(attribute, lazyValue);
-	}
-}
-
-function extractEmbedUrlFromInlineScript(scriptContent: string): string | null {
-	const embedPatterns = [
-		/\.src\s*=\s*["']([^"']+)["']/i,
-		/src\s*:\s*["']([^"']+)["']/i,
-		/["'](https?:\/\/(?:www\.)?(?:youtube\.com|youtu\.be|player\.vimeo\.com|vimeo\.com|streamable\.com|videopress\.com|videos\.(?:files\.)?wordpress\.com)[^"'\s<]+)["']/i,
-	];
-	for (const pattern of embedPatterns) {
-		const match = scriptContent.match(pattern);
-		const candidate = match?.[1];
-		if (!candidate) continue;
-		const embedded = toEmbedUrl(candidate);
-		if (embedded) {
-			return embedded.embedUrl;
-		}
-	}
-	return null;
-}
-
-function applyEmbedPresentationAttributes(element: Element, source: string) {
-	const embedded = toEmbedUrl(source);
-	const provider = embedded?.provider ?? getProviderFromUrl(source);
-	const existingClass = element.getAttribute('class')?.trim();
-	element.setAttribute(
-		'class',
-		[existingClass, 'embedded-media', `embedded-media--${provider}`].filter(Boolean).join(' '),
-	);
-	if (provider === 'x') {
-		element.setAttribute('scrolling', 'no');
-		element.setAttribute('style', 'overflow: hidden;');
-	}
-}
-
-function createEmbeddedIframe(
-	root: Element,
-	source: string,
-	title: string,
-	width?: string | null,
-	height?: string | null,
-) {
-	const iframe = root.ownerDocument.createElement('iframe');
-	iframe.setAttribute('src', source);
-	iframe.setAttribute('title', title);
-	iframe.setAttribute('frameborder', '0');
-	iframe.setAttribute('allowfullscreen', 'allowfullscreen');
-	const parsedWidth = parseDimension(width);
-	if (parsedWidth) {
-		iframe.setAttribute('width', String(parsedWidth));
-	}
-	const parsedHeight = parseDimension(height);
-	if (parsedHeight) {
-		iframe.setAttribute('height', String(parsedHeight));
-	}
-	applyEmbedPresentationAttributes(iframe, source);
-	return iframe;
-}
-
-function removeVideoLoaderPlaceholders(root: Element) {
-	for (const image of root.querySelectorAll('img')) {
-		const src = image.getAttribute('src')?.trim() ?? '';
-		if (!src.includes(VIDEO_LOADER_PLACEHOLDER_PATH)) {
-			continue;
-		}
-
-		const container = image.closest('p, div, figure') ?? image.parentElement;
-		const nearbyEmbed = container?.querySelector('iframe, video, source') ?? null;
-		const nearbyLink =
-			container?.querySelector(
-				'a[href*="streamable.com"], a[href*="videopress.com"], a[href*="wordpress.com"]',
-			) ?? null;
-		if (!nearbyEmbed && !nearbyLink) {
-			container?.remove();
-		}
-	}
-}
-
-function normalizeLazyMedia(root: Element) {
-	for (const element of root.querySelectorAll('img, iframe, video, audio, source')) {
-		promoteLazyAttribute(element, 'src');
-		promoteLazyAttribute(element, 'srcset');
-		promoteLazyAttribute(element, 'poster');
-	}
-
-	for (const element of root.querySelectorAll(
-		'.rll-youtube-player[data-src], .rll-vimeo-player[data-src], .rll-video-player[data-src], [data-video-url], [data-embed-url], [data-src]',
-	)) {
-		const source =
-			element.getAttribute('data-src')?.trim() ??
-			element.getAttribute('data-video-url')?.trim() ??
-			element.getAttribute('data-embed-url')?.trim();
-		if (!source) continue;
-
-		element.replaceWith(
-			createEmbeddedIframe(
-				root,
-				source,
-				element.getAttribute('data-alt') ?? element.getAttribute('title') ?? 'Embedded video',
-			),
-		);
-	}
-
-	for (const element of root.querySelectorAll(
-		'div[class*="videopress"], figure[class*="videopress"], div[data-block-name="core/video"], div[class*="video_widget"], div[id$="-iframe"]',
-	)) {
-		const candidate =
-			element.getAttribute('data-src')?.trim() ??
-			element.getAttribute('data-url')?.trim() ??
-			element.getAttribute('data-video-url')?.trim() ??
-			element.querySelector('iframe')?.getAttribute('src')?.trim() ??
-			element.querySelector('video source')?.getAttribute('src')?.trim() ??
-			element.querySelector('video')?.getAttribute('src')?.trim() ??
-			extractEmbedUrlFromInlineScript(element.innerHTML);
-		if (!candidate) continue;
-
-		const embedded = toEmbedUrl(candidate);
-		if (embedded) {
-			element.replaceWith(
-				createEmbeddedIframe(
-					root,
-					embedded.embedUrl,
-					element.getAttribute('title') ?? 'Embedded video',
-				),
-			);
-		}
-	}
-
-	for (const link of root.querySelectorAll('a[href]')) {
-		const href = link.getAttribute('href')?.trim();
-		if (!href) continue;
-
-		const parent = link.parentElement;
-		const embedded = toEmbedUrl(href);
-		if (
-			embedded &&
-			parent &&
-			parent.childElementCount <= 2 &&
-			(parent.textContent?.trim()?.length ?? 0) <= 140
-		) {
-			const iframe = root.ownerDocument.createElement('iframe');
-			iframe.setAttribute('src', embedded.embedUrl);
-			iframe.setAttribute('title', link.getAttribute('title') ?? 'Embedded video');
-			iframe.setAttribute('frameborder', '0');
-			iframe.setAttribute('allowfullscreen', 'allowfullscreen');
-			applyEmbedPresentationAttributes(iframe, embedded.embedUrl);
-			parent.replaceWith(iframe);
-			continue;
-		}
-
-		const twitterMatch = href.match(TWITTER_STATUS_URL_REGEX);
-		if (twitterMatch && parent && parent.childElementCount <= 2) {
-			const blockquote = root.ownerDocument.createElement('blockquote');
-			blockquote.setAttribute('class', 'twitter-tweet');
-			const anchor = root.ownerDocument.createElement('a');
-			anchor.setAttribute('href', href);
-			anchor.textContent = href;
-			blockquote.appendChild(anchor);
-			parent.replaceWith(blockquote);
-		}
-	}
-}
-
 export function extractArticleContentFromPage(pageHtml: unknown): string | null {
-	const normalizedHtml = normalizeHtmlInput(pageHtml);
-	if (!normalizedHtml.trim()) return null;
-	// Use the lazily created shared parsing document so hot feed sync never allocates JSDOM.
-	const template = getJsdomDocument().createElement('template');
-	template.innerHTML = normalizedHtml;
-	try {
-		const content = template.content.querySelector(
-			'article .entry-content, article .post-content, .entry-content, .post-content',
-		);
-
-		if (!content) return null;
-
-		const clone = content.cloneNode(true) as Element;
-		normalizeLazyMedia(clone);
-		removeVideoLoaderPlaceholders(clone);
-		for (const iframe of clone.querySelectorAll('iframe')) {
-			const src = iframe.getAttribute('src')?.trim() ?? '';
-			if (!toEmbedUrl(src)) {
-				iframe.remove();
-			}
-		}
-		clone.querySelectorAll(ARTICLE_CHROME_SELECTORS).forEach((element) => {
-			element.remove();
-		});
-
-		for (const element of clone.querySelectorAll('p, div, section, article')) {
-			if (element.childElementCount > 0) continue;
-			if (element.textContent?.trim()) continue;
-			element.remove();
-		}
-
-		const html = clone.innerHTML.trim();
-		return html || null;
-	} finally {
-		template.replaceChildren();
-	}
+	return extractArticleContentFromPageHtml(normalizeHtmlInput(pageHtml));
 }
 
 export function extractMediaFromHtml(html: unknown) {
