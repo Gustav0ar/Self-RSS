@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
 	--color-background: #f5f7fb;
@@ -45,11 +46,11 @@
 	--color-accent-foreground: #f3f4f6;
 	--color-destructive: #ef4444;
 	--color-destructive-foreground: #f8fafc;
-	--color-card: rgba(0, 0, 0, 0.94);
+	--color-card: #000000;
 	--color-card-foreground: #f3f4f6;
-	--color-popover: rgba(0, 0, 0, 0.98);
+	--color-popover: #000000;
 	--color-popover-foreground: #f3f4f6;
-	--color-sidebar: rgba(0, 0, 0, 0.94);
+	--color-sidebar: #000000;
 	--color-sidebar-foreground: #9ca3af;
 	--color-sidebar-active: #c4b5fd;
 	--color-foreground-soft: #cbd5e1;
@@ -195,7 +196,7 @@ a:focus-visible {
 }
 
 .dark .surface-card {
-	background: #050505;
+	background: #000000;
 	box-shadow:
 		0 6px 18px rgba(0, 0, 0, 0.36),
 		inset 0 1px 0 rgba(255, 255, 255, 0.04);
@@ -311,6 +312,10 @@ a:focus-visible {
 .surface-muted {
 	background: color-mix(in srgb, var(--color-muted) 82%, transparent);
 	border: 1px solid color-mix(in srgb, var(--color-border) 78%, transparent);
+}
+
+.dark .surface-muted {
+	background: #000000;
 }
 
 .input-surface {
