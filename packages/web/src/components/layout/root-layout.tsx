@@ -1,7 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { usePreferences } from '@/hooks/queries';
-import { useReadStateSync } from '@/hooks/use-read-state-sync';
 import { isTopmostDialog } from '@/lib/dialog-stack';
 import { canUseAppShortcut } from '@/lib/keyboard-shortcuts';
 import {
@@ -25,6 +24,9 @@ const LazyLoginPage = lazy(() =>
 );
 const LazyKeyboardHelp = lazy(() =>
 	import('@/components/help/keyboard-help').then((module) => ({ default: module.KeyboardHelp })),
+);
+const LazyReadStateSyncBridge = lazy(() =>
+	import('./read-state-sync-bridge').then((module) => ({ default: module.ReadStateSyncBridge })),
 );
 
 const KeyboardHelpTrigger = memo(function KeyboardHelpTrigger() {
@@ -62,7 +64,6 @@ export function RootLayout() {
 	const searchQuery = routeSearch.q ?? '';
 	const searchScope = routeSearch.searchScope ?? 'all';
 	const savedOnly = routeSearch.savedOnly ?? false;
-	useReadStateSync(isAuthenticated);
 
 	const navStateRef = useRef({
 		router,
@@ -250,6 +251,9 @@ export function RootLayout() {
 			) : null}
 
 			<KeyboardHelpTrigger />
+			<Suspense fallback={null}>
+				<LazyReadStateSyncBridge enabled={isAuthenticated} />
+			</Suspense>
 		</div>
 	);
 }

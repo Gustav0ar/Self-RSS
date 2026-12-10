@@ -1,10 +1,5 @@
 import type { CategoryWithCounts, FeedWithCounts } from '@self-feed/shared';
 import { lazy, Suspense, useEffect } from 'react';
-import { ConfirmDialog } from '@/components/management/confirm-dialog';
-import {
-	getCategoryDeleteDescription,
-	shouldWarnOnCategoryDelete,
-} from '@/components/management/management-utils';
 
 const LazyFeedDialog = lazy(() =>
 	import('@/components/management/feed-dialog').then((module) => ({
@@ -19,6 +14,11 @@ const LazyCategoryDialog = lazy(() =>
 const LazyOpmlImportDialog = lazy(() =>
 	import('@/components/management/opml-import-dialog').then((module) => ({
 		default: module.OpmlImportDialog,
+	})),
+);
+const LazySidebarDeleteDialog = lazy(() =>
+	import('./sidebar-delete-dialog').then((module) => ({
+		default: module.SidebarDeleteDialog,
 	})),
 );
 
@@ -125,26 +125,11 @@ export function SidebarDialogs({
 			{dialogState.kind === 'import-opml' ? <LazyOpmlImportDialog onClose={onClose} /> : null}
 
 			{dialogState.kind === 'delete-feed' || dialogState.kind === 'delete-category' ? (
-				<ConfirmDialog
-					title={dialogState.kind === 'delete-feed' ? 'Delete feed' : 'Delete category'}
-					description={
-						dialogState.kind === 'delete-feed'
-							? `Delete the feed "${dialogState.feed.title}"? This cannot be undone.`
-							: getCategoryDeleteDescription(
-									dialogState.category.name,
-									dialogState.category.feedCount,
-								)
-					}
-					confirmLabel={
-						dialogState.kind === 'delete-category' &&
-						shouldWarnOnCategoryDelete(dialogState.category.feedCount)
-							? 'Try delete'
-							: 'Delete'
-					}
-					confirmTone="danger"
-					isPending={deletePending}
-					error={deleteError}
-					onConfirm={onConfirmDelete}
+				<LazySidebarDeleteDialog
+					target={dialogState}
+					deleteError={deleteError}
+					deletePending={deletePending}
+					onConfirmDelete={onConfirmDelete}
 					onClose={onClose}
 				/>
 			) : null}

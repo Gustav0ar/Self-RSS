@@ -172,38 +172,50 @@ self.addEventListener('fetch', (event) => {
 	if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
 
 	if (request.mode === 'navigate') {
-		event.respondWith(
-			(async () => {
-				const controller = new AbortController();
-				let timeout;
-				const timeoutResponse = new Promise((resolve) => {
-					timeout = setTimeout(() => {
-						controller.abort();
-						resolve(undefined);
-					}, 5000);
-				});
-				try {
-					const preloaded = await Promise.race([
-						Promise.resolve(event.preloadResponse).catch(() => undefined),
-						timeoutResponse,
-					]);
-					const response = preloaded ?? await fetch(request, { signal: controller.signal });
-					if (!response.ok && response.status >= 500) {
-						return (await caches.match('/index.html')) ?? response;
-					}
-					if (response.ok) {
+		const revalidateNavigation = async () => {
+			const controller = new AbortController();
+			let timeout;
+			const timeoutResponse = new Promise((resolve) => {
+				timeout = setTimeout(() => {
+					controller.abort();
+					resolve(undefined);
+				}, 5000);
+			});
+			try {
+				const preloaded = await Promise.race([
+					Promise.resolve(event.preloadResponse).catch(() => undefined),
+					timeoutResponse,
+				]);
+				const response = preloaded ?? await fetch(request, { signal: controller.signal });
+				if (!response.ok && response.status >= 500) {
+					return (await caches.match('/index.html')) ?? response;
+				}
+				if (response.ok) {
+					const contentType = response.headers.get('content-type') ?? '';
+					if (!contentType || contentType.includes('text/html')) {
 						try {
 							await (await caches.open(CACHE_NAME)).put('/index.html', response.clone());
 						} catch {
 							// The network response remains usable when storage quota is exhausted.
 						}
 					}
-					return response;
-				} catch {
-					return (await caches.match('/index.html')) ?? Response.error();
-				} finally {
-					clearTimeout(timeout);
 				}
+				return response;
+			} catch {
+				return (await caches.match('/index.html')) ?? Response.error();
+			} finally {
+				clearTimeout(timeout);
+			}
+		};
+
+		event.respondWith(
+			(async () => {
+				const cachedShell = await caches.match('/index.html');
+				if (cachedShell) {
+					event.waitUntil(revalidateNavigation().catch(() => undefined));
+					return cachedShell;
+				}
+				return revalidateNavigation();
 			})(),
 		);
 		return;

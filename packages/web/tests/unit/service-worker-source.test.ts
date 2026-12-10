@@ -17,6 +17,7 @@ describe('production service worker source', () => {
 		expect(source).toContain('controller.abort()');
 		expect(source).toContain('clearTimeout(timeout)');
 		expect(source).toContain("caches.match('/index.html')");
+		expect(source).toContain('event.waitUntil(revalidateNavigation()');
 		expect(source).not.toContain('skipWaiting');
 	});
 
