@@ -7,6 +7,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -101,7 +103,13 @@ class AndroidNetworkMonitor(
             .build()
         cm.registerNetworkCallback(request, callback)
 
-        lifecycleOwner.lifecycle.addObserver(this)
+        val registerObserver = Runnable { lifecycleOwner.lifecycle.addObserver(this) }
+        val mainLooper = Looper.getMainLooper()
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            registerObserver.run()
+        } else {
+            Handler(mainLooper).post(registerObserver)
+        }
     }
 
     override fun onStop(owner: LifecycleOwner) {

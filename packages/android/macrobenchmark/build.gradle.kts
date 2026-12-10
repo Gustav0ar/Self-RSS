@@ -37,11 +37,18 @@ android {
             // reproducible Baseline Profile generation in CI.
             systemImageSource = "aosp"
         }
+        create("pixel6Api37Atd") {
+            device = "Pixel 6"
+            apiLevel = 37
+            systemImageSource = "google-atd"
+        }
     }
 }
 
+val baselineProfileDevice = providers.gradleProperty("baselineProfileDevice").orNull ?: "pixel6Api31"
+
 baselineProfile {
-    managedDevices += "pixel6Api31"
+    managedDevices += baselineProfileDevice
     useConnectedDevices = false
 }
 

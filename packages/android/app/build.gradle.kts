@@ -317,8 +317,9 @@ fun androidVersionMetadataJson(): String =
 tasks.register("printAndroidVersionMetadata") {
     group = "help"
     description = "Prints resolved Android version metadata as a machine-readable JSON line."
+    val metadataLine = "SELF_FEED_ANDROID_VERSION_METADATA=${androidVersionMetadataJson()}"
     doLast {
-        println("SELF_FEED_ANDROID_VERSION_METADATA=${androidVersionMetadataJson()}")
+        println(metadataLine)
     }
 }
 
@@ -327,21 +328,22 @@ tasks.register("verifyAndroidReleaseVersion") {
     description = "Assembles release and verifies its output metadata against explicit version inputs."
     dependsOn("assembleRelease")
 
+    val hasExplicitVersionInputs =
+        configuredAndroidVersionCode.value != null && configuredAndroidVersionName.value != null
+    val missingInputMessage =
+        "verifyAndroidReleaseVersion requires $ANDROID_VERSION_CODE_INPUT and $ANDROID_VERSION_NAME_INPUT."
+    val expectedVersionCode = androidVersionCode
+    val expectedVersionName = androidVersionName
+    val escapedVersionName = Regex.escape(jsonEscape(androidVersionName))
+    val metadataFileProvider = layout.buildDirectory.file("outputs/apk/release/output-metadata.json")
+    val verifiedLine = "SELF_FEED_ANDROID_RELEASE_VERSION_VERIFIED=${androidVersionMetadataJson()}"
+
     doLast {
-        if (
-            configuredAndroidVersionCode.value == null ||
-            configuredAndroidVersionName.value == null
-        ) {
-            throw GradleException(
-                "verifyAndroidReleaseVersion requires $ANDROID_VERSION_CODE_INPUT and " +
-                    "$ANDROID_VERSION_NAME_INPUT.",
-            )
+        if (!hasExplicitVersionInputs) {
+            throw GradleException(missingInputMessage)
         }
 
-        val outputMetadataFile = layout.buildDirectory
-            .file("outputs/apk/release/output-metadata.json")
-            .get()
-            .asFile
+        val outputMetadataFile = metadataFileProvider.get().asFile
         if (!outputMetadataFile.isFile) {
             throw GradleException(
                 "Release output metadata was not found at ${outputMetadataFile.path}.",
@@ -350,9 +352,8 @@ tasks.register("verifyAndroidReleaseVersion") {
 
         val outputMetadata = outputMetadataFile.readText()
         val versionCodeMatches = Regex(
-            "\"versionCode\"\\s*:\\s*$androidVersionCode(?:\\s*[,}])",
+            "\"versionCode\"\\s*:\\s*$expectedVersionCode(?:\\s*[,}])",
         ).containsMatchIn(outputMetadata)
-        val escapedVersionName = Regex.escape(jsonEscape(androidVersionName))
         val versionNameMatches = Regex(
             "\"versionName\"\\s*:\\s*\"$escapedVersionName\"",
         ).containsMatchIn(outputMetadata)
@@ -360,11 +361,11 @@ tasks.register("verifyAndroidReleaseVersion") {
         if (!versionCodeMatches || !versionNameMatches) {
             throw GradleException(
                 "Built release version does not match supplied values: expected " +
-                    "versionCode=$androidVersionCode and versionName=$androidVersionName.",
+                    "versionCode=$expectedVersionCode and versionName=$expectedVersionName.",
             )
         }
 
-        println("SELF_FEED_ANDROID_RELEASE_VERSION_VERIFIED=${androidVersionMetadataJson()}")
+        println(verifiedLine)
     }
 }
 

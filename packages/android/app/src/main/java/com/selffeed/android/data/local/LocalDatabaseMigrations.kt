@@ -3,7 +3,7 @@ package com.selffeed.android.data.local
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-const val LOCAL_DATABASE_VERSION = 12
+const val LOCAL_DATABASE_VERSION = 13
 
 val MIGRATION_1_2 = object : Migration(1, 2) {
     override fun migrate(db: SupportSQLiteDatabase) {
@@ -212,6 +212,24 @@ val MIGRATION_11_12 = object : Migration(11, 12) {
     }
 }
 
+/** Adds composite article indexes for saved views, unread-by-feed lookups, and sorted scans. */
+val MIGRATION_12_13 = object : Migration(12, 13) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_articles_isSaved_isRead_displayedAt_publishedAt_id` " +
+                "ON `articles` (`isSaved` DESC, `isRead` ASC, `displayedAt` DESC, `publishedAt` DESC, `id` DESC)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_articles_feedId_isRead` " +
+                "ON `articles` (`feedId`, `isRead`)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_articles_displayedAt_publishedAt_id` " +
+                "ON `articles` (`displayedAt` DESC, `publishedAt` DESC, `id` DESC)",
+        )
+    }
+}
+
 private fun SupportSQLiteDatabase.createOwnershipTables() {
     execSQL("""
         CREATE TABLE IF NOT EXISTS current_local_owner (
@@ -271,4 +289,5 @@ val LOCAL_DATABASE_MIGRATIONS: Array<Migration> =
         MIGRATION_9_10,
         MIGRATION_10_11,
         MIGRATION_11_12,
+        MIGRATION_12_13,
     )

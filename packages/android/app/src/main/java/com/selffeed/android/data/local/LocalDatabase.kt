@@ -116,7 +116,26 @@ data class FeedEntity(
 
 @Entity(
     tableName = LocalTables.ARTICLES,
-    indices = [Index("feedId"), Index("displayedAt"), Index("publishedAt")],
+    indices = [
+        Index("feedId"),
+        Index("displayedAt"),
+        Index("publishedAt"),
+        Index(
+            value = ["isSaved", "isRead", "displayedAt", "publishedAt", "id"],
+            orders = [
+                Index.Order.DESC,
+                Index.Order.ASC,
+                Index.Order.DESC,
+                Index.Order.DESC,
+                Index.Order.DESC,
+            ],
+        ),
+        Index(value = ["feedId", "isRead"]),
+        Index(
+            value = ["displayedAt", "publishedAt", "id"],
+            orders = [Index.Order.DESC, Index.Order.DESC, Index.Order.DESC],
+        ),
+    ],
 )
 data class ArticleEntity(
     @PrimaryKey val id: String,

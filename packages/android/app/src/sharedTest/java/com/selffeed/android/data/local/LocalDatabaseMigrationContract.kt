@@ -367,6 +367,62 @@ abstract class LocalDatabaseMigrationContract {
     }
 
     @Test
+    fun version12MigratesWithArticleCompositeIndexesAndPreservesData() {
+        val name = "article-composite-indexes-v12"
+        helper.createDatabase(name, 12).use { database ->
+            database.execSQL("INSERT INTO current_local_owner VALUES ('current', 'owner-12', 'https://example.invalid/api/v1/', 'user-12')")
+            database.execSQL("""
+                INSERT INTO articles(
+                    id, feedId, feedTitle, title, excerpt, publishedAt, displayedAt,
+                    isRead, isSaved, contentStatus, contentVersion
+                ) VALUES
+                    ('a-saved', 'feed-1', 'Feed', 'Saved story', 'Excerpt', '2026-07-01T10:00:00Z', '2026-07-01T10:00:00Z', 0, 1, 'full_ready', 2),
+                    ('a-unread', 'feed-1', 'Feed', 'Unread story', 'Excerpt', '2026-07-01T09:00:00Z', '2026-07-01T09:00:00Z', 0, 0, 'feed_ready', 1)
+            """.trimIndent())
+            database.execSQL(
+                "INSERT INTO article_details(id, feedId, payloadJson, writtenAt) VALUES ('a-saved', 'feed-1', '{preserved v12 detail', 100)",
+            )
+            database.execSQL(
+                "INSERT INTO pending_saved_state_mutations(articleId, saved, mutationId, baseRevision, previousState, updatedAt) VALUES ('a-saved', 1, 'm-saved-12', 3, 0, 101)",
+            )
+        }
+        helper.runMigrationsAndValidate(name, LOCAL_DATABASE_VERSION, true, *LOCAL_DATABASE_MIGRATIONS).use { database ->
+            for (indexName in listOf(
+                "index_articles_isSaved_isRead_displayedAt_publishedAt_id",
+                "index_articles_feedId_isRead",
+                "index_articles_displayedAt_publishedAt_id",
+            )) {
+                database.query(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    arrayOf(indexName),
+                ).use { cursor ->
+                    assertTrue("Expected index $indexName after v12 -> v13 migration", cursor.moveToFirst())
+                }
+            }
+            database.query("EXPLAIN QUERY PLAN SELECT id FROM articles WHERE isSaved = 1").use { cursor ->
+                val plan = buildList { while (cursor.moveToNext()) add(cursor.getString(3)) }.joinToString(" | ")
+                assertTrue(
+                    "Expected saved query to use composite index, got: $plan",
+                    plan.contains("index_articles_isSaved_isRead_displayedAt_publishedAt_id"),
+                )
+            }
+            database.query("SELECT id FROM articles WHERE isSaved = 1").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("a-saved", cursor.getString(0))
+                assertTrue(!cursor.moveToNext())
+            }
+            database.query("SELECT payloadJson FROM article_details WHERE id = 'a-saved'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("{preserved v12 detail", cursor.getString(0))
+            }
+            database.query("SELECT mutationId FROM pending_saved_state_mutations WHERE articleId = 'a-saved'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("m-saved-12", cursor.getString(0))
+            }
+        }
+    }
+
+    @Test
     fun everySupportedUpgradePreservesExistingRowsAndCachedBytes() {
         for (version in 1 until LOCAL_DATABASE_VERSION) {
             val name = "populated-migration-$version"
