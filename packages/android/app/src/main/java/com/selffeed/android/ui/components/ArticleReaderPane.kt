@@ -643,6 +643,7 @@ private fun ArticleDetailView(
                 ReaderHtmlContent(
                     onParagraphs = if (controls != null) { offsets -> anchors.tops = offsets } else null,
                     documentId = article.id,
+                    articleTitle = article.title,
                     html = richHtml,
                     backgroundColor = backgroundColor,
                     textColor = textColor,
@@ -689,6 +690,7 @@ private fun ArticleDetailView(
                 // images and video are removed before the text is rendered.
                 ReaderTextContent(
                     documentId = article.id,
+                    articleTitle = article.title,
                     html = retainedContent.html,
                     text = retainedContent.text,
                     fallback = article.excerpt,
@@ -869,13 +871,14 @@ internal fun ReaderHtmlContent(
     onReady: () -> Unit = {},
     onRendererFailure: () -> Unit = {},
     preparer: ReaderContentPreparer = LocalReaderContentPreparer.current,
+    articleTitle: String = "",
 ) {
     var webViewHeightDp by remember(documentId) { mutableIntStateOf(600) }
 
-    val input = remember(html, backgroundColor, textColor, surfaceColor, mutedTextColor, linkColor, appearance, textScale, documentBaseUrl) {
+    val input = remember(html, articleTitle, backgroundColor, textColor, surfaceColor, mutedTextColor, linkColor, appearance, textScale, documentBaseUrl) {
         ReaderHtmlInput(
             html, readerHtmlColors(backgroundColor, textColor, surfaceColor, mutedTextColor, linkColor),
-            appearance, textScale, documentBaseUrl, backgroundColor.toArgb(),
+            appearance, textScale, documentBaseUrl, backgroundColor.toArgb(), articleTitle,
         )
     }
     val prepared by key(documentId) {
@@ -896,6 +899,7 @@ internal fun ReaderHtmlContent(
     if (failures > 1) {
         ReaderTextContent(
             documentId = documentId,
+            articleTitle = articleTitle,
             html = html,
             text = null,
             fallback = null,

@@ -97,11 +97,12 @@ internal fun ReaderTextContent(
     appearance: ReaderAppearance = ReaderAppearance(),
     documentBaseUrl: String? = null,
     preparer: ReaderContentPreparer = LocalReaderContentPreparer.current,
+    articleTitle: String = "",
     onReady: () -> Unit = {},
 ) {
     val prepared by key(documentId) {
-        produceState<List<ReaderTextBlock>?>(null, html, text, fallback, documentBaseUrl, preparer) {
-            value = preparer.text(html, text, fallback, documentBaseUrl)
+        produceState<List<ReaderTextBlock>?>(null, html, text, fallback, documentBaseUrl, articleTitle, preparer) {
+            value = preparer.text(html, text, fallback, documentBaseUrl, articleTitle)
         }
     }
     val blocks = prepared
@@ -889,6 +890,27 @@ private fun escapeHtmlAttribute(value: String): String =
         .replace("\"", "&quot;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
+
+private val leadingWrapper = Regex(
+    """(?is)[\s\u00a0]+|&nbsp;|<!--.*?-->|</?(?:article|main|section|header|div|p|span|a)(?:\s[^<>]*)?>""",
+)
+private val leadingHeading = Regex("""(?is)<(h[1-6])(?:\s[^<>]*)?>(.*?)</\1\s*>""")
+private val titleFormatting = Regex("""(?i)</?(?:a|span|em|strong|b|i|u|code|small|mark|sup|sub)(?:\s[^<>]*)?>""")
+
+/** Only a leading text heading can duplicate the native title. Leave media and later sections intact. */
+internal fun String.withoutLeadingReaderTitle(title: String): String {
+    if (title.isBlank()) return this
+    var start = 0
+    while (true) {
+        val wrapper = leadingWrapper.matchAt(this, start) ?: break
+        start = wrapper.range.last + 1
+    }
+    val heading = leadingHeading.matchAt(this, start) ?: return this
+    val text = titleFormatting.replace(heading.groupValues[2], "")
+    if ('<' in text) return this
+    val visible = decodeEntitiesInText(text).normalizeReaderText()
+    return if (visible.equals(title.normalizeReaderText(), ignoreCase = true)) removeRange(heading.range) else this
+}
 
 private fun parsePlainTextBlocks(source: String): List<ReaderTextBlock> {
     val blocks = mutableListOf<ReaderTextBlock>()

@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.selffeed.android.ui.components.LocalReaderContentPreparer
@@ -52,6 +53,44 @@ import java.util.concurrent.TimeUnit
 
 class AndroidMainThreadUiTest {
     @get:Rule val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test fun publisherHeadingAppearsOnceInRichAndTextReaders() {
+        val title = "This Week in Plasma: Tiling Animations and a Better Time Zone Chooser Map"
+        val article = ArticleDetail(
+            id = "plasma", feedId = "kde", guid = "plasma", title = title,
+            feedTitle = "KDE Blogs", hash = "body", isRead = true,
+            contentHtml = """
+                <div class="jumbotron"><div class="content-width">
+                    <h1 class="page-header">$title</h1>
+                    <p>Saturday, 12 December 2026 | <a href="/author">Nate Graham and John Veness</a></p>
+                </div></div>
+                <p>Welcome to a new issue.</p><h2>Notable new features</h2>
+            """.trimIndent(),
+        )
+        var rich by mutableStateOf(true)
+        val ready = CountDownLatch(1)
+        composeRule.setContent {
+            SelfFeedTheme {
+                ArticleReaderPane(
+                    articles = emptyList(), selectedArticle = article, preferHtml = rich,
+                    onOpenOriginal = {}, onBackToList = {}, onArticleSelected = {},
+                    onArticleBodyReady = { ready.countDown() },
+                )
+            }
+        }
+        composeRule.waitUntil(15_000) { ready.count == 0L }
+        composeRule.onNodeWithText(title).assertIsDisplayed()
+        val web = readers().single()
+        assertEquals("0", javascript(web, "document.querySelectorAll('#content-container h1').length"))
+        assertEquals("true", javascript(web, "document.querySelector('h2').textContent === 'Notable new features'"))
+        assertEquals("true", javascript(web, "document.querySelector('a').textContent.includes('Nate Graham')"))
+
+        composeRule.runOnIdle { rich = false }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("Notable new features").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, composeRule.onAllNodesWithText(title).fetchSemanticsNodes().size)
+    }
 
     @Test @SdkSuppress(minSdkVersion = 28)
     fun cachedReaderNavigationAndClosingHaveNoMainDiskOrNetworkViolations() {
