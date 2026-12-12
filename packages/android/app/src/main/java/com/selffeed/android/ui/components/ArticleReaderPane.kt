@@ -25,6 +25,7 @@ import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -549,7 +550,7 @@ private fun ArticleDetailView(
                 .fillMaxSize()
                 .verticalScroll(scrollState, flingBehavior = readerFlingBehavior)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
@@ -597,31 +598,35 @@ private fun ArticleDetailView(
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
-        OfflineTextStatus(article.id, observeOfflineText)
-
-        ReaderModePicker(article.feedId)
-        if (controls != null && isActive && mode == "full" && bodyLaidOut) {
-            ResumePosition(article.id, scrollState, anchors, controls)
-        } else if (controls != null && isActive && mode != "full") {
-            LaunchedEffect(article.id) {
-                delay(350)
-                controls.loadPosition(article.id)
-                if (controls.resumeTarget?.id == article.id) controls.resumeTarget = null
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            OfflineTextStatus(article.id, observeOfflineText)
+            ReaderModePicker(article.feedId)
+            if (controls != null && isActive && mode == "full" && bodyLaidOut) {
+                ResumePosition(article.id, scrollState, anchors, controls)
+            } else if (controls != null && isActive && mode != "full") {
+                LaunchedEffect(article.id) {
+                    delay(350)
+                    controls.loadPosition(article.id)
+                    if (controls.resumeTarget?.id == article.id) controls.resumeTarget = null
+                }
             }
-        }
 
-        if (mode == "full" && retainedContent.html != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = preferHtml,
-                    onClick = { onPreferHtmlChanged(true) },
-                    label = { Text(stringResource(R.string.reader_rich_mode)) },
-                )
-                FilterChip(
-                    selected = !preferHtml,
-                    onClick = { onPreferHtmlChanged(false) },
-                    label = { Text(stringResource(R.string.reader_text_mode)) },
-                )
+            if (mode == "full" && retainedContent.html != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = preferHtml,
+                        onClick = { onPreferHtmlChanged(true) },
+                        label = { Text(stringResource(R.string.reader_rich_mode)) },
+                    )
+                    FilterChip(
+                        selected = !preferHtml,
+                        onClick = { onPreferHtmlChanged(false) },
+                        label = { Text(stringResource(R.string.reader_text_mode)) },
+                    )
+                }
             }
         }
 
