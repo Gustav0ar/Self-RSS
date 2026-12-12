@@ -55,8 +55,8 @@ describe('RateLimiter', () => {
 		expect(result).toEqual({ allowed: true, remaining: 4 });
 		expect(redis.eval).toHaveBeenCalledWith(expect.any(String), 1, 'rl:auth', '60000');
 		const script = redis.eval.mock.calls[0]?.[0];
-		expect(script).toContain('redis.call("INCR", KEYS[1])');
-		expect(script).toContain('if current == 1 then');
+		expect(script).toContain('redis.call("INCRBY", KEYS[1], cost)');
+		expect(script).toContain('if current == cost then');
 		expect(script).toContain('redis.call("PEXPIRE", KEYS[1], ARGV[1])');
 	});
 

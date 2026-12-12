@@ -124,6 +124,7 @@ async function run() {
 		timestamp: new Date().toISOString(),
 		environment: {
 			bun: Bun.version,
+			workload: 'reader-v3',
 		},
 		metrics: allMetrics,
 	};

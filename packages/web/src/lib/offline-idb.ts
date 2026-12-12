@@ -1,4 +1,5 @@
 import { parseLegacyQueryCache } from './legacy-query-cache';
+import { bodyKey, indexRange, migrateBodies } from './offline-bodies';
 import { notifyOfflineChange } from './offline-changes';
 import { isUser } from './offline-identity';
 import {
@@ -10,7 +11,7 @@ import {
 
 export const OFFLINE_DATABASE_NAME = 'self-feed-offline';
 export const OFFLINE_STORE_NAME = 'state';
-export const OFFLINE_DATABASE_VERSION = 3;
+export const OFFLINE_DATABASE_VERSION = 5;
 export const OFFLINE_SCHEMA_VERSION = 2;
 const SIGNED_OUT_HINT_STORAGE_KEY = 'self-feed-signed-out-hint';
 
@@ -68,6 +69,14 @@ export function offlineOutboxKey(userId: string) {
 	return `${offlineNamespace()}:outbox:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
 }
 
+export function offlineOpensKey(userId: string) {
+	return `${offlineNamespace()}:pending-opens:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
+}
+
+export function offlinePositionsKey(userId: string) {
+	return `${offlineNamespace()}:positions:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
+}
+
 export function offlineRevisionsKey(userId: string) {
 	return `${offlineNamespace()}:article-revisions:${userId}:v${OFFLINE_SCHEMA_VERSION}`;
 }
@@ -106,8 +115,33 @@ export function openOfflineDatabase(): Promise<IDBDatabase | null> {
 			if (!request.result.objectStoreNames.contains(OFFLINE_STORE_NAME)) {
 				request.result.createObjectStore(OFFLINE_STORE_NAME);
 			}
-			if (event.oldVersion > 0 && event.oldVersion < 3 && request.transaction) {
-				migrateLegacyQueryCache(request.transaction.objectStore(OFFLINE_STORE_NAME));
+			if (event.oldVersion > 0 && event.oldVersion < 5 && request.transaction) {
+				const store = request.transaction.objectStore(OFFLINE_STORE_NAME);
+				const prefix = `${offlineNamespace()}:query-cache:`;
+				// v3 stores inline bodies, v4 has detached bodies but embeds their summaries.
+				// Enumerate keys only, so upgrading v4 never reads the body payloads.
+				const keys = store.getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+				keys.onsuccess = () => {
+					for (const key of keys.result) {
+						if (typeof key !== 'string' || !key.endsWith(`:v${OFFLINE_SCHEMA_VERSION}`)) continue;
+						const request = store.get(key);
+						request.onsuccess = () => {
+							const cache: PersistedQueryCache = request.result;
+							if (
+								cache?.ownerId &&
+								key === offlineCacheKey(cache.ownerId) &&
+								isPersistedQueryCache(
+									cache,
+									cache.ownerId,
+									offlineNamespace(),
+									OFFLINE_SCHEMA_VERSION,
+								)
+							)
+								migrateBodies(store, key, cache);
+						};
+					}
+					if (event.oldVersion < 3) migrateLegacyQueryCache(store);
+				};
 			}
 		};
 		request.onsuccess = () => {
@@ -145,9 +179,7 @@ function migrateLegacyQueryCache(store: IDBObjectStore) {
 		legacyRequest.onsuccess = () => {
 			const legacy = parseLegacyQueryCache(legacyRequest.result, PERSISTED_QUERY_ROOTS);
 			if (!legacy) return;
-			const currentRequest = store.get(offlineCacheKey(user.id));
-			currentRequest.onsuccess = () => {
-				const value: unknown = currentRequest.result;
+			readStoredValue(store, offlineCacheKey(user.id), (value) => {
 				const origin = offlineNamespace();
 				if (value != null && !isPersistedQueryCache(value, user.id, origin, OFFLINE_SCHEMA_VERSION))
 					return;
@@ -158,18 +190,15 @@ function migrateLegacyQueryCache(store: IDBObjectStore) {
 				for (const query of current?.state.queries ?? []) {
 					queries.set(query.queryHash, query);
 				}
-				store.put(
-					{
-						schemaVersion: OFFLINE_SCHEMA_VERSION,
-						ownerId: user.id,
-						namespace: origin,
-						persistedAt: Math.max(legacy.persistedAt, current?.persistedAt ?? 0),
-						bounded: true,
-						state: boundedState({ mutations: [], queries: [...queries.values()] }),
-					} satisfies PersistedQueryCache,
-					offlineCacheKey(user.id),
-				);
-			};
+				migrateBodies(store, offlineCacheKey(user.id), {
+					schemaVersion: OFFLINE_SCHEMA_VERSION,
+					ownerId: user.id,
+					namespace: origin,
+					persistedAt: Math.max(legacy.persistedAt, current?.persistedAt ?? 0),
+					bounded: true,
+					state: boundedState({ mutations: [], queries: [...queries.values()] }),
+				});
+			});
 		};
 	};
 }
@@ -180,6 +209,35 @@ export function writeOfflineTransaction(database: IDBDatabase, durability: Write
 	} catch {
 		return database.transaction(OFFLINE_STORE_NAME, 'readwrite');
 	}
+}
+
+// Requests on one object store complete in order. Assemble the index in the same
+// transaction as the snapshot, including when a writer is merging another tab's changes.
+export function readStoredValue(
+	store: IDBObjectStore,
+	key: string,
+	ready: (value: unknown) => void,
+) {
+	const index =
+		key.includes(':query-cache:') && key.endsWith(`:v${OFFLINE_SCHEMA_VERSION}`)
+			? store.getAll(indexRange(key))
+			: null;
+	const request = store.get(key);
+	request.onsuccess = () => {
+		const value: unknown = request.result;
+		if (
+			index &&
+			value &&
+			typeof value === 'object' &&
+			'ownerId' in value &&
+			typeof value.ownerId === 'string' &&
+			key === offlineCacheKey(value.ownerId) &&
+			isPersistedQueryCache(value, value.ownerId, offlineNamespace(), OFFLINE_SCHEMA_VERSION)
+		) {
+			value.state.queries = value.state.queries.concat(index.result);
+		}
+		ready(value);
+	};
 }
 
 export async function readOfflineValue<T>(key: string): Promise<T | null> {
@@ -194,9 +252,10 @@ export async function readOfflineValue<T>(key: string): Promise<T | null> {
 			resolve(null);
 			return;
 		}
-		const request = transaction.objectStore(OFFLINE_STORE_NAME).get(key);
-		request.onsuccess = () => resolve((request.result as T | undefined) ?? null);
-		request.onerror = () => resolve(null);
+		readStoredValue(transaction.objectStore(OFFLINE_STORE_NAME), key, (value) =>
+			resolve((value as T | undefined) ?? null),
+		);
+		transaction.onabort = () => resolve(null);
 	});
 }
 
@@ -257,7 +316,7 @@ export async function readBootstrapRecords(
 		const store = transaction.objectStore(OFFLINE_STORE_NAME);
 		const reqSignedOut = store.get(signedOutKey);
 		const reqUser = store.get(userKey);
-		let reqCache: IDBRequest | null = null;
+		let cacheRaw: unknown = null;
 		let reqOutbox: IDBRequest | null = null;
 		let reqCount: IDBRequest<number> | null = null;
 		let userIdLoaded: string | null = null;
@@ -266,7 +325,9 @@ export async function readBootstrapRecords(
 			const userId = extractUserId(reqUser.result);
 			if (userId) {
 				userIdLoaded = userId;
-				reqCache = store.get(cacheKeyForUser(userId));
+				readStoredValue(store, cacheKeyForUser(userId), (value) => {
+					cacheRaw = value ?? null;
+				});
 				reqOutbox = store.get(outboxKeyForUser(userId));
 			} else {
 				reqCount = store.count();
@@ -277,7 +338,7 @@ export async function readBootstrapRecords(
 			resolve({
 				signedOutRaw: reqSignedOut.result ?? null,
 				userRaw: reqUser.result ?? null,
-				cacheRaw: reqCache ? (reqCache.result ?? null) : null,
+				cacheRaw,
 				outboxRaw: reqOutbox ? (reqOutbox.result ?? null) : null,
 				userIdLoaded,
 				storeEmpty: reqCount ? reqCount.result === 0 : false,
@@ -331,6 +392,7 @@ export async function updateOfflineValue<T>(
 	durability: WriteDurability = 'relaxed',
 	signal?: AbortSignal,
 	notify = true,
+	writeRelated?: (store: IDBObjectStore) => void,
 ): Promise<boolean> {
 	const database = await openOfflineDatabase();
 	if (!database) {
@@ -351,21 +413,21 @@ export async function updateOfflineValue<T>(
 			return;
 		}
 		const store = transaction.objectStore(OFFLINE_STORE_NAME);
-		const request = store.get(key);
-		request.onsuccess = () => {
+		readStoredValue(store, key, (stored) => {
 			if (signal?.aborted) {
 				transaction.abort();
 				return;
 			}
 			try {
-				const value = update((request.result as T | undefined) ?? null);
+				const value = update((stored as T | undefined) ?? null);
 				if (value === null) store.delete(key);
 				else store.put(value, key);
+				writeRelated?.(store);
 			} catch (error) {
 				transaction.abort();
 				reject(error);
 			}
-		};
+		});
 		transaction.oncomplete = () => {
 			if (notify) notifyOfflineChange(key.includes(':query-cache:'));
 			resolve(true);
@@ -382,6 +444,7 @@ export async function putOfflineValue<T>(
 	durability: WriteDurability = 'relaxed',
 	signal?: AbortSignal,
 	notify = true,
+	writeRelated?: (store: IDBObjectStore) => void,
 ): Promise<boolean> {
 	if (signal?.aborted) return false;
 	const database = await openOfflineDatabase();
@@ -407,6 +470,7 @@ export async function putOfflineValue<T>(
 		}
 		try {
 			transaction.objectStore(OFFLINE_STORE_NAME).put(value, key);
+			writeRelated?.(transaction.objectStore(OFFLINE_STORE_NAME));
 		} catch {
 			try {
 				transaction.abort();
@@ -526,7 +590,12 @@ export async function deleteOfflineValue(
 			resolve();
 			return;
 		}
-		transaction.objectStore(OFFLINE_STORE_NAME).delete(key);
+		const store = transaction.objectStore(OFFLINE_STORE_NAME);
+		store.delete(key);
+		if (key.includes(':query-cache:')) {
+			store.delete(IDBKeyRange.bound(bodyKey(key, ''), bodyKey(key, '\uffff')));
+			store.delete(indexRange(key));
+		}
 		transaction.oncomplete = () => {
 			notifyOfflineChange(key.includes(':query-cache:'));
 			resolve();

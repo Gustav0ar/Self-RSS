@@ -1,5 +1,6 @@
 import type { ApiListResponse, ArticleDetail, ArticleListItem } from '@self-feed/shared';
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import { noteSavedState } from '@/lib/offline-bodies';
 import { updateArticleQueries } from './article-cache-updates';
 import { type ArticleQueryParams, articleQueryKey } from './cache-query-helpers';
 
@@ -159,6 +160,12 @@ export function applyArticleSavedState(
 	saved: boolean,
 	fallback?: ArticleListItem | null,
 ) {
+	noteSavedState(qc, articleId, saved);
+	if (!saved) {
+		qc.setQueriesData<ArticleListItem[]>({ queryKey: ['offline-saved'] }, (items) =>
+			items?.filter((item) => item.id !== articleId),
+		);
+	}
 	const snapshot = saved ? (findCachedArticleListItem(qc, articleId) ?? fallback) : null;
 	qc.setQueryData<ArticleDetail>(articleQueryKey(articleId), (article) =>
 		article && article.isSaved !== saved ? { ...article, isSaved: saved } : article,

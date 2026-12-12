@@ -3,15 +3,20 @@ import type { User } from '@self-feed/shared';
 import { QueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearTokens, setTokens } from '../../src/lib/api';
+import { offlineRevisionsKey, putOfflineValue, readOfflineValue } from '../../src/lib/offline-idb';
+import { REVISION_HISTORY_LIMIT } from '../../src/lib/offline-outbox';
+import { flushPositions, loadPosition, savePosition } from '../../src/lib/offline-positions';
 import {
 	clearOfflineState,
 	flushOfflineArticleMutations,
 	getPendingArticleStateMutation,
 	hasPendingArticleStateMutation,
+	hasSavedText,
 	isSignedOutLocally,
 	loadOfflineUser,
 	persistQueryClient,
 	queueArticleStateMutation,
+	readingSession,
 	readOfflineSnapshot,
 	restoreOfflineArticle,
 	restoreQueryClient,
@@ -67,6 +72,64 @@ afterEach(async () => {
 	setOfflineSessionUser(null);
 	vi.restoreAllMocks();
 	await clearDatabase();
+});
+
+it('resumes the latest offline position and only syncs it for its owner, even with clock skew', async () => {
+	const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+	const fetchMock = vi
+		.spyOn(globalThis, 'fetch')
+		.mockResolvedValueOnce(
+			Response.json({ data: { position: { fraction: 0.7, device: 'web', recordedAt: 180 } } }),
+		);
+	setOfflineSessionUser('reader');
+	await savePosition(readingSession(), 'article', {
+		fraction: 0.2,
+		device: 'web',
+		recordedAt: 100,
+	});
+	const latest = { fraction: 0.7, device: 'web' as const, recordedAt: 200 };
+	await savePosition(readingSession(), 'article', latest);
+	expect(await loadPosition(readingSession(), 'article', new AbortController().signal)).toEqual(
+		latest,
+	);
+	setOfflineSessionUser('other');
+	online.mockReturnValue(true);
+	await flushPositions();
+	expect(fetchMock).not.toHaveBeenCalled();
+	setOfflineSessionUser('reader');
+	fetchMock.mockResolvedValueOnce(Response.json({ data: { position: null } }));
+	await flushPositions();
+	await flushPositions();
+	expect(fetchMock).toHaveBeenCalledTimes(2);
+	expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/articles/open');
+	expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+		method: 'PATCH',
+		body: JSON.stringify(latest),
+	});
+	online.mockReturnValue(false);
+	const slowClock = { ...latest, fraction: 0.9, recordedAt: 150 };
+	await savePosition(readingSession(), 'article', slowClock);
+	expect(await loadPosition(readingSession(), 'article', new AbortController().signal)).toEqual(
+		slowClock,
+	);
+});
+
+it('isolates rejected progress and preserves a 404 from a server without position routes', async () => {
+	setOfflineSessionUser('reader');
+	const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+	for (const id of ['old-server', 'invalid', 'good'])
+		await savePosition(readingSession(), id, { device: 'web', fraction: 0.5 });
+	const requests = vi
+		.spyOn(globalThis, 'fetch')
+		.mockResolvedValueOnce(Response.json({ error: { code: 'NOT_FOUND' } }, { status: 404 }))
+		.mockResolvedValueOnce(Response.json({ error: { code: 'BAD_REQUEST' } }, { status: 400 }))
+		.mockResolvedValue(Response.json({ data: { position: null } }));
+	online.mockReturnValue(true);
+	await flushPositions();
+	expect(requests).toHaveBeenCalledTimes(3);
+	await flushPositions();
+	expect(requests).toHaveBeenCalledTimes(4);
+	expect(String(requests.mock.calls[3]?.[0])).toContain('/old-server/position');
 });
 
 describe('offline article mutation outbox', () => {
@@ -193,18 +256,102 @@ describe('offline article mutation outbox', () => {
 
 	it('atomically keeps concurrent mutations when Web Locks are unavailable', async () => {
 		setOfflineSessionUser('user-1');
-		await Promise.all([
+		const [read, saved] = await Promise.all([
 			queueArticleStateMutation('read', 'article-1', true, 'manual'),
 			queueArticleStateMutation('saved', 'article-2', true),
 		]);
-		const fetchMock = vi
-			.spyOn(globalThis, 'fetch')
-			.mockResolvedValue(mutationResponse({ read: true, saved: true }));
+		const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+			Response.json({
+				data: [
+					{ mutationId: read.mutationId, result: { read: true, conflict: false, revision: 3 } },
+					{ mutationId: saved.mutationId, result: { saved: true, conflict: false, revision: 2 } },
+				],
+			}),
+		);
 
 		const results = await flushOfflineArticleMutations();
+		expect(results.map((r) => r.status)).toEqual(['applied', 'applied']);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock).toHaveBeenCalledWith(
+			'/api/v1/articles/states',
+			expect.objectContaining({ method: 'PATCH' }),
+		);
+		expect((await readOfflineSnapshot('user-1')).pendingCount).toBe(0);
+		expect((await queueArticleStateMutation('saved', 'article-2', false)).baseRevision).toBe(2);
+	});
 
-		expect(results).toHaveLength(2);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+	it('falls back once per flush on a server without batch support', async () => {
+		setOfflineSessionUser('user-1');
+		for (const id of ['first', 'second', 'third'])
+			await queueArticleStateMutation('read', id, true);
+		const fetchMock = vi
+			.spyOn(globalThis, 'fetch')
+			.mockResolvedValueOnce(Response.json({ error: { message: 'Not found' } }, { status: 404 }))
+			.mockResolvedValueOnce(Response.json({ data: { success: true } }))
+			.mockImplementation(async () => mutationResponse({ read: true }));
+		const receipts = await flushOfflineArticleMutations();
+		expect(receipts.map((item) => item.status)).toEqual(['applied', 'applied', 'applied']);
+		expect(fetchMock.mock.calls.map(([url]) => String(url).split('/articles/')[1])).toEqual([
+			'states',
+			'first/read',
+			'second/read',
+			'third/read',
+		]);
+	});
+
+	it('retains an incomplete batch and replays only conflicting changes after acknowledgement', async () => {
+		setOfflineSessionUser('reader');
+		const first = await queueArticleStateMutation('saved', 'older', true);
+		const second = await queueArticleStateMutation('read', 'newer', true);
+		const missing = { mutationId: first.mutationId, result: null };
+		const fetchMock = vi
+			.spyOn(globalThis, 'fetch')
+			.mockResolvedValueOnce(Response.json({ data: [missing] }))
+			.mockResolvedValueOnce(
+				Response.json({
+					data: [
+						missing,
+						{ mutationId: second.mutationId, result: { read: false, revision: 5, conflict: true } },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(mutationResponse({ read: true, revision: 6 }));
+		expect((await flushOfflineArticleMutations()).map((r) => r.status)).toEqual([
+			'queued',
+			'queued',
+		]);
+		expect((await readOfflineSnapshot('reader')).pendingCount).toBe(2);
+		expect((await flushOfflineArticleMutations()).map((r) => r.status)).toEqual([
+			'discarded',
+			'reconciled',
+			'applied',
+		]);
+		expect(fetchMock.mock.calls[1]?.[1]?.body).toEqual(fetchMock.mock.calls[0]?.[1]?.body);
+		const retry = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body));
+		expect(retry.baseRevision).toBe(5);
+		expect(retry.mutationId).not.toEqual(second.mutationId);
+	});
+
+	it('prunes old revision history without losing edits queued during delivery', async () => {
+		setOfflineSessionUser('reader');
+		const key = offlineRevisionsKey('reader');
+		const history = Object.fromEntries(
+			Array.from({ length: REVISION_HISTORY_LIMIT }, (_, i) => [`a${i}`, { saved: 3 }]),
+		);
+		await putOfflineValue(key, history);
+		await queueArticleStateMutation('read', 'fresh', true);
+		vi.spyOn(globalThis, 'fetch')
+			.mockImplementationOnce(async () => {
+				await queueArticleStateMutation('saved', 'a0', true);
+				return mutationResponse({ read: true, revision: 4 });
+			})
+			.mockRejectedValueOnce(new TypeError('offline'));
+		await flushOfflineArticleMutations();
+		const revisions = await readOfflineValue<typeof history>(key);
+		expect(Object.keys(revisions ?? {})).toHaveLength(REVISION_HISTORY_LIMIT);
+		expect(revisions).toMatchObject({ a0: { saved: 3 }, fresh: { read: 4 } });
+		expect(revisions?.a1).toBeUndefined();
+		expect(await getPendingArticleStateMutation('a0', 'saved')).toMatchObject({ baseRevision: 3 });
 	});
 
 	it('rebases a conflict with a new idempotency key and retries in order', async () => {
@@ -451,6 +598,78 @@ describe('offline identity and query cache', () => {
 		expect(await loadOfflineUser()).toBeNull();
 		vi.mocked(Date.now).mockReturnValue(now + 10 * 60 * 1000);
 		expect(await loadOfflineUser()).toBeNull();
+	});
+
+	it('retains navigation over the body budget and releases a saved body after detail collection', async () => {
+		const { applyArticleSavedState } = await import(
+			'../../src/hooks/queries/article-saved-cache-updates'
+		);
+		setOfflineSessionUser('user-1');
+		const qc = new QueryClient();
+		const item = { id: 'test', isSaved: true, contentVersion: 1 };
+		qc.setQueryData(['preferences'], { reading: { cacheLimitMb: 1 } });
+		qc.setQueryData(['feeds'], ['feed']);
+		qc.setQueryData(['categories'], ['category']);
+		qc.setQueryData(['articles'], { data: [item] });
+		qc.setQueryData(['article', 'test'], { ...item, contentText: 'x'.repeat(1100000) });
+		await persistQueryClient(qc, 'user-1');
+		const restored = new QueryClient();
+		await restoreQueryClient(restored, 'user-1');
+		for (const key of ['feeds', 'categories', 'articles'])
+			expect(restored.getQueryData([key])).toBeDefined();
+		expect(hasSavedText('user-1', 'test', 1)).toBe(true);
+		const writes = vi.spyOn(IDBObjectStore.prototype, 'put');
+		qc.setQueryData(['article', 'next'], { ...item, id: 'next', contentText: 'Next story' });
+		await persistQueryClient(qc, 'user-1');
+		const keys = writes.mock.calls.map(([, key]) => String(key));
+		expect(keys.some((key) => key.endsWith(':body:next'))).toBe(true);
+		expect(keys.some((key) => key.endsWith(':body:test') || key.endsWith(':index:test'))).toBe(
+			false,
+		);
+		qc.removeQueries({ queryKey: ['article', 'test'] });
+		applyArticleSavedState(qc, 'test', false);
+		await persistQueryClient(qc, 'user-1');
+		expect(hasSavedText('user-1', 'test', 1)).toBe(false);
+		await restoreOfflineArticle(restored, 'test');
+		expect(restored.getQueryData(['article', 'test'])).toBeUndefined();
+		qc.clear();
+		restored.clear();
+	});
+	it('restores saved bodies after the ordinary cache expires and reports only readable downloads', async () => {
+		setOfflineSessionUser('user-1');
+		const source = new QueryClient();
+		const old = { updatedAt: Date.now() - 9 * 86400000 };
+		const text = {
+			id: 'text',
+			isSaved: true,
+			contentVersion: 3,
+			contentText: 'Plain text',
+			contentHtml: null,
+		};
+		source.setQueryData(['article', 'text'], text, old);
+		source.setQueryData(
+			['article', 'empty'],
+			{ id: 'empty', isSaved: true, contentHtml: '<img src="photo">' },
+			old,
+		);
+		source.setQueryData(
+			['article', 'regular'],
+			{ id: 'regular', isSaved: false, contentHtml: '<p>Old</p>' },
+			old,
+		);
+		await persistQueryClient(source, 'user-1');
+		const restored = new QueryClient();
+		expect(await restoreQueryClient(restored, 'user-1')).toBe(true);
+		expect(restored.getQueryData(['article', 'text'])).toBeUndefined();
+		await restoreOfflineArticle(restored, 'text');
+		expect(restored.getQueryData(['article', 'text'])).toEqual(text);
+		expect(restored.getQueryData(['article', 'regular'])).toBeUndefined();
+		expect([...(await readOfflineSnapshot('user-1')).articleIds]).toEqual(['text']);
+		source.clear();
+		restored.clear();
+		expect(hasSavedText('user-1', 'text', 3)).toBe(true);
+		expect(hasSavedText('user-1', 'text', 4)).toBe(false);
+		expect(hasSavedText('user-2', 'text', 3)).toBe(false);
 	});
 
 	it('discards cache reads and writes that outlive the session', async () => {

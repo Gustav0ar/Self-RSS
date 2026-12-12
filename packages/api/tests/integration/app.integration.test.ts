@@ -1019,6 +1019,219 @@ describe('API integration', () => {
 		}
 	});
 
+	it('isolates positions and only marks old unread articles after an enabled, scoped review', async () => {
+		const owner = await registerUser('reader-settings@example.com');
+		const token = owner.body.data.tokens.accessToken;
+		const other = (await registerUser('reader-other@example.com')).body.data.tokens.accessToken;
+		const category = await authedRequest('/api/v1/categories', token, {
+			method: 'POST',
+			body: JSON.stringify({ name: 'Inbox' }),
+		});
+		const feedId = crypto.randomUUID(),
+			second = crypto.randomUUID(),
+			fresh = crypto.randomUUID(),
+			id = crypto.randomUUID();
+		for (const feed of [feedId, second])
+			await db.insert(feeds).values({
+				id: feed,
+				userId: owner.body.data.user.id,
+				categoryId: category.body.data.id,
+				title: 'Feed',
+				feedUrl: `https://example.org/${feed}`,
+			});
+		const old = new Date(Date.now() - 10 * 86400000);
+		for (const [articleId, feed, date] of [
+			[id, feedId, old],
+			[fresh, feedId, new Date()],
+			[crypto.randomUUID(), second, old],
+		] as const) {
+			await db.insert(articles).values({
+				id: articleId,
+				feedId: feed,
+				title: 'News',
+				guid: articleId,
+				hash: articleId,
+				publishedAt: date,
+			});
+		}
+		const patch = (path: string, body: unknown, access = token) =>
+			authedRequest(`/api/v1/${path}`, access, { method: 'PATCH', body: JSON.stringify(body) });
+		const path = `articles/${id}/position`;
+		const position = { fraction: 0.42, paragraph: 4, device: 'web', recordedAt: Date.now() - 1000 };
+		expect((await patch(path, position)).body.data.position).toEqual(position);
+		expect((await patch(path, position, other)).response.status).toBe(404);
+		const offline = {
+			...position,
+			device: 'android',
+			fraction: 0.22,
+			recordedAt: position.recordedAt - 10000,
+		};
+		expect((await patch(path, offline)).body.data.position).toEqual(position);
+		const openArticle = (access: string) =>
+			authedRequest('/api/v1/articles/open', access, {
+				method: 'POST',
+				body: JSON.stringify({ articleId: id, openedAt: Date.now() }),
+			});
+		expect((await openArticle(other)).response.status).toBe(404);
+		expect((await openArticle(token)).body.data.position).toEqual(position);
+		expect((await authedRequest('/api/v1/articles/history', token)).body.data).toMatchObject([
+			{ id, title: 'News', position },
+		]);
+		expect((await authedRequest('/api/v1/articles/history', other)).body.data).toEqual([]);
+		expect((await patch(path, { ...position, fraction: 2 })).response.status).toBe(400);
+		const action = 'articles/read-older',
+			preview = { feedId, days: 7, preview: true };
+		expect((await patch(action, preview)).response.status).toBe(409);
+		const reading = {
+			olderDays: 7,
+			savedSearches: ['Rail'],
+			feedModes: { [feedId]: 'excerpt' },
+			mutedAuthors: ['Ada'],
+		};
+		expect((await patch('preferences', { reading })).body.data.reading).toMatchObject(reading);
+		expect((await authedRequest('/api/v1/preferences', token)).body.data.reading).toMatchObject(
+			reading,
+		);
+		const editReading = (next: object) =>
+			patch('preferences', { readingBase: reading, reading: { ...reading, ...next } });
+		await editReading({
+			savedSearches: ['Rail', 'Books'],
+			mutedAuthors: [],
+			feedModes: { [second]: 'original' },
+		});
+		const merged = (
+			await editReading({ savedSearches: ['Rail', 'Trains'], groupDuplicates: false })
+		).body.data.reading;
+		expect(merged).toMatchObject({
+			olderDays: 7,
+			savedSearches: ['Rail', 'Books', 'Trains'],
+			mutedAuthors: [],
+			groupDuplicates: false,
+			feedModes: { [second]: 'original' },
+		});
+		expect(merged.feedModes[feedId]).toBeUndefined();
+		const review = (await patch(action, preview)).body.data;
+		expect(review.count).toBe(1);
+		const confirm = {
+			...preview,
+			preview: false,
+			before: review.before,
+			reviewId: review.reviewId,
+		};
+		expect((await patch(action, { ...confirm, reviewId: undefined })).response.status).toBe(400);
+		const later = crypto.randomUUID();
+		await db.insert(articles).values({
+			id: later,
+			feedId,
+			title: 'Late arrival',
+			guid: later,
+			hash: later,
+			publishedAt: old,
+		});
+		expect((await patch(action, confirm)).response.status).toBe(409);
+		expect((await patch(action, preview)).body.data.count).toBe(2);
+		await patch(`articles/${id}/read`, { read: true });
+		expect((await patch(action, confirm)).response.status).toBe(409);
+		const revised = (await patch(action, preview)).body.data;
+		expect(revised.count).toBe(1);
+		confirm.before = revised.before;
+		confirm.reviewId = revised.reviewId;
+		expect(
+			(await patch(action, { ...confirm, before: Math.ceil(Date.now() / 1000) })).response.status,
+		).toBe(400);
+		const receipt = (await patch(action, confirm)).body.data;
+		expect(receipt.count).toBe(1);
+		expect(receipt.undoId).toBeTruthy();
+		expect((await patch(action, preview)).body.data.count).toBe(0);
+		expect((await patch(action, { days: 7, preview: true })).body.data.count).toBe(1);
+		const undo = 'articles/undo-read';
+		const claim = { undoId: receipt.undoId };
+		expect((await patch(undo, claim, other)).body.data.count).toBe(0);
+		expect((await patch(undo, claim)).body.data.count).toBe(1);
+		expect((await patch(undo, claim)).body.data.count).toBe(0);
+		expect((await patch(action, preview)).body.data.count).toBe(1);
+		const all = (await patch('articles/mark-all-read', { feedId })).body.data;
+		expect(all.markedCount).toBe(2);
+		await patch(`articles/${later}/read`, { read: false });
+		await patch(`articles/${later}/read`, { read: true });
+		expect((await patch(undo, { undoId: all.undoId })).body.data.count).toBe(1);
+		expect((await patch(action, preview)).body.data.count).toBe(0);
+		expect((await authedRequest(`/api/v1/${path}`, token)).body.data.position).toEqual(position);
+		const stamped = (await patch(path, { device: 'web', fraction: 0.75 })).body.data.position;
+		expect(stamped.recordedAt).toBeGreaterThan(offline.recordedAt);
+		expect((await patch(path, offline)).body.data.position).toEqual(stamped);
+		const sentAt = Date.now() - 86400000;
+		const corrected = await authedRequest(`/api/v1/${path}`, token, {
+			method: 'PATCH',
+			headers: { 'X-Self-Feed-Client-Time': String(sentAt) },
+			body: JSON.stringify({ device: 'android', fraction: 0.9, recordedAt: sentAt }),
+		});
+		expect(corrected.body.data.position.fraction).toBe(0.9);
+		const again = (await patch('articles/mark-all-read', { feedId })).body.data;
+		expect(again.markedCount).toBe(1);
+		await patch(`articles/${fresh}/read`, { read: true, source: 'manual' });
+		expect((await patch(undo, { undoId: again.undoId })).body.data.count).toBe(0);
+		await patch('preferences', { reading: { olderDays: 0 } });
+		expect((await patch(action, confirm)).response.status).toBe(409);
+	});
+
+	it('acknowledges mixed offline changes in order and charges each item on replay', async () => {
+		const registered = await registerUser('batch-mutations@example.com');
+		const token = registered.body.data.tokens.accessToken;
+		const userId = registered.body.data.user.id;
+		const category = await authedRequest('/api/v1/categories', token, {
+			method: 'POST',
+			body: JSON.stringify({ name: 'Offline' }),
+		});
+		const feedId = crypto.randomUUID();
+		const articleId = crypto.randomUUID();
+		await db.insert(feeds).values({
+			id: feedId,
+			userId,
+			categoryId: category.body.data.id,
+			title: 'Offline',
+			feedUrl: 'https://example.com/offline.xml',
+		});
+		await db
+			.insert(articles)
+			.values({ id: articleId, feedId, guid: articleId, title: 'Offline', hash: 'offline' });
+		const read = {
+			articleId,
+			mutationId: crypto.randomUUID(),
+			kind: 'read',
+			desiredState: true,
+			baseRevision: 0,
+		};
+		const missing = { ...read, mutationId: crypto.randomUUID(), articleId: crypto.randomUUID() };
+		const save = { ...read, mutationId: crypto.randomUUID(), kind: 'saved' };
+		const conflict = { ...read, mutationId: crypto.randomUUID(), desiredState: false };
+		const send = (mutations: unknown[]) =>
+			authedRequest('/api/v1/articles/states', token, {
+				method: 'PATCH',
+				body: JSON.stringify({ mutations }),
+			});
+		expect((await send([read, read])).response.status).toBe(400);
+		const first = await send([read, missing, save, conflict]);
+		expect(first.response.status).toBe(200);
+		expect(first.response.headers.get('X-RateLimit-Remaining')).toBe(
+			String(RATE_LIMITS.articlesMutate.maxRequests - 4),
+		);
+		expect(first.body.data).toMatchObject([
+			{ mutationId: read.mutationId, result: { read: true, revision: 1 } },
+			{ mutationId: missing.mutationId, result: null },
+			{ mutationId: save.mutationId, result: { saved: true, revision: 1 } },
+			{ mutationId: conflict.mutationId, result: { read: true, conflict: true, revision: 1 } },
+		]);
+		const replay = await send([read, save]);
+		expect(replay.body.data).toMatchObject([
+			{ result: { duplicate: true, read: true, revision: 1 } },
+			{ result: { duplicate: true, saved: true, revision: 1 } },
+		]);
+		expect(replay.response.headers.get('X-RateLimit-Remaining')).toBe(
+			String(RATE_LIMITS.articlesMutate.maxRequests - 6),
+		);
+	});
+
 	it('article state lookup returns paired current revisions after bulk changes without cached bodies', async () => {
 		const registered = await registerUser('state-lookup@example.com');
 		const token = registered.body.data.tokens.accessToken;
@@ -1358,6 +1571,16 @@ describe('API integration', () => {
 			const savedOnly = await authedRequest('/api/v1/articles?savedOnly=true&limit=10', token);
 			expect(savedOnly.body.data).toHaveLength(1);
 			expect(savedOnly.body.data[0]).toMatchObject({ id: articleId, isSaved: true });
+			const savedTag = savedOnly.response.headers.get('etag');
+			expect(savedTag).toBeTruthy();
+			const conditional = { headers: { 'If-None-Match': savedTag ?? '' } };
+			const unchangedSaved = await authedRequest(
+				'/api/v1/articles?savedOnly=true&limit=10',
+				token,
+				conditional,
+			);
+			expect(unchangedSaved.response.status).toBe(304);
+			expect(unchangedSaved.body).toBeNull();
 			const savedDetail = await authedRequest(`/api/v1/articles/${articleId}`, token);
 			expect(savedDetail.body.data.isSaved).toBe(true);
 
@@ -1443,7 +1666,13 @@ describe('API integration', () => {
 				body: JSON.stringify({ saved: false }),
 			});
 			expect(unsaved.response.status).toBe(200);
-			const emptySaved = await authedRequest('/api/v1/articles?savedOnly=true&limit=10', token);
+			const emptySaved = await authedRequest(
+				'/api/v1/articles?savedOnly=true&limit=10',
+				token,
+				conditional,
+			);
+			expect(emptySaved.response.status).toBe(200);
+			expect(emptySaved.response.headers.get('etag')).not.toBe(savedTag);
 			expect(emptySaved.body.data).toHaveLength(0);
 
 			const updatedPreferences = await authedRequest('/api/v1/preferences', token, {
@@ -1554,6 +1783,17 @@ describe('API integration', () => {
 		await authedRequest(`/api/v1/articles/${article!.id}/saved`, token, {
 			method: 'PATCH',
 			body: JSON.stringify({ saved: false }),
+		});
+		expect(await deps.repos.article.countOlderThan(90)).toBe(1);
+		await authedRequest(`/api/v1/articles/${article!.id}/position`, token, {
+			method: 'PATCH',
+			body: JSON.stringify({ device: 'web', fraction: 0.44, recordedAt: Date.parse('2021-01-01') }),
+		});
+		expect(await deps.repos.article.countOlderThan(90)).toBe(0);
+		expect(await deps.repos.article.deleteOlderThan(90)).toBe(0);
+		await authedRequest(`/api/v1/articles/${article!.id}/position`, token, {
+			method: 'PATCH',
+			body: JSON.stringify({ device: 'web', fraction: 1, recordedAt: Date.parse('2022-01-01') }),
 		});
 		expect(await deps.repos.article.deleteOlderThan(90)).toBe(1);
 		expect(await db.select().from(articles).where(eq(articles.id, article!.id))).toHaveLength(0);

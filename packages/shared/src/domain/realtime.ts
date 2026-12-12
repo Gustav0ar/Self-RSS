@@ -105,6 +105,10 @@ export function parseRealtimeEvent(value: unknown): RealtimeEvent | null {
 				...(value.revision !== undefined ? { revision: value.revision } : {}),
 			};
 		}
+		case 'articles.read_changed':
+			return isNullableNonEmptyString(value.clientId)
+				? { type, eventId, updatedAt, clientId: value.clientId }
+				: null;
 		case 'articles.marked_read': {
 			const scope = parseScope(value.scope);
 			if (

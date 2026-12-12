@@ -1,7 +1,15 @@
 import { writeFileSync } from 'node:fs';
 import { type CDPSession, expect, type Page, test } from '@playwright/test';
+import type {
+	ArticleDetail,
+	ArticleListItem,
+	ArticleMutationBatch,
+	CategoryWithCounts,
+	FeedWithCounts,
+} from '@self-feed/shared';
 import { type BenchmarkMetric, summarizeSamples } from '../../../../benchmarks/lib/stats.js';
 
+const USER_ID = '90000000-0000-4000-8000-000000000001';
 const CATEGORY_COUNT = 15;
 const FEEDS_PER_CATEGORY = 6; // 90 feeds total
 const TOTAL_ARTICLES = 600;
@@ -27,16 +35,16 @@ function makeHeavyHtml(index: number): string {
 
 function buildFixtures() {
 	const baseMs = Date.UTC(2026, 11, 9, 12, 0, 0);
-	const categories: Record<string, unknown>[] = [];
-	const feeds: Record<string, unknown>[] = [];
+	const categories: CategoryWithCounts[] = [];
+	const feeds: FeedWithCounts[] = [];
 
 	for (let c = 0; c < CATEGORY_COUNT; c += 1) {
 		const catId = `10000000-0000-4000-8000-${String(c).padStart(12, '0')}`;
-		const catFeeds: Record<string, unknown>[] = [];
+		const catFeeds: FeedWithCounts[] = [];
 		for (let f = 0; f < FEEDS_PER_CATEGORY; f += 1) {
 			const idx = c * FEEDS_PER_CATEGORY + f;
 			const feedId = `20000000-0000-4000-8000-${String(idx).padStart(12, '0')}`;
-			const feed = {
+			const feed: FeedWithCounts = {
 				id: feedId,
 				categoryId: catId,
 				title: `Bench Feed ${idx}`,
@@ -44,12 +52,14 @@ function buildFixtures() {
 				siteUrl: `https://feed-${idx}.example.com`,
 				description: `Benchmark feed ${idx}`,
 				faviconUrl: null,
-				status: 'active',
+				lifecycleStatus: 'active',
+				userId: USER_ID,
+				pollingIntervalMinutes: 60,
 				lastSyncedAt: new Date(baseMs - idx * 60_000).toISOString(),
-				lastSyncStatus: 'idle',
+				syncStatus: 'idle',
 				lastSyncError: null,
 				lastSyncErrorAt: null,
-				consecutiveFailures: 0,
+				updatedAt: '2026-12-09T12:00:00.000Z',
 				unreadCount: 12,
 				createdAt: '2026-10-01T00:00:00.000Z',
 			};
@@ -58,6 +68,9 @@ function buildFixtures() {
 		}
 		categories.push({
 			id: catId,
+			userId: USER_ID,
+			createdAt: '2026-10-01T00:00:00.000Z',
+			updatedAt: '2026-12-09T12:00:00.000Z',
 			parentCategoryId: null,
 			name: `Bench Category ${c}`,
 			slug: `bench-cat-${c}`,
@@ -69,15 +82,16 @@ function buildFixtures() {
 		});
 	}
 
-	const articles = Array.from({ length: TOTAL_ARTICLES }, (_, i) => {
-		const feed = feeds[i % feeds.length] as { id: string; title: string };
+	const articles = Array.from({ length: TOTAL_ARTICLES }, (_, i): ArticleListItem => {
+		const feed = feeds[i % feeds.length]!;
 		const iso = new Date(baseMs - i * 120_000).toISOString();
 		return {
 			id: `30000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
 			feedId: feed.id,
 			feedTitle: feed.title,
 			title: `Benchmark Article ${i}: Optimizing Full-Stack Readers`,
-			url: `https://example.com/articles/${i}`,
+			feedFaviconUrl: null,
+			canonicalUrl: `https://example.com/articles/${i}`,
 			author: `Author ${i % 10}`,
 			excerpt: `Concise excerpt for benchmark article ${i} covering backend, web, and mobile performance.`,
 			heroImageUrl: null,
@@ -92,14 +106,22 @@ function buildFixtures() {
 		};
 	});
 
-	const detailsById = new Map<string, Record<string, unknown>>();
+	const detailsById = new Map<string, ArticleDetail>();
 	for (let i = 0; i < articles.length; i += 1) {
 		const a = articles[i]!;
 		detailsById.set(a.id, {
 			...a,
+			guid: a.id,
+			hash: a.id,
+			feedSiteUrl: null,
+			isEnriched: true,
+			enrichmentQueuedAt: null,
+			enrichmentAttemptedAt: null,
+			enrichedAt: null,
+			enrichmentError: null,
 			contentHtml: makeHeavyHtml(i),
 			contentText: `Readable body text for article ${i}. `.repeat(30),
-			fetchedAt: a.publishedAt,
+			fetchedAt: a.displayedAt,
 			media: [],
 		});
 	}
@@ -138,7 +160,7 @@ async function installApiMocks(
 	options: { apiDelayMs: number; onRequest?: (method: string, path: string) => void },
 ) {
 	const user = {
-		id: '90000000-0000-4000-8000-000000000001',
+		id: USER_ID,
 		email: 'bench@example.com',
 		role: 'admin',
 		createdAt: '2026-01-01T00:00:00.000Z',
@@ -175,7 +197,14 @@ async function installApiMocks(
 			});
 
 		if (path === '/api/v1/auth/refresh') {
-			return json({ data: { user, tokens: { accessToken: 'bench-access-token' } } });
+			return json({
+				data: {
+					user,
+					tokens: {
+						accessToken: `bench.${Buffer.from(JSON.stringify({ sub: user.id })).toString('base64url')}.fixture`,
+					},
+				},
+			});
 		}
 		if (path === '/api/v1/auth/me') {
 			return json({ data: user });
@@ -212,13 +241,24 @@ async function installApiMocks(
 			const cursorRaw = url.searchParams.get('cursor');
 			const offset = cursorRaw ? Number(cursorRaw) : 0;
 			const limit = Number(url.searchParams.get('limit') ?? PAGE_SIZE);
-			const slice = fixtures.articles.slice(offset, offset + limit);
+			const rows =
+				url.searchParams.get('savedOnly') === 'true'
+					? fixtures.articles.filter((item) => item.isSaved)
+					: fixtures.articles;
+			const slice = rows.slice(offset, offset + limit);
 			const nextOffset = offset + slice.length;
-			const hasMore = nextOffset < fixtures.articles.length;
+			const hasMore = nextOffset < rows.length;
 			return json({
 				data: slice,
-				meta: { cursor: hasMore ? String(nextOffset) : null, hasMore },
+				cursor: hasMore ? String(nextOffset) : null,
+				hasMore,
 			});
+		}
+		if (path === '/api/v1/articles/history' && method === 'GET') {
+			return json({ data: [] });
+		}
+		if (path === '/api/v1/articles/open' && method === 'POST') {
+			return json({ data: { position: null } });
 		}
 		if (path === '/api/v1/articles/detail') {
 			const id = url.searchParams.get('id') ?? '';
@@ -230,18 +270,27 @@ async function installApiMocks(
 			const list = (body.articleIds ?? [])
 				.map((id) => fixtures.detailsById.get(id))
 				.filter(Boolean);
-			return json({ data: list });
+			return json({ data: { articles: list, missingIds: [] } });
 		}
 		if (path === '/api/v1/articles/states' && method === 'POST') {
 			const body = (req.postDataJSON() ?? { articleIds: [] }) as { articleIds?: string[] };
 			const states = (body.articleIds ?? []).map((id) => ({
-				articleId: id,
+				id,
 				isRead: false,
 				isSaved: false,
 				readRevision: 0,
 				savedRevision: 0,
 			}));
-			return json({ data: { states } });
+			return json({ data: { states, missingIds: [] } });
+		}
+		if (path === '/api/v1/articles/states' && method === 'PATCH') {
+			const { mutations } = req.postDataJSON() as ArticleMutationBatch;
+			return json({
+				data: mutations.map(({ mutationId, kind, desiredState }) => ({
+					mutationId,
+					result: { [kind]: desiredState, revision: 1, conflict: false },
+				})),
+			});
 		}
 		if (path.endsWith('/read') && method === 'PATCH') {
 			const body = (req.postDataJSON() ?? { read: true }) as { read?: boolean };
@@ -256,7 +305,7 @@ async function installApiMocks(
 				},
 			});
 		}
-		if (path.endsWith('/save') && method === 'PATCH') {
+		if (path.endsWith('/saved') && method === 'PATCH') {
 			const body = (req.postDataJSON() ?? { saved: true }) as { saved?: boolean };
 			return json({
 				data: {
@@ -272,9 +321,9 @@ async function installApiMocks(
 		if (path === '/api/v1/search') {
 			const q = (url.searchParams.get('q') ?? '').toLowerCase();
 			const matched = fixtures.articles
-				.filter((a) => a.title.toLowerCase().includes(q) || a.excerpt.toLowerCase().includes(q))
+				.filter((a) => a.title.toLowerCase().includes(q) || a.excerpt?.toLowerCase().includes(q))
 				.slice(0, 40);
-			return json({ data: matched, meta: { cursor: null, hasMore: false } });
+			return json({ data: matched, cursor: null, hasMore: false });
 		}
 		if (path === '/api/v1/events/stream') {
 			return route.fulfill({
@@ -331,25 +380,41 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 	const fixtures = buildFixtures();
 	const metrics: BenchmarkMetric[] = [];
 
-	// 1. Cold authenticated startup (5 runs with realistic 25ms API latency)
+	// 1. Cold authenticated startup (one warmup, eight fresh contexts, 25ms API latency)
 	const startupWall: number[] = [];
 	const startupRequests: number[] = [];
+	const settledRequests: number[] = [];
+	const savedPages: number[] = [];
+	const readerWall: number[] = [];
 	const startupScriptMs: number[] = [];
-	for (let run = 0; run < 4; run += 1) {
-		const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+	for (let run = 0; run < 9; run += 1) {
+		const context = await browser.newContext({
+			serviceWorkers: 'block',
+			viewport: { width: 1440, height: 900 },
+		});
 		const page = await context.newPage();
 		const cdp = await context.newCDPSession(page);
 		await cdp.send('Performance.enable');
 		await installIdbInstrumentation(page);
 
 		let reqCount = 0;
+		const bootstrapPaths: string[] = [];
+		let pageCount = 0;
 		await installApiMocks(page, fixtures, {
 			apiDelayMs: 25,
 			onRequest: (_m, p) => {
-				if (!p.endsWith('/events/stream')) reqCount += 1;
+				if (!p.endsWith('/events/stream')) {
+					reqCount += 1;
+					bootstrapPaths.push(p);
+				}
 			},
 		});
 
+		page.on('request', (request) => {
+			const url = new URL(request.url());
+			if (url.pathname === '/api/v1/articles' && url.searchParams.get('savedOnly') === 'true')
+				pageCount++;
+		});
 		const beforePerf = await getCdpPerf(cdp);
 		const t0 = performance.now();
 		await page.goto('/', { waitUntil: 'domcontentloaded' });
@@ -358,14 +423,33 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 		).toBeVisible({
 			timeout: 15_000,
 		});
-		// Wait briefly for any immediate post-bootstrap duplicate fetches to fire
+		const wall = performance.now() - t0;
+		// Count delayed bootstrap fetches outside the user-visible startup timer.
 		await page.waitForTimeout(250);
-		const wall = performance.now() - t0 - 250;
 		const afterPerf = await getCdpPerf(cdp);
 
+		const requests = reqCount;
+		// Include visible-row warming, 1.5 s history and 2 s saved-text sync.
+		await page.waitForTimeout(2250);
 		if (run >= 1) {
+			if (run === 1) console.log('[web-bench] Startup endpoints', bootstrapPaths.join(', '));
+			settledRequests.push(reqCount);
+			savedPages.push(pageCount);
+		}
+		const firstArticle = page
+			.getByText('Benchmark Article 0: Optimizing Full-Stack Readers')
+			.first();
+		const openStart = performance.now();
+		await firstArticle.click();
+		await page
+			.getByText('Executive summary for article 0.', { exact: true })
+			.first()
+			.waitFor({ state: 'visible' });
+		await waitForDoubleRaf(page);
+		if (run >= 1) {
+			readerWall.push(performance.now() - openStart);
 			startupWall.push(wall);
-			startupRequests.push(reqCount);
+			startupRequests.push(requests);
 			startupScriptMs.push(
 				((afterPerf.ScriptDuration ?? 0) - (beforePerf.ScriptDuration ?? 0)) * 1000,
 			);
@@ -377,11 +461,17 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 			avgRequests: Math.round(startupRequests.reduce((a, b) => a + b, 0) / startupRequests.length),
 		}),
 	);
+	metrics.push(summarizeSamples('browser.articleNav.openReaderWall', readerWall, 'ms'));
 	metrics.push(summarizeSamples('browser.startup.coldScript', startupScriptMs, 'ms'));
 	metrics.push(summarizeSamples('browser.startup.networkRequests', startupRequests, 'count'));
+	metrics.push(summarizeSamples('browser.startup.settledRequests', settledRequests, 'count'));
+	metrics.push(summarizeSamples('browser.startup.savedPages', savedPages, 'count'));
 
 	// Shared interactive session for article nav, revisit, mark-read, search, and scroll
-	const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+	const context = await browser.newContext({
+		serviceWorkers: 'block',
+		viewport: { width: 1440, height: 900 },
+	});
 	const page = await context.newPage();
 	const cdp = await context.newCDPSession(page);
 	await cdp.send('Performance.enable');
@@ -406,7 +496,16 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 	await expect(page.locator('article h1, .reader-content h2').first()).toBeVisible();
 	await page.waitForTimeout(300);
 
+	// Finish the startup downloads before attributing requests and storage to keyboard actions.
+	await page.waitForTimeout(2100);
+	await page.waitForLoadState('networkidle');
+
 	// 2. Rapid 'j' navigation through 20 heavy articles (autoMarkReadMode = on_navigate)
+	const expectArticle = async (index: number) =>
+		expect(
+			page.getByText(`Executive summary for article ${index}.`, { exact: true }).first(),
+		).toBeVisible();
+	await expectArticle(0);
 	const navBurstMainThread: number[] = [];
 	const navBurstScript: number[] = [];
 	const navBurstIdbTx: number[] = [];
@@ -425,6 +524,7 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 		const idbTx = await page.evaluate(
 			() => (window as unknown as { __benchIdbTxCount: number }).__benchIdbTxCount,
 		);
+		await expectArticle(20 * (trial + 1));
 		navBurstMainThread.push(cdpMainThreadMs(pBefore, pAfter));
 		navBurstScript.push(((pAfter.ScriptDuration ?? 0) - (pBefore.ScriptDuration ?? 0)) * 1000);
 		navBurstIdbTx.push(idbTx);
@@ -444,6 +544,7 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 			await waitForDoubleRaf(page);
 		}
 		const pAfter = await getCdpPerf(cdp);
+		await expectArticle(key === 'k' ? 45 : 60);
 		revisitMainThread.push(cdpMainThreadMs(pBefore, pAfter));
 		revisitScript.push(((pAfter.ScriptDuration ?? 0) - (pBefore.ScriptDuration ?? 0)) * 1000);
 	}
@@ -528,6 +629,8 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 		await waitForDoubleRaf(page);
 		const pAfter = await getCdpPerf(cdp);
 		scrollMainThread.push(cdpMainThreadMs(pBefore, pAfter));
+		// The last viewport is prewarmed. Count requests after its debounce, too.
+		await page.waitForTimeout(300);
 		scrollWarmReqs.push(warmDetailRequests);
 	}
 	metrics.push(summarizeSamples('browser.scroll.sweep25MainThread', scrollMainThread, 'ms'));

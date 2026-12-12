@@ -72,6 +72,10 @@ jobs:
         run: bun run --filter '@self-feed/web' playwright:install
       - run: bun run test:integration
       - run: bun run test:e2e
+      - name: Check reader performance budgets
+        run: |
+          bun benchmarks/web-bench.ts --label ci --out "$RUNNER_TEMP/web.json"
+          bun benchmarks/check-regressions.ts "$RUNNER_TEMP/web.json"
 
   build:
     name: Build

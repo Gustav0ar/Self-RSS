@@ -3,7 +3,7 @@ package com.selffeed.android.data.local
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-const val LOCAL_DATABASE_VERSION = 13
+const val LOCAL_DATABASE_VERSION = 15
 
 val MIGRATION_1_2 = object : Migration(1, 2) {
     override fun migrate(db: SupportSQLiteDatabase) {
@@ -230,6 +230,41 @@ val MIGRATION_12_13 = object : Migration(12, 13) {
     }
 }
 
+val MIGRATION_13_14 = object : Migration(13, 14) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE articles ADD COLUMN canonicalUrl TEXT")
+    }
+}
+
+val MIGRATION_14_15 = object : Migration(14, 15) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE article_details ADD COLUMN payloadBytes INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE article_details ADD COLUMN textState TEXT NOT NULL DEFAULT 'MISSING'")
+        db.execSQL("UPDATE article_details SET payloadBytes = length(CAST(payloadJson AS BLOB))")
+        // Read a single body at a time, in chunks small enough for a CursorWindow.
+        val rows = db.query("SELECT id, payloadBytes FROM article_details").use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getInt(1)) }
+        }
+        db.compileStatement("UPDATE article_details SET textState = ? WHERE id = ?").use { update ->
+            for ((id, size) in rows) {
+                val bytes = ByteArray(size)
+                for (offset in 0 until size step 524288) {
+                    db.query("SELECT substr(CAST(payloadJson AS BLOB), ?, 524288) FROM article_details WHERE id = ?",
+                        arrayOf(offset + 1, id)).use { cursor ->
+                        check(cursor.moveToFirst())
+                        cursor.getBlob(0).copyInto(bytes, offset)
+                    }
+                }
+                update.bindString(1, storedTextState(bytes.decodeToString()).name)
+                update.bindString(2, id)
+                update.executeUpdateDelete()
+            }
+        }
+        db.execSQL("CREATE INDEX index_article_details_payloadBytes ON article_details(payloadBytes)")
+        db.execSQL("CREATE INDEX index_article_details_id_textState ON article_details(id, textState)")
+    }
+}
+
 private fun SupportSQLiteDatabase.createOwnershipTables() {
     execSQL("""
         CREATE TABLE IF NOT EXISTS current_local_owner (
@@ -290,4 +325,6 @@ val LOCAL_DATABASE_MIGRATIONS: Array<Migration> =
         MIGRATION_10_11,
         MIGRATION_11_12,
         MIGRATION_12_13,
+        MIGRATION_13_14,
+        MIGRATION_14_15,
     )

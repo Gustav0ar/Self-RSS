@@ -1,5 +1,11 @@
 package com.selffeed.android.data
 
+import com.selffeed.android.network.HistoryEntry
+import com.selffeed.android.network.UndoReadResult
+import com.selffeed.android.network.ReadingSettings
+import com.selffeed.android.network.ReadingPosition
+import com.selffeed.android.network.PositionResult
+import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.data.repository.ArticleMutationReceipt
 import com.selffeed.android.data.repository.LocalArticleState
 import com.selffeed.android.data.repository.LibraryCounts
@@ -178,10 +184,21 @@ class RssRepository @Inject constructor(
     private val account = AccountSessionBoundary(sessionStore, localStore, ::clearSessionMemory)
     private val articleStateFlushMutex = Mutex()
     private val articleStateProjectionMutex = Mutex()
+    @Volatile private var offlineSettings: ReadingSettings? = null
+    private val budgetMutex = Mutex()
+    private val pendingBodyBytes = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile private var offlineBulk: Pair<String, Map<String, String>>? = null
+    @Volatile private var historyCache = emptyList<HistoryEntry>()
     private val offlineContentSyncMutex = Mutex()
     private val lastOfflineSyncCompletedAtMs = AtomicLong(0L)
+    // An in-memory continuation is only a hint. Room owns the downloaded content.
 
     init {
+        refreshScope.launch {
+            networkMonitor.wifiChanges.collect { connected ->
+                if (connected && offlineSettings?.downloadPolicy == "wifi") resumeDownloads()
+            }
+        }
         refreshScope.launch {
             networkMonitor.online.collect { online ->
                 if (online) {
@@ -314,7 +331,9 @@ class RssRepository @Inject constructor(
         true
     }
 
-    suspend fun prepareSession() { account.prepare() }
+    suspend fun prepareSession() {
+        loadDownloads(account.prepare())
+    }
 
     /** Keeps one account owner across worker admission, delivery and polling. */
     internal suspend fun <T> withAuthenticatedAccount(block: suspend () -> T): T? = account.withSession {
@@ -919,6 +938,7 @@ class RssRepository @Inject constructor(
                     val preferences = withRetry(session) { settingsRemote.preferences(session) }
                     account.commit(session) {
                         localStore.writePreferences(preferences)
+                        rememberDownloads(preferences.reading)
                         runtime.putCached("preferences", PREFERENCES_TTL_MS, preferences)
                     }
                 }
@@ -933,8 +953,44 @@ class RssRepository @Inject constructor(
         account.commit(session) { localStore.readArticleDetail(articleId) }?.let { account.commit(session) { localStore.applyPendingArticleState(it) } }
     }
 
-    override suspend fun prefetchArticle(articleId: String): AppResult<ArticleDetail> =
-        article(articleId)
+    private fun backgroundAllowed(): Boolean = when (offlineSettings?.downloadPolicy) {
+        "wifi" -> networkMonitor.wifi
+        "manual" -> false
+        else -> true
+    }
+
+    private suspend fun applyBudget(settings: ReadingSettings) = budgetMutex.withLock {
+        val limit = settings.cacheLimitMb.coerceIn(1, 2000) * 1024L * 1024L
+        pendingBodyBytes.set(0)
+        val textBytes = localStore.trimTemporaryBodies(limit)
+        offlineMediaCache.setBudget(limit - textBytes)
+    }
+
+    private fun resumeDownloads() {
+        scheduleOfflineContentSync(force = true)
+        scheduleArticleStateDelivery(downloadSaved = true)
+    }
+
+    private suspend fun rememberDownloads(settings: ReadingSettings) {
+        val previous = offlineSettings
+        offlineSettings = settings
+        if (previous?.cacheLimitMb != settings.cacheLimitMb) applyBudget(settings)
+        if (previous != null && previous.downloadPolicy != settings.downloadPolicy && backgroundAllowed()) {
+            resumeDownloads()
+        }
+    }
+
+    private suspend fun loadDownloads(session: ApiSession) {
+        if (offlineSettings == null) account.commit(session) {
+            rememberDownloads(localStore.readPreferences()?.reading ?: ReadingSettings())
+        }
+    }
+
+    override suspend fun prefetchArticle(articleId: String): AppResult<ArticleDetail> {
+        if (offlineSettings == null) account.withSession { session -> loadDownloads(session) }
+        if (!backgroundAllowed()) return AppResult.Error("Background downloads paused")
+        return article(articleId)
+    }
 
     override suspend fun refreshArticleDetail(articleId: String): AppResult<ArticleDetail> =
         safeReadCall { session ->
@@ -965,6 +1021,11 @@ class RssRepository @Inject constructor(
     private suspend fun fetchArticleDetail(articleId: String, session: ApiSession): ArticleDetail {
         return fetchArticleSnapshot(session, fetch = { withRetry(session) { articleRemote.article(articleId, session = session) } }) { remoteDetail ->
             offlineReadStore.writeArticleDetail(remoteDetail)
+            offlineSettings?.let { settings ->
+                // Amortize disk accounting across small writes. Full passes also trim on completion.
+                val written = (remoteDetail.contentHtml.orEmpty().length.toLong() + remoteDetail.contentText.orEmpty().length) * 2 + 1024
+                if (pendingBodyBytes.addAndGet(written) >= 256 * 1024) applyBudget(settings)
+            }
             synchronized(articleLoadsLock) { staleArticleDetails.remove(articleId) }
             localStore.applyPendingArticleState(remoteDetail).also { detail ->
                 runtime.putCached("article:$articleId", ARTICLE_DETAIL_TTL_MS, detail)
@@ -992,7 +1053,7 @@ class RssRepository @Inject constructor(
     }
 
     override fun prefetchHeroImages(imageUrls: Iterable<String?>) {
-        if (!networkMonitor.unmetered.value) return
+        if (offlineSettings == null || !backgroundAllowed() || !networkMonitor.unmetered.value) return
         val thumbnailPixels = imageRequestContext.resources.getDimensionPixelSize(R.dimen.article_thumbnail_size)
         imageUrls
             .asSequence()
@@ -1011,7 +1072,8 @@ class RssRepository @Inject constructor(
             }
     }
 
-    private fun cacheArticleImages(detail: ArticleDetail) {
+    private fun cacheArticleImages(detail: ArticleDetail, manual: Boolean = false) {
+        if (!manual && !backgroundAllowed()) return
         val urls = extractArticleMediaUrls(detail, maxUrlsPerArticle = SAVED_ARTICLE_IMAGE_CACHE_LIMIT)
         urls.forEach { imageUrl ->
             imageLoader.enqueue(
@@ -1023,11 +1085,12 @@ class RssRepository @Inject constructor(
             )
         }
         refreshScope.launch {
-            runCatching { offlineMediaCache.prefetchAll(urls, maxConcurrency = 3) }
+            runCatching { offlineMediaCache.prefetchAll(urls, maxConcurrency = 3, allowed = { manual || backgroundAllowed() }) }
         }
     }
 
     private fun prefetchThumbnailsToDisk(imageUrls: Iterable<String?>, sizePx: Int, limit: Int) {
+        if (!backgroundAllowed()) return
         imageUrls
             .asSequence()
             .mapNotNull { it?.trim()?.takeIf(String::isNotBlank) }
@@ -1084,28 +1147,137 @@ class RssRepository @Inject constructor(
     suspend fun markRead(articleId: String, read: Boolean): AppResult<ArticleMutationReceipt> =
         markRead(articleId, read, source = "manual")
 
+    override suspend fun position(id: String, position: ReadingPosition?) = safeCall { session ->
+        if (position != null) {
+            val stamped = position.copy(recordedAt = System.currentTimeMillis())
+            account.commit(session) { sessionStore.storePosition(id, stamped, pending = true) }
+            scheduleArticleStateDelivery(positions = true)
+            PositionResult(stamped)
+        } else {
+            val cached = account.commit(session) { sessionStore.readingPositions()[id] }
+            val at = System.currentTimeMillis()
+            if (networkMonitor.online.value && cached?.pending != true) {
+                try {
+                    val response = articleRemote.position(id, null, session)
+                    account.commit(session) { sessionStore.storePosition(id, response.position, pending = false) }
+                    return@safeCall response
+                } catch (_: IOException) {
+                    // Preserve the open even if this article is never scrolled.
+                } catch (error: HttpException) {
+                    if (error.code() == 401) throw error
+                }
+            }
+            account.commit(session) { sessionStore.recordOpen(id, at) }
+            scheduleArticleStateDelivery(positions = true)
+            PositionResult(cached?.position)
+        }
+    }
+
+    private fun HttpException.deletedArticle(): Boolean = code() == 404 && runCatching {
+        org.json.JSONObject(response()?.errorBody()?.string().orEmpty())
+            .optJSONObject("error")?.optString("code") == "ARTICLE_NOT_FOUND"
+    }.getOrDefault(false)
+
+    suspend fun flushReadingActivity() = safeCall { session -> drainPositions(session) } is AppResult.Success
+
+    private suspend fun drainPositions(session: ApiSession) {
+        val rows = account.commit(session) { sessionStore.readingPositions() }
+        for ((id, entry) in rows) {
+            if (!entry.pending) continue
+            val latest = try {
+                articleRemote.position(id, entry.position, session).position
+            } catch (error: HttpException) {
+                when {
+                    error.deletedArticle() -> null
+                    error.code() == 404 -> continue // An older server may not have this route.
+                    error.code() in setOf(401, 408, 425, 429) || error.code() >= 500 -> throw error
+                    else -> entry.position // A rejected entry must not block independent articles.
+                }
+            }
+            account.commit(session) {
+                sessionStore.storePosition(id, latest, pending = false, expected = entry.position.recordedAt)
+            }
+        }
+        for ((id, at) in account.commit(session) { sessionStore.pendingOpens() }) {
+            try {
+                articleRemote.recordOpen(id, at, session)
+            } catch (error: HttpException) {
+                if (error.code() in setOf(401, 408, 425, 429) || error.code() >= 500) throw error
+                if (error.code() == 404 && !error.deletedArticle()) continue
+            }
+            account.commit(session) { sessionStore.recordOpen(id, at, delivered = true) }
+        }
+    }
+
+    override fun savedCoverage() = localStore.savedCoverage()
+
+    override fun retrySavedDownloads() {
+        scheduleArticleStateDelivery(downloadSaved = true, retryFailed = true)
+    }
+
+    override suspend fun readingHistory() = safeReadCall { session ->
+        if (!networkMonitor.online.value) return@safeReadCall account.commit(session) { historyCache }
+        val entries = articleRemote.readingHistory(session)
+        account.commit(session) {
+            historyCache = entries
+            entries
+        }
+    }
+
+    override suspend fun undoRead(id: String) = safeCall { session ->
+        val local = account.commit(session) { offlineBulk?.takeIf { it.first == id } }
+        if (local != null) {
+            val undone = articleStateProjectionMutex.withLock {
+                account.commit(session) {
+                    localStore.undoCachedRead(local.second).also { ids ->
+                        ids.forEach { projectCachedArticleState(it) }
+                        offlineBulk = null
+                    }
+                }
+            }
+            scheduleArticleStateDelivery()
+            UndoReadResult(undone.size)
+        } else {
+            runtime.requireNetwork()
+            articleRemote.undoRead(id, session).also { account.commit(session) { invalidateBulkRead() } }
+        }
+    }
+
+    private suspend fun invalidateBulkRead() {
+        localStore.invalidateCountSnapshots()
+        localStore.clearAcknowledgedReadStateOverrides()
+        runtime.invalidateByPrefix("feeds")
+        runtime.invalidateByPrefix("categories")
+        runtime.invalidateByPrefix("articles")
+        runtime.invalidateByPrefix("article:")
+        runtime.invalidateByPrefix("search")
+    }
+
+    override suspend fun olderRead(request: OlderReadRequest) = safeCall { session ->
+        articleRemote.olderRead(request, session).also {
+            if (!request.preview) account.commit(session) { invalidateBulkRead() }
+        }
+    }
+
     override suspend fun markAllRead(feedId: String?, categoryId: String?) = safeCall { session ->
         if (!networkMonitor.online.value) {
             return@safeCall withContext(NonCancellable) {
                 val feedIds = cachedScopeFeedIds(feedId, categoryId, session)
+                val undoId = java.util.UUID.randomUUID().toString()
                 val marked = articleStateProjectionMutex.withLock {
                     account.commit(session) {
-                        localStore.queueCachedArticlesRead(feedIds, allFeeds = feedId == null && categoryId == null)
+                        val receipt = mutableMapOf<String, String>()
+                        localStore.queueCachedArticlesRead(feedIds, allFeeds = feedId == null && categoryId == null, receipt = receipt)
+                            .also { offlineBulk = undoId to receipt }
                             .also { ids -> ids.forEach { projectCachedArticleState(it) } }
                     }
                 }
                 scheduleArticleStateDelivery()
-                com.selffeed.android.network.MarkAllReadResponse(marked.size, feedIds)
+                com.selffeed.android.network.MarkAllReadResponse(marked.size, feedIds, undoId.takeIf { marked.isNotEmpty() })
             }
         }
         articleRemote.markAllRead(feedId, categoryId, session = session).also {
-            account.commit(session) {
-                localStore.invalidateCountSnapshots()
-                localStore.clearAcknowledgedReadStateOverrides()
-                runtime.invalidateByPrefix("feeds")
-                runtime.invalidateByPrefix("categories")
-                runtime.invalidateByPrefix("search")
-            }
+            account.commit(session) { invalidateBulkRead() }
         }
     }
 
@@ -1134,7 +1306,8 @@ class RssRepository @Inject constructor(
             scheduleArticleStateDelivery(downloadSaved = saved)
             committed
         }
-        if (saved && networkMonitor.online.value) {
+        if (saved && networkMonitor.online.value) loadDownloads(session)
+        if (saved && networkMonitor.online.value && backgroundAllowed()) {
             if (previous == null) backgroundRefreshArticle(articleId, cacheImages = true, session = session)
             else refreshScope.launch {
                 safeReadCall(session) {
@@ -1208,15 +1381,20 @@ class RssRepository @Inject constructor(
     suspend fun search(query: String): AppResult<ApiListResponse<ArticleListItem>> =
         search(query = query, categoryId = null, cursor = null)
 
+    override fun observePreferences() = localStore.observePreferences()
+
     override suspend fun preferences() = safeReadCall { session ->
         preferencesMutex.withLock {
-            account.commit(session) { localStore.readPreferences() }?.let { cached ->
+            account.commit(session) { localStore.readPreferences()?.also { rememberDownloads(it.reading) } }?.let { cached ->
                 refreshPreferencesInBackground(session)
                 return@withLock cached
             }
             runtime.cachedGet(key = "preferences", ttlMs = PREFERENCES_TTL_MS) {
                 withRetry(session) { settingsRemote.preferences(session = session) }.also {
-                    account.commit(session) { localStore.writePreferences(it) }
+                    account.commit(session) {
+                        localStore.writePreferences(it)
+                        rememberDownloads(it.reading)
+                    }
                 }
             }
         }
@@ -1227,6 +1405,7 @@ class RssRepository @Inject constructor(
             settingsRemote.updatePreferences(request, session = session).also {
                 account.commit(session) {
                     localStore.writePreferences(it)
+                    rememberDownloads(it.reading)
                     runtime.invalidateByPrefix("preferences")
                     runtime.invalidateByPrefix("articles")
                     runtime.invalidateByPrefix("search")
@@ -1469,9 +1648,12 @@ class RssRepository @Inject constructor(
     }
 
     override suspend fun invalidateReadStateCaches(articleId: String?) = account.withSession { session ->
-        // Read state is an overlay; never evict immutable article content or
-        // the visible list for a receipt arriving from another client.
+        // Bulk refreshes reconcile acknowledged flags while preserving pending local choices.
         account.commit(session) {
+            if (articleId == null) {
+                localStore.clearAcknowledgedReadStateOverrides()
+                localStore.invalidateCountSnapshots()
+            }
             runtime.invalidateByPrefix("feeds")
             runtime.invalidateByPrefix("categories")
         }
@@ -1559,6 +1741,10 @@ class RssRepository @Inject constructor(
     }
 
     private fun clearSessionMemory() {
+        offlineSettings = null
+        pendingBodyBytes.set(0)
+        offlineBulk = null
+        historyCache = emptyList()
         synchronized(analyticsSessionLock) {
             completedArticleIds.clear()
             appOpenRecordedOn = null
@@ -1601,13 +1787,13 @@ class RssRepository @Inject constructor(
         }
     }
 
-    private fun scheduleArticleStateDelivery(downloadSaved: Boolean = false) {
+    private fun scheduleArticleStateDelivery(downloadSaved: Boolean = false, retryFailed: Boolean = false, positions: Boolean = false) {
         // The application owns scheduling after Room accepts the edit. A slow
         // WorkManager query must not hold the caller's durable receipt.
         refreshScope.launch {
             try {
-                ArticleStateSyncWorker.kickOnce(imageRequestContext)
-                if (downloadSaved) ArticleStateSyncWorker.kickOnce(imageRequestContext, downloadSaved = true)
+                ArticleStateSyncWorker.kickOnce(imageRequestContext, positions = positions)
+                if (downloadSaved) ArticleStateSyncWorker.kickOnce(imageRequestContext, downloadSaved = true, retryFailed = retryFailed)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -1618,10 +1804,35 @@ class RssRepository @Inject constructor(
 
     // Explicit delivery joins one drain and uses normal authenticated error handling.
     suspend fun flushPendingArticleStateMutations(): Boolean = when (val result = safeCall { session ->
-        articleStateFlushMutex.withLock { drainPendingArticleStateMutations(session) }
+        articleStateFlushMutex.withLock {
+            drainPendingArticleStateMutations(session)
+        }
     }) {
         is AppResult.Success -> result.data
         is AppResult.Error -> false
+    }
+
+    private suspend fun pullOfflinePage(session: ApiSession, saved: Boolean, cursor: String?, manual: Boolean = false) = fetchArticleSnapshot(
+        session,
+        fetch = {
+            if (!manual && !backgroundAllowed()) throw IOException("Background downloads paused")
+            withRetry(session) {
+                articleRemote.articles(
+                    feedId = null,
+                    categoryId = null,
+                    unreadOnly = false,
+                    savedOnly = saved,
+                    sort = "latest",
+                    limit = OFFLINE_SYNC_PAGE_SIZE,
+                    cursor = cursor,
+                    session = session,
+                )
+            }
+        },
+    ) { remotePage ->
+        val effective = localStore.upsertOfflineArticles(remotePage.data)
+        effective.forEach(::applyProjectedStateToCachedDetail)
+        remotePage
     }
 
     override fun scheduleOfflineContentSync() {
@@ -1657,6 +1868,9 @@ class RssRepository @Inject constructor(
     suspend fun syncOfflineContent(): Boolean = offlineContentSyncMutex.withLock {
         val result = safeReadCall { session ->
             runtime.requireNetwork()
+            loadDownloads(session)
+            // Keep Wi-Fi work durable if the process exits before the network changes.
+            if (!backgroundAllowed()) return@safeReadCall offlineSettings?.downloadPolicy == "manual"
             val unmetered = networkMonitor.unmetered.value
             val maxListPages = if (unmetered) OFFLINE_SYNC_UNMETERED_LIST_PAGES else OFFLINE_SYNC_METERED_LIST_PAGES
             val maxDetails = if (unmetered) OFFLINE_SYNC_UNMETERED_DETAILS else OFFLINE_SYNC_METERED_DETAILS
@@ -1699,66 +1913,40 @@ class RssRepository @Inject constructor(
             val faviconSizePx = (24f * imageRequestContext.resources.displayMetrics.density).toInt().coerceAtLeast(24)
             prefetchThumbnailsToDisk(feeds.map { it.faviconUrl }, faviconSizePx, OFFLINE_SYNC_FAVICON_LIMIT)
 
-            // 2. Pull recent article pages across all feeds + saved articles into Room.
+            // Refresh the head every time, then rotate through one older page per pass.
+            // This reaches older bookmarks without downloading the entire library on startup.
             val pulledArticles = mutableListOf<ArticleListItem>()
+            val savedPageFailed = try {
+                val newestSaved = pullOfflinePage(session, saved = true, cursor = null)
+                pulledArticles += newestSaved.data
+                val firstCursor = newestSaved.cursor?.takeIf { newestSaved.hasMore && it.isNotBlank() }
+                val nextCursor = if (firstCursor != null) {
+                    val next = account.commit(session) { localStore.savedBackfillCursor() } ?: firstCursor
+                    val older = pullOfflinePage(session, saved = true, cursor = next)
+                    pulledArticles += older.data
+                    older.cursor?.takeIf { older.hasMore && it.isNotBlank() && it != next }
+                } else {
+                    null
+                }
+                account.commit(session) { localStore.rememberSavedBackfill(nextCursor) }
+                false
+            } catch (error: Exception) {
+                if (error is CancellationException || isAuthenticationLost(error)) throw error
+                if (error is HttpException && error.code() in setOf(400, 409)) {
+                    account.commit(session) { localStore.rememberSavedBackfill(null) }
+                }
+                // Retry saved metadata later while still preparing the normal reading queue.
+                true
+            }
+
             var cursor: String? = null
             for (page in 0 until maxListPages) {
                 currentCoroutineContext().ensureActive()
                 if (!networkMonitor.online.value) return@safeReadCall false
-                val payload = fetchArticleSnapshot(
-                    session,
-                    fetch = {
-                        withRetry(session) {
-                            articleRemote.articles(
-                                feedId = null,
-                                categoryId = null,
-                                unreadOnly = false,
-                                savedOnly = false,
-                                sort = "latest",
-                                limit = OFFLINE_SYNC_PAGE_SIZE,
-                                cursor = cursor,
-                                session = session,
-                            )
-                        }
-                    },
-                ) { remotePage ->
-                    val effective = localStore.upsertOfflineArticles(remotePage.data)
-                    effective.forEach(::applyProjectedStateToCachedDetail)
-                    remotePage
-                }
+                val payload = pullOfflinePage(session, saved = false, cursor = cursor)
                 pulledArticles += payload.data
                 if (!payload.hasMore || payload.cursor.isNullOrBlank()) break
                 cursor = payload.cursor
-            }
-
-            // Also ensure saved articles metadata is present in Room.
-            if (networkMonitor.online.value) {
-                runCatching {
-                    fetchArticleSnapshot(
-                        session,
-                        fetch = {
-                            withRetry(session) {
-                                articleRemote.articles(
-                                    feedId = null,
-                                    categoryId = null,
-                                    unreadOnly = false,
-                                    savedOnly = true,
-                                    sort = "latest",
-                                    limit = OFFLINE_SYNC_PAGE_SIZE,
-                                    cursor = null,
-                                    session = session,
-                                )
-                            }
-                        },
-                    ) { remotePage ->
-                        val effective = localStore.upsertOfflineArticles(remotePage.data)
-                        effective.forEach(::applyProjectedStateToCachedDetail)
-                        remotePage
-                    }
-                }.onSuccess { pulledArticles += it.data }
-                    .onFailure { error ->
-                        if (error is CancellationException || isAuthenticationLost(error)) throw error
-                    }
             }
 
             val thumbnailPixels = imageRequestContext.resources.getDimensionPixelSize(R.dimen.article_thumbnail_size)
@@ -1779,10 +1967,10 @@ class RssRepository @Inject constructor(
                 coroutineScope {
                     missingIds.map { articleId ->
                         async {
-                            if (hitTransientFailure.get() || !networkMonitor.online.value) return@async
+                            if (!backgroundAllowed() || hitTransientFailure.get() || !networkMonitor.online.value) return@async
                             semaphore.withPermit {
                                 currentCoroutineContext().ensureActive()
-                                if (hitTransientFailure.get() || !networkMonitor.online.value) return@withPermit
+                                if (!backgroundAllowed() || hitTransientFailure.get() || !networkMonitor.online.value) return@withPermit
                                 try {
                                     rawFetched += withRetry(session) {
                                         articleRemote.article(articleId, session = session)
@@ -1826,7 +2014,9 @@ class RssRepository @Inject constructor(
                         localStore.recentArticleDetailsForMediaCache(recentDetailsForMedia)
                     }
                 }
-                val detailsForMedia = (fetchedDetails.toList() + recentCached).distinctBy { it.id }
+                val detailsForMedia = (fetchedDetails.toList() + recentCached)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.isSaved }
                 val mediaUrls = detailsForMedia.flatMap { detail ->
                     extractArticleMediaUrls(
                         detail = detail,
@@ -1843,10 +2033,12 @@ class RssRepository @Inject constructor(
                     maxAssetBytes = maxAssetBytes,
                     maxTotalDownloadBytes = maxMediaRunBytes,
                     maxDurationMs = maxMediaDurationMs,
+                    allowed = ::backgroundAllowed,
                 )
             }
 
-            val completed = !hitTransientFailure.get()
+            account.commit(session) { offlineSettings?.let { applyBudget(it) } }
+            val completed = backgroundAllowed() && !savedPageFailed && networkMonitor.online.value && !hitTransientFailure.get()
             if (completed) {
                 lastOfflineSyncCompletedAtMs.set(System.currentTimeMillis())
             }
@@ -1859,18 +2051,46 @@ class RssRepository @Inject constructor(
     }
 
     /** Missing saved bodies are durable work derived from Room, including after a process restart. */
-    suspend fun downloadMissingSavedArticles(): Boolean {
+    suspend fun downloadMissingSavedArticles(retryFailed: Boolean = false): Boolean {
         val result = safeReadCall { session ->
             runtime.requireNetwork()
-            val missing = account.commit(session) { localStore.savedArticleIdsWithoutText() }
+            loadDownloads(session)
+            if (!retryFailed && !backgroundAllowed()) return@safeReadCall offlineSettings?.downloadPolicy == "manual"
             var complete = true
+            if (retryFailed) {
+                // Manual download includes bookmarks made on other devices, even on cellular.
+                var cursor: String? = null
+                val seen = mutableSetOf<String>()
+                try {
+                    do {
+                        val page = pullOfflinePage(session, saved = true, cursor = cursor, manual = true)
+                        cursor = page.cursor?.takeIf { page.hasMore && it.isNotBlank() && seen.add(it) }
+                    } while (cursor != null)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: IOException) {
+                    complete = false
+                } catch (e: HttpException) {
+                    complete = e.code() in 400..499 && e.code() !in setOf(401, 408, 429)
+                }
+            }
+            val missing = account.commit(session) { localStore.savedArticleIdsWithoutText(retryFailed) }
             for (id in missing) {
                 currentCoroutineContext().ensureActive()
+                if (!retryFailed && !backgroundAllowed()) return@safeReadCall false
                 if (account.commit(session) { localStore.readArticleState(id).isSaved } != true) continue
                 try {
-                    val detail = fetchAndStoreArticle(id, session)
+                    var detail = fetchAndStoreArticle(id, session)
+                    if (retryFailed && detail.isSaved && detail.contentStatus == "failed" &&
+                        detail.contentHtml.isNullOrBlank() && detail.contentText.isNullOrBlank()
+                    ) {
+                        val result = articleRemote.enrichArticle(id, session = session)
+                        if (result.success || result.reason == "already_enriched") {
+                            detail = fetchAndStoreArticle(id, session)
+                        }
+                    }
                     if (detail.isSaved) {
-                        account.commit(session) { cacheArticleImages(detail) }
+                        account.commit(session) { cacheArticleImages(detail, manual = retryFailed) }
                         if (detail.contentHtml.isNullOrBlank() && detail.contentText.isNullOrBlank() &&
                             detail.contentStatus != "failed"
                         ) complete = false
@@ -1880,6 +2100,7 @@ class RssRepository @Inject constructor(
                     if (error.code() != 404 && error.code() != 403) throw error
                 }
             }
+            account.commit(session) { offlineSettings?.let { applyBudget(it) } }
             complete
         }
         return when (result) {

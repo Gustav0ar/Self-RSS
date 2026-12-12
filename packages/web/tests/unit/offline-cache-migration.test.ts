@@ -7,6 +7,7 @@ import {
 	hasPendingArticleStateMutation,
 	loadOfflineUser,
 	queueArticleStateMutation,
+	restoreOfflineArticle,
 	restoreQueryClient,
 	setOfflineSessionUser,
 } from '../../src/lib/offline-store';
@@ -88,17 +89,75 @@ afterEach(async () => {
 });
 
 describe('offline cache forward migrations', () => {
-	it('creates a clean version 3 database with a usable durable outbox', async () => {
+	it('creates a clean version 5 database with a usable durable outbox', async () => {
 		await queueArticleStateMutation('read', 'new-article', true);
 		expect(await hasPendingArticleStateMutation('new-article', 'read')).toBe(true);
-		expect((await snapshotDatabase()).version).toBe(3);
+		expect((await snapshotDatabase()).version).toBe(5);
 		expect(await loadOfflineUser()).toBeNull();
 	});
+
+	it.each([3, 4])(
+		'upgrades v%i saved text and summaries without losing offline access or queued edits',
+		async (version) => {
+			const key = `${prefix}:query-cache:${ownerId}:v2`;
+			const outbox = `${prefix}:outbox:${ownerId}:v2`;
+			const body = { id: 'saved', contentText: 'saved text', isSaved: true, contentVersion: 1 };
+			const queue = [{ articleId: 'saved', mutationId: 'pending' }];
+			const detail = {
+				queryKey: ['article', 'saved'],
+				queryHash: JSON.stringify(['article', 'saved']),
+				state: { status: 'success', data: body, dataUpdatedAt: Date.now() },
+			};
+			const index = {
+				...detail,
+				state: {
+					...detail.state,
+					data: {
+						id: 'saved',
+						isSaved: true,
+						contentVersion: 1,
+						readable: true,
+						size: 200,
+						offlineBody: true,
+					},
+				},
+			};
+			await seedDatabase(version, {
+				...(version === 4 ? { [`${key}:body:saved`]: detail } : {}),
+				[outbox]: queue,
+				[key]: {
+					schemaVersion: 2,
+					ownerId,
+					namespace: prefix,
+					persistedAt: Date.now(),
+					bounded: true,
+					state: {
+						mutations: [],
+						queries: [version === 3 ? detail : index],
+					},
+				},
+			});
+			const client = new QueryClient();
+			expect(await restoreQueryClient(client, ownerId)).toBe(true);
+			expect(client.getQueryData(['article', 'saved'])).toBeUndefined();
+			await restoreOfflineArticle(client, 'saved');
+			expect(client.getQueryData(['article', 'saved'])).toEqual(body);
+			const snapshot = await snapshotDatabase();
+			expect(snapshot.version).toBe(5);
+			expect(snapshot.records.get(outbox)).toEqual(queue);
+			expect(snapshot.records.get(key)).toMatchObject({ state: { queries: [] } });
+			expect(snapshot.records.get(`${key}:index:saved`)).toMatchObject({
+				state: { data: { readable: true } },
+			});
+			client.clear();
+		},
+	);
 
 	it('recovers the v1 cache for its recorded owner without creating an offline lease', async () => {
 		await seedDatabase(1, legacyV1);
 		const client = new QueryClient();
 		expect(await restoreQueryClient(client, ownerId)).toBe(true);
+		await restoreOfflineArticle(client, 'legacy-article');
 		expect(client.getQueryData(['article', 'legacy-article'])).toEqual(
 			legacyV1['query-cache-v1'].state.queries[0]?.state.data,
 		);
@@ -106,7 +165,7 @@ describe('offline cache forward migrations', () => {
 		const otherClient = new QueryClient();
 		expect(await restoreQueryClient(otherClient, 'other-reader')).toBe(false);
 		const snapshot = await snapshotDatabase();
-		expect(snapshot.version).toBe(3);
+		expect(snapshot.version).toBe(5);
 		for (const [key, value] of Object.entries(legacyV1))
 			expect(snapshot.records.get(key)).toEqual(value);
 		client.clear();
@@ -117,15 +176,17 @@ describe('offline cache forward migrations', () => {
 		await seedDatabase(2, legacyV2);
 		const client = new QueryClient();
 		expect(await restoreQueryClient(client, ownerId)).toBe(true);
+		await restoreOfflineArticle(client, 'legacy-article');
 		expect(client.getQueryData(['article', 'legacy-article'])).toMatchObject({
 			title: 'Legacy article',
 		});
+		await restoreOfflineArticle(client, 'shared-article');
 		expect(client.getQueryData(['article', 'shared-article'])).toMatchObject({
 			title: 'Current title',
 		});
 		expect(await loadOfflineUser()).toEqual(legacyV1['last-user-v1']);
 		const snapshot = await snapshotDatabase();
-		expect(snapshot.version).toBe(3);
+		expect(snapshot.version).toBe(5);
 		for (const [key, value] of Object.entries(legacyV2)) {
 			if (key !== `${prefix}:query-cache:${ownerId}:v2`)
 				expect(snapshot.records.get(key)).toEqual(value);

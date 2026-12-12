@@ -1,4 +1,6 @@
 import type { Database as BunDatabase } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
+import type { OlderReadInput, ReadingPosition } from '@self-feed/shared';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
@@ -6,8 +8,10 @@ import {
 	articleSaves,
 	articleStateMutations,
 	articleUserStates,
+	userPreferences,
 } from '../db/schema.js';
 import { getFastSqliteClient } from '../db/sqlite-fast.js';
+import { AppError } from '../middleware/errors.js';
 
 export interface ArticleStateMutationResult {
 	state: boolean;
@@ -49,7 +53,7 @@ const FIND_DUPLICATE_MUTATION_SQL = `
 const UPSERT_READ_SQL = `
 	INSERT INTO article_reads (user_id, article_id, source, read_at)
 	VALUES (?, ?, ?, unixepoch())
-	ON CONFLICT(user_id, article_id) DO UPDATE SET source = excluded.source, read_at = excluded.read_at
+	ON CONFLICT(user_id, article_id) DO UPDATE SET source = excluded.source, read_at = excluded.read_at, bulk_id = NULL
 `;
 const DELETE_READ_SQL = 'DELETE FROM article_reads WHERE user_id = ? AND article_id = ?';
 const UPSERT_READ_REV_SQL = `
@@ -88,8 +92,8 @@ const BULK_UPSERT_READ_REV_SQL = `
 		read_revision = read_revision + 1, updated_at = excluded.updated_at
 `;
 const BULK_INSERT_READS_SQL = `
-	INSERT INTO article_reads (user_id, article_id, source, read_at)
-	SELECT ?, value, 'mark_all', unixepoch() FROM json_each(?)
+	INSERT INTO article_reads (user_id, article_id, source, read_at,bulk_id)
+	SELECT ?, value, 'mark_all', unixepoch(), ? FROM json_each(?)
 `;
 
 interface RawDuplicateRow {
@@ -148,6 +152,14 @@ function setArticleStateFast(
 		}
 
 		const conflict = options.baseRevision !== undefined && options.baseRevision !== currentRevision;
+		// A later explicit read owns the flag even when the bulk operation already set it.
+		if (!conflict && kind === 'read' && desired && currentState && source === 'manual') {
+			sqlite
+				.query(
+					"UPDATE article_reads SET bulk_id=NULL,source='manual' WHERE user_id=? AND article_id=? AND bulk_id IS NOT NULL",
+				)
+				.run(userId, articleId);
+		}
 		const changed = !conflict && currentState !== desired;
 		const revision = changed ? currentRevision + 1 : currentRevision;
 		if (changed) {
@@ -234,6 +246,11 @@ export function setArticleReadState(
 		}
 
 		const conflict = options.baseRevision !== undefined && options.baseRevision !== currentRevision;
+		if (!conflict && currentState && read && source === 'manual') {
+			tx.run(
+				sql`UPDATE article_reads SET bulk_id=NULL,source='manual' WHERE user_id=${userId} AND article_id=${articleId} AND bulk_id IS NOT NULL`,
+			);
+		}
 		const changed = !conflict && currentState !== read;
 		const revision = changed ? currentRevision + 1 : currentRevision;
 		if (changed) {
@@ -242,7 +259,7 @@ export function setArticleReadState(
 					.values({ userId, articleId, source })
 					.onConflictDoUpdate({
 						target: [articleReads.userId, articleReads.articleId],
-						set: { source, readAt: new Date() },
+						set: { source, readAt: new Date(), bulkId: null },
 					})
 					.run();
 			} else {
@@ -347,37 +364,79 @@ export function setArticleSavedState(
 	});
 }
 
-export function markArticlesRead(db: Database, userId: string, feedIds: string[]): number {
-	if (feedIds.length === 0) return 0;
-	const sqlite = getFastSqliteClient(db);
+export function markArticlesRead(
+	db: Database,
+	userId: string,
+	feedIds: string[],
+	older?: OlderReadInput & { before: number },
+	undoId?: string,
+) {
+	if (!older && feedIds.length === 0) return 0;
+	const sqlite = older ? null : getFastSqliteClient(db);
 	if (sqlite) {
-		return sqlite.transaction(() => {
-			const rows =
-				feedIds.length === 1
-					? (sqlite.query(UNREAD_BY_SINGLE_FEED_SQL).all(feedIds[0]!, userId) as { id: string }[])
-					: (sqlite.query(UNREAD_BY_MULTI_FEED_SQL).all(JSON.stringify(feedIds), userId) as {
-							id: string;
-						}[]);
-			if (rows.length === 0) return 0;
+		return sqlite
+			.transaction(() => {
+				const rows =
+					feedIds.length === 1
+						? (sqlite.query(UNREAD_BY_SINGLE_FEED_SQL).all(feedIds[0]!, userId) as { id: string }[])
+						: (sqlite.query(UNREAD_BY_MULTI_FEED_SQL).all(JSON.stringify(feedIds), userId) as {
+								id: string;
+							}[]);
+				if (rows.length === 0) return 0;
 
-			const encodedIds = JSON.stringify(rows.map((r) => r.id));
-			sqlite.query(BULK_UPSERT_READ_REV_SQL).run(userId, encodedIds);
-			sqlite.query(BULK_INSERT_READS_SQL).run(userId, encodedIds);
-			return rows.length;
-		})();
+				const encodedIds = JSON.stringify(rows.map((r) => r.id));
+				sqlite.query(BULK_UPSERT_READ_REV_SQL).run(userId, encodedIds);
+				sqlite.query(BULK_INSERT_READS_SQL).run(userId, undoId ?? null, encodedIds);
+				return rows.length;
+			})
+			.immediate();
 	}
-	return db.transaction((tx) => {
-		const unreadIds = tx
-			.all<{ id: string }>(sql`
-				SELECT a.id FROM articles a
-				WHERE a.feed_id IN (SELECT value FROM json_each(${JSON.stringify(feedIds)}))
-				  AND NOT EXISTS (SELECT 1 FROM article_reads r
-				                  WHERE r.user_id = ${userId} AND r.article_id = a.id)
-			`)
-			.map((row) => row.id);
-		if (unreadIds.length === 0) return 0;
+	const apply = (tx: Transaction) => {
+		if (older) {
+			const prefs = tx
+				.select({ reading: userPreferences.reading })
+				.from(userPreferences)
+				.where(eq(userPreferences.userId, userId))
+				.get();
+			if (prefs?.reading?.olderDays !== older.days)
+				throw AppError.conflict('Enable this cutoff in Preferences and review it again.');
+		}
+		const eligible = sql`
+            FROM articles a
+            WHERE a.feed_id IN (SELECT value FROM json_each(${JSON.stringify(feedIds)}))
+              ${older ? sql`AND coalesce(a.published_at, a.fetched_at) < ${older.before}` : sql``}
+              AND NOT EXISTS (SELECT 1 FROM article_reads r
+                              WHERE r.user_id = ${userId} AND r.article_id = a.id)
+        `;
+		// Bind the review to membership and read revisions, not just its count.
+		// The confirming transaction reserves the writer before repeating this check.
+		const unreadIds = older
+			? tx.all<{ id: string; revision: number }>(sql`
+            SELECT a.id, coalesce((SELECT read_revision FROM article_user_states
+                WHERE user_id = ${userId} AND article_id = a.id), 0) AS revision
+            ${eligible} ORDER BY a.id
+        `)
+			: tx.all<{ id: string }>(sql`SELECT a.id ${eligible}`);
+		if (older) {
+			const reviewId = createHash('sha256')
+				.update(
+					JSON.stringify([
+						userId,
+						older.feedId,
+						older.categoryId,
+						older.days,
+						older.before,
+						unreadIds,
+					]),
+				)
+				.digest('hex');
+			if (older.preview) return { count: unreadIds.length, reviewId };
+			if (older.reviewId !== reviewId)
+				throw AppError.conflict('The unread articles changed. Review the selection again.');
+		}
+		if (!unreadIds.length) return 0;
 
-		const encodedIds = JSON.stringify(unreadIds);
+		const encodedIds = JSON.stringify(unreadIds.map((row) => row.id));
 		tx.run(sql`
 			INSERT INTO article_user_states (user_id, article_id, read_revision, updated_at)
 			SELECT ${userId}, value, 1, unixepoch() FROM json_each(${encodedIds}) WHERE true
@@ -385,11 +444,12 @@ export function markArticlesRead(db: Database, userId: string, feedIds: string[]
 				read_revision = read_revision + 1, updated_at = excluded.updated_at
 		`);
 		tx.run(sql`
-			INSERT INTO article_reads (user_id, article_id, source, read_at)
-			SELECT ${userId}, value, 'mark_all', unixepoch() FROM json_each(${encodedIds})
+			INSERT INTO article_reads (user_id, article_id, source, read_at,bulk_id)
+			SELECT ${userId}, value, 'mark_all', unixepoch(), ${undoId ?? null} FROM json_each(${encodedIds})
 		`);
 		return unreadIds.length;
-	});
+	};
+	return db.transaction(apply, { behavior: older?.preview ? 'deferred' : 'immediate' });
 }
 
 export function cleanupArticleStateMutations(
@@ -506,4 +566,35 @@ function mutationResult(
 	conflict: boolean,
 ): ArticleStateMutationResult {
 	return { state, revision, applied: !conflict, changed, conflict, duplicate: false };
+}
+
+export function articleReadingPosition(
+	db: Database,
+	userId: string,
+	articleId: string,
+	position?: ReadingPosition,
+) {
+	if (position) {
+		const recordedAt = Math.min(Date.now(), position.recordedAt ?? Date.now());
+		position = { ...position, recordedAt };
+		db.insert(articleUserStates)
+			.values({ userId, articleId, position, openedAt: recordedAt })
+			.onConflictDoUpdate({
+				target: [articleUserStates.userId, articleUserStates.articleId],
+				set: {
+					position,
+					openedAt: sql`max(coalesce(${articleUserStates.openedAt},0),${recordedAt})`,
+					updatedAt: new Date(),
+				},
+				setWhere: sql`coalesce(json_extract(${articleUserStates.position}, '$.recordedAt'),0) <= ${recordedAt}`,
+			})
+			.run();
+	}
+	return (
+		db
+			.select({ position: articleUserStates.position })
+			.from(articleUserStates)
+			.where(and(eq(articleUserStates.userId, userId), eq(articleUserStates.articleId, articleId)))
+			.get()?.position ?? null
+	);
 }

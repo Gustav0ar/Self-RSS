@@ -4,6 +4,9 @@ package com.selffeed.android.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.selffeed.android.network.ReadingPosition
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -131,7 +134,7 @@ class SessionStore internal constructor(
         } catch (error: Exception) {
             Log.w(TAG, "Legacy session migration failed", error)
         }
-        val needsSchemaInit = (prefs[KEY_SCHEMA_VERSION] ?: 0L) == 0L
+        val needsSchemaInit = (prefs[KEY_SCHEMA_VERSION] ?: 0L) < SESSION_SCHEMA_VERSION
         val needsClientId = prefs[KEY_CLIENT_ID].isNullOrBlank()
         val pendingClientId = if (needsClientId) cachedClientId ?: UUID.randomUUID().toString() else null
         if (needsSchemaInit || needsClientId) {
@@ -141,7 +144,18 @@ class SessionStore internal constructor(
                 if (version == 0L) {
                     // Version 1 adds ownership metadata without rewriting credentials or queued events.
                     mutable[KEY_OWNER_ID] = UUID.randomUUID().toString()
-                    mutable[KEY_SCHEMA_VERSION] = SESSION_SCHEMA_VERSION
+                    mutable[KEY_SCHEMA_VERSION] = 1L
+                }
+                if (version < 2L) {
+                    // Version 2 adds a per-session position journal. Preserve credentials,
+                    // client/owner IDs and all existing queued analytics.
+                    mutable[KEY_READING_POSITIONS] = "{}"
+                    mutable[KEY_SCHEMA_VERSION] = 2L
+                }
+                if (version < 3L) {
+                    // Pending opens are independent of the v2 scroll journal.
+                    mutable[KEY_PENDING_OPENS] = "{}"
+                    mutable[KEY_SCHEMA_VERSION] = 3L
                 }
                 if (mutable[KEY_CLIENT_ID].isNullOrBlank() && pendingClientId != null) {
                     mutable[KEY_CLIENT_ID] = pendingClientId
@@ -194,6 +208,8 @@ class SessionStore internal constructor(
                 prefs.remove(KEY_LAST_AUTHENTICATED_AT)
                 prefs.remove(KEY_FEED_REFRESH_REQUEST_ID)
                 prefs.remove(KEY_PRODUCT_ANALYTICS_EVENTS)
+                prefs.remove(KEY_READING_POSITIONS)
+                prefs.remove(KEY_PENDING_OPENS)
                 prefs[KEY_OWNER_ID] = ownerId
             }
             synchronized(cacheLock) {
@@ -361,6 +377,8 @@ class SessionStore internal constructor(
                     prefs.remove(KEY_REFRESH_COOKIE)
                     prefs.remove(KEY_FEED_REFRESH_REQUEST_ID)
                     prefs.remove(KEY_PRODUCT_ANALYTICS_EVENTS)
+                    prefs.remove(KEY_READING_POSITIONS)
+                    prefs.remove(KEY_PENDING_OPENS)
                     prefs.remove(KEY_LAST_AUTHENTICATED_AT)
                 }
             }
@@ -557,6 +575,58 @@ class SessionStore internal constructor(
 
     private fun defaultApiBaseUrl(): String = normalizeApiServerHost(BuildConfig.API_BASE_URL)
 
+    @Serializable
+    internal data class Bookmark(val position: ReadingPosition, val pending: Boolean)
+
+    private fun positions(prefs: Preferences): Map<String, Bookmark> =
+        Json.decodeFromString(prefs[KEY_READING_POSITIONS] ?: "{}")
+
+    internal suspend fun pendingOpens(): Map<String, Long> =
+        Json.decodeFromString(dataStore.data.first()[KEY_PENDING_OPENS] ?: "{}")
+
+    internal suspend fun recordOpen(id: String, at: Long, delivered: Boolean = false) {
+        dataStore.edit { prefs ->
+            val rows = Json.decodeFromString<MutableMap<String, Long>>(prefs[KEY_PENDING_OPENS] ?: "{}")
+            if (delivered) {
+                if (rows[id] != at) return@edit
+                rows.remove(id)
+            } else {
+                rows[id] = at
+                // Only the most recent 50 distinct opens can appear in History.
+                if (rows.size > 50) rows.remove(rows.minBy { it.value }.key)
+            }
+            prefs[KEY_PENDING_OPENS] = Json.encodeToString(rows)
+        }
+    }
+
+    internal suspend fun readingPositions() = withContext(ioDispatcher) {
+        positions(dataStore.data.first())
+    }
+
+    internal suspend fun storePosition(
+        id: String,
+        position: ReadingPosition?,
+        pending: Boolean,
+        expected: Long? = null,
+    ) = withContext(ioDispatcher) {
+        dataStore.edit { prefs ->
+            val rows = positions(prefs).toMutableMap()
+            val current = rows[id]
+            if (expected != null && current?.position?.recordedAt != expected) return@edit
+            if (expected == null && !pending && current?.pending == true) return@edit
+            // Acknowledgements use server time. Only compare edits from the same clock.
+            if (expected == null && position != null && current?.pending == pending &&
+                (current.position.recordedAt ?: 0) > (position.recordedAt ?: 0)
+            ) return@edit
+            rows.remove(id)
+            if (position != null) rows[id] = Bookmark(position, pending)
+            val synced = rows.filterValues { !it.pending }.keys
+            for (old in synced.take((synced.size - 500).coerceAtLeast(0))) rows.remove(old)
+            prefs[KEY_READING_POSITIONS] = Json.encodeToString(rows)
+        }
+        Unit
+    }
+
     private fun decodeProductAnalyticsEvents(value: String?): List<ProductAnalyticsEvent> =
         value.orEmpty().lineSequence().mapNotNull { line ->
             val parts = line.split(':', limit = 3)
@@ -582,7 +652,7 @@ class SessionStore internal constructor(
         private val PRODUCT_ANALYTICS_EVENT_TYPES =
             setOf("app_opened", "offline_restore", "article_completed")
 
-        private const val SESSION_SCHEMA_VERSION = 1L
+        private const val SESSION_SCHEMA_VERSION = 3L
         private val KEY_SCHEMA_VERSION = longPreferencesKey("session_schema_version")
         private val KEY_OWNER_ID = stringPreferencesKey("session_owner_id")
         private val KEY_ACCESS_TOKEN = stringPreferencesKey("access_token")
@@ -590,6 +660,8 @@ class SessionStore internal constructor(
         private val KEY_CLIENT_ID = stringPreferencesKey("client_id")
         private val KEY_API_BASE_URL = stringPreferencesKey("api_base_url")
         private val KEY_FEED_REFRESH_REQUEST_ID = stringPreferencesKey("feed_refresh_request_id")
+        private val KEY_PENDING_OPENS = stringPreferencesKey("pending_article_opens")
+        private val KEY_READING_POSITIONS = stringPreferencesKey("reading_positions")
         private val KEY_PRODUCT_ANALYTICS_EVENTS = stringPreferencesKey("product_analytics_events")
         private val KEY_LAST_AUTHENTICATED_AT = longPreferencesKey("last_authenticated_at")
         private val KEY_LEGACY_SESSION_MIGRATED = stringPreferencesKey("legacy_session_migrated")

@@ -80,6 +80,7 @@ class AuthenticationSessionTest {
         val client = NetworkModule.provideOkHttpClient(context, store, coordinator)
         val api = NetworkModule.provideApi(client, moshi, store)
         val monitor = mockk<NetworkMonitor> {
+            every { wifiChanges } returns kotlinx.coroutines.flow.emptyFlow()
             every { online } returns MutableStateFlow(false)
         }
         val backgroundJob = kotlinx.coroutines.SupervisorJob()

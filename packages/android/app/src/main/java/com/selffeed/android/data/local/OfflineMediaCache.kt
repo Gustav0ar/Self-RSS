@@ -52,7 +52,7 @@ data class OfflineMediaCacheStats(
 class OfflineMediaCache(
     private val rootDir: File,
     private val httpClientProvider: () -> OkHttpClient = { sharedMediaHttpClient },
-    private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+    @Volatile private var maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val defaultMaxAssetBytes: Long = DEFAULT_MAX_ASSET_BYTES,
 ) {
@@ -218,6 +218,7 @@ class OfflineMediaCache(
         maxAssetBytes: Long = defaultMaxAssetBytes,
         maxTotalDownloadBytes: Long = Long.MAX_VALUE,
         maxDurationMs: Long = Long.MAX_VALUE,
+        allowed: () -> Boolean = { true },
     ): Int {
         val distinctUrls = urls.asSequence()
             .mapNotNull(::normalizeCacheableUrl)
@@ -240,6 +241,7 @@ class OfflineMediaCache(
                         if (System.currentTimeMillis() >= deadlineMs) return@async
                         semaphore.withPermit {
                             currentCoroutineContext().ensureActive()
+                            if (!allowed()) return@withPermit
                             if (System.currentTimeMillis() >= deadlineMs) return@withPermit
                             val remaining = maxTotalDownloadBytes - downloadedBytes.get()
                             if (remaining <= 0L) return@withPermit
@@ -307,6 +309,11 @@ class OfflineMediaCache(
         recordPresentFile(key, data)
         touchIfStale(key, data)
         return data
+    }
+
+    suspend fun setBudget(bytes: Long) = withContext(Dispatchers.IO) {
+        maxTotalBytes = bytes.coerceAtLeast(0)
+        pruneIfNeeded(force = true)
     }
 
     /** Computes current cached media file count and byte usage on disk. */
@@ -397,7 +404,7 @@ class OfflineMediaCache(
 
             recordPresentFile(key, dataTarget)
             if (writesSincePrune.incrementAndGet() >= PRUNE_EVERY_N_WRITES) {
-                pruneIfNeeded(force = false)
+                pruneIfNeeded(force = maxTotalBytes < DEFAULT_MAX_TOTAL_BYTES)
             }
             return totalBytes
         }

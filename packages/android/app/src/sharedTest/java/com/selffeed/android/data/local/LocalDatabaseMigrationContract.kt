@@ -367,6 +367,39 @@ abstract class LocalDatabaseMigrationContract {
     }
 
     @Test
+    fun version13AddsStoryLinksWithoutReplacingMetadataOfflineBodiesOrQueuedEdits() {
+        val name = "article-links-v13"
+        helper.createDatabase(name, 13).use { db ->
+            db.execSQL("INSERT INTO current_local_owner VALUES ('current','owner','https://example.invalid','u')")
+            db.execSQL("""
+                INSERT INTO articles (id,feedId,feedTitle,title,isRead,isSaved,contentStatus,contentVersion)
+                VALUES ('a','f','Feed','Story',0,1,'full_ready',2)
+            """.trimIndent())
+            db.execSQL("INSERT INTO article_details(id,feedId,payloadJson,writtenAt) VALUES ('a','f','cached',100)")
+            db.execSQL("""
+                INSERT INTO pending_saved_state_mutations(articleId,saved,mutationId,baseRevision,previousState,updatedAt)
+                VALUES ('a',1,'queued',3,0,101)
+            """.trimIndent())
+        }
+        helper.runMigrationsAndValidate(name, LOCAL_DATABASE_VERSION, true, *LOCAL_DATABASE_MIGRATIONS).use { db ->
+            db.query("""
+                SELECT a.canonicalUrl, a.title, a.isSaved, d.payloadJson, s.mutationId, o.ownerId
+                FROM articles a JOIN article_details d ON a.id=d.id
+                JOIN pending_saved_state_mutations s ON a.id=s.articleId CROSS JOIN current_local_owner o
+                WHERE a.id='a'
+            """.trimIndent()).use {
+                assertTrue(it.moveToFirst())
+                assertTrue(it.isNull(0))
+                assertEquals("Story", it.getString(1))
+                assertEquals(1, it.getInt(2))
+                assertEquals("cached", it.getString(3))
+                assertEquals("queued", it.getString(4))
+                assertEquals("owner", it.getString(5))
+            }
+        }
+    }
+
+    @Test
     fun version12MigratesWithArticleCompositeIndexesAndPreservesData() {
         val name = "article-composite-indexes-v12"
         helper.createDatabase(name, 12).use { database ->
@@ -423,6 +456,23 @@ abstract class LocalDatabaseMigrationContract {
     }
 
     @Test
+    fun version14BackfillsReadableTextAndUtf8SizeWithoutRewritingSavedBodies() {
+        val name = "article-text-metadata-v14"
+        val raw = """{"id":"story","feedId":"feed","guid":"story","title":"☕","hash":"x","feedTitle":"Test","isRead":false,"isSaved":true,"contentText":"${"é".repeat(265000)}"}"""
+        helper.createDatabase(name, 14).use { db ->
+            db.execSQL("INSERT INTO article_details(id, feedId, payloadJson, writtenAt) VALUES ('story','feed',?,100)", arrayOf(raw))
+        }
+        helper.runMigrationsAndValidate(name, LOCAL_DATABASE_VERSION, true, *LOCAL_DATABASE_MIGRATIONS).use { db ->
+            db.query("SELECT payloadJson, payloadBytes, textState FROM article_details WHERE id='story'").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(raw, it.getString(0))
+                assertEquals(raw.toByteArray().size, it.getInt(1))
+                assertEquals("READABLE", it.getString(2))
+            }
+        }
+    }
+
+    @Test
     fun everySupportedUpgradePreservesExistingRowsAndCachedBytes() {
         for (version in 1 until LOCAL_DATABASE_VERSION) {
             val name = "populated-migration-$version"
@@ -456,7 +506,7 @@ abstract class LocalDatabaseMigrationContract {
 
     @Test
     fun cleanProductionDatabaseMatchesTheExportedSchemaAndReopens() {
-        val name = "clean-owner-schema"
+        val name = "clean-owner-schema-${java.util.UUID.randomUUID()}"
         val created = Room.databaseBuilder(ApplicationProvider.getApplicationContext(), LocalDatabase::class.java, name)
             .addMigrations(*LOCAL_DATABASE_MIGRATIONS).build()
         try {

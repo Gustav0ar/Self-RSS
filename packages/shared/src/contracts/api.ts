@@ -176,6 +176,21 @@ export type ArticleStateSnapshot = Required<
 	Pick<ArticleListItem, 'id' | 'isRead' | 'isSaved' | 'readRevision' | 'savedRevision'>
 >;
 
+export const ARTICLE_MUTATION_BATCH_LIMIT = 20;
+
+export interface ArticleStateMutationResponse {
+	conflict: boolean;
+	read?: boolean;
+	saved?: boolean;
+	revision: number;
+}
+
+export interface ArticleMutationAck {
+	mutationId: string;
+	/** Null for missing or unowned articles. */
+	result: ArticleStateMutationResponse | null;
+}
+
 export interface ArticleStateLookupResponse {
 	states: ArticleStateSnapshot[];
 	/** Missing and unowned IDs are indistinguishable. Absence is not a false state. */
@@ -284,6 +299,7 @@ export interface FeedHealthUpdatedEvent {
 }
 
 export type RealtimeEvent =
+	| { type: 'articles.read_changed'; eventId: string; updatedAt: string; clientId: string | null }
 	| ArticleReadStateChangedEvent
 	| ArticleSavedStateChangedEvent
 	| ArticlesMarkedReadEvent

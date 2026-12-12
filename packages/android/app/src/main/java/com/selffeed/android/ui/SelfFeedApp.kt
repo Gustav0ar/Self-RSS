@@ -136,6 +136,7 @@ import com.selffeed.android.ui.components.LocalServerAccessButton
 import com.selffeed.android.R
 import com.selffeed.android.network.ArticleDetail
 import com.selffeed.android.network.ArticleListItem
+import com.selffeed.android.data.repository.SavedCoverage
 import com.selffeed.android.network.toArticleListItem
 import com.selffeed.android.network.CategoryWithCounts
 import com.selffeed.android.network.FeedWithCounts
@@ -363,7 +364,43 @@ fun SelfFeedApp(
     // Keeping it above list/detail navigation preserves the exact viewport
     // when the list pane leaves composition while the reader is open.
     val articleListState = rememberLazyListState()
-    val articleSnapshot = articlePagingItems.itemSnapshotList.items
+    val rawSnapshot = articlePagingItems.itemSnapshotList.items
+    val reading = activeReading(state.settings.preferences?.reading ?: com.selffeed.android.network.ReadingSettings())
+    var expanded by remember(selectedFeedId, selectedCategoryId, state.articles.savedOnly) {
+        mutableStateOf(emptySet<String>())
+    }
+    val controls = LocalReadingControls.current
+    val coverage = if (state.articles.savedOnly && controls != null) {
+        controls.coverage.collectAsStateWithLifecycle(initialValue = SavedCoverage(emptySet(), 0)).value
+    } else null
+    var onlyDownloads by remember(state.articles.savedOnly) { mutableStateOf(false) }
+    val offlineIds = coverage?.availableIds?.takeIf { onlyDownloads }
+    val projection = remember(rawSnapshot, reading, expanded, offlineIds) {
+        val rows = if (offlineIds == null) rawSnapshot else rawSnapshot.filter { it.id in offlineIds }
+        projectStories(rows, reading, expanded)
+    }
+    androidx.compose.runtime.DisposableEffect(controls, projection.copies) {
+        controls?.onGroups?.invoke(projection.copies)
+        onDispose { controls?.onGroups?.invoke(emptyMap()) }
+    }
+    val queueHeader: (@Composable () -> Unit)? = when {
+        coverage != null -> {
+            { SavedDownloadStatus(coverage, !state.isOnline, onlyDownloads) { onlyDownloads = !onlyDownloads } }
+        }
+        controls != null && !state.articles.savedOnly &&
+            (selectedFeedId == null && selectedCategoryId == null || state.isOnline && reading.olderDays > 0) -> {
+            {
+                Column {
+                    if (selectedFeedId == null && selectedCategoryId == null) {
+                        HistoryPanel(controls, reading, state.isOnline, selectedArticle?.id, actions.onOpenArticle)
+                    }
+                    if (state.isOnline && reading.olderDays > 0) OlderReadButton(selectedFeedId, selectedCategoryId)
+                }
+            }
+        }
+        else -> null
+    }
+    val articleSnapshot = projection.items
     val articleRefreshState = articlePagingItems.loadState.refresh
     LaunchedEffect(articleSnapshot, articleRefreshState) {
         // A completed Paging generation is authoritative even when it is
@@ -477,6 +514,7 @@ fun SelfFeedApp(
         emptyMap()
     }
     val searchTabState = remember(
+        reading,
         searchArticleStates,
         state.search.query,
         state.search.results,
@@ -492,7 +530,7 @@ fun SelfFeedApp(
     ) {
         SearchTabState(
             query = state.search.query,
-            results = state.search.results.map { it.withArticleFlags(searchArticleStates[it.id]) },
+            results = state.search.results.withoutMuted(reading).map { it.withArticleFlags(searchArticleStates[it.id]) },
             selectedArticleId = selectedArticle?.id,
             hasMoreResults = state.search.hasMore,
             loadingResults = state.search.loading,
@@ -505,6 +543,7 @@ fun SelfFeedApp(
         )
     }
     val settingsTabState = remember(
+        state.feeds.feeds,
         state.settings.preferences,
         state.settings.preferencesLoading,
         state.settings.preferencesLoadError,
@@ -517,6 +556,7 @@ fun SelfFeedApp(
         state.auth.passwordChangeGeneration,
     ) {
         SettingsTabState(
+            feeds = state.feeds.feeds,
             preferences = state.settings.preferences,
             preferencesLoading = state.settings.preferencesLoading,
             preferencesLoadError = state.settings.preferencesLoadError,
@@ -747,6 +787,9 @@ fun SelfFeedApp(
                             ArticleSyncStatusLine(state.isOnline, pendingArticleChanges, onRetryPendingChanges)
                         }
                     }
+                    state.articles.undo?.let { receipt ->
+                        if (controls != null) UndoLine(receipt, controls.undo)
+                    }
                     AppBottomBar(
                         activeTab = activeTab,
                         onTabSelected = { tab ->
@@ -803,6 +846,13 @@ fun SelfFeedApp(
                                         state = articleTabState,
                                         actions = immediateArticleActions,
                                         pagedArticles = articlePagingItems,
+                                        presented = articleSnapshot,
+                                        sourceCounts = projection.counts,
+                                        expanded = expanded,
+                                        onToggleSources = { id ->
+                                            expanded = if (id in expanded) expanded - id else expanded + id
+                                        },
+                                        queueHeader = queueHeader,
                                         listState = articleListState,
                                         observeOfflineText = scopedOfflineText,
                                     )

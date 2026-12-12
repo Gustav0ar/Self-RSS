@@ -150,6 +150,7 @@ class RssRepositoryTest {
         networkMonitor = mockk(relaxed = true)
         onlineState = MutableStateFlow(true)
         every { networkMonitor.online } returns onlineState
+        every { networkMonitor.wifiChanges } returns kotlinx.coroutines.flow.emptyFlow()
         every { networkMonitor.unmetered } returns onlineState
         repository = RssRepository(
             authRemote = AuthRemoteDataSource(api),
@@ -1251,6 +1252,7 @@ class RssRepositoryTest {
 
     @Test
     fun `prefetchHeroImages decodes at the list thumbnail size`() = runTest {
+        repository.prepareSession()
         onlineState.value = true
         val urls = listOf("https://example.com/a.jpg")
         repository.prefetchHeroImages(urls)
@@ -1264,7 +1266,8 @@ class RssRepositoryTest {
     }
 
     @Test
-    fun `prefetchHeroImages dedupes and trims to the configured cap`() {
+    fun `prefetchHeroImages dedupes and trims to the configured cap`() = runTest {
+        repository.prepareSession()
         onlineState.value = true
         val urls = (1..20).map { "https://example.com/$it.jpg" } +
             // Duplicates that should be collapsed by distinct().
@@ -2192,10 +2195,17 @@ class RssRepositoryTest {
         ), null, false), true)
         onlineState.value = false
         val result = repository.markAllRead("selected", null)
-        assertEquals(AppResult.Success(MarkAllReadResponse(1, listOf("selected"))), result)
+        val receipt = (result as AppResult.Success).data
+        assertEquals(1, receipt.markedCount)
+        assertEquals(listOf("selected"), receipt.feedIds)
         assertEquals(listOf("one"), localStore.readPendingReadStateMutations().map { it.articleId })
         assertEquals(true, localStore.readArticleState("one").isRead)
         assertEquals(false, localStore.readArticleState("other").isRead)
+        val undo = repository.undoRead(requireNotNull(receipt.undoId)) as AppResult.Success
+        assertEquals(1, undo.data.count)
+        assertEquals(false, localStore.readArticleState("one").isRead)
+        assertEquals(true, localStore.readArticleState("already-read").isRead)
+        assertEquals(false, localStore.readPendingReadStateMutations().single().read)
         coVerify(exactly = 0) { api.markAllRead(any(), session = any()) }
     }
 

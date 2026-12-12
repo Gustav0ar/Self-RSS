@@ -1,4 +1,5 @@
 import type { Database as BunDatabase } from 'bun:sqlite';
+import type { OlderReadInput } from '@self-feed/shared';
 import { and, eq, inArray, lt, ne, type SQL, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
@@ -10,6 +11,7 @@ import {
 	feeds,
 } from '../db/schema.js';
 import { decodeArticleCursor } from '../utils/article-cursor.js';
+import { ArticleActivity } from './article-activity.js';
 import {
 	type EnrichedContentReplacement,
 	type EnrichmentAttempt,
@@ -45,10 +47,13 @@ import {
 export type { ArticleScope } from './article-query.helpers.js';
 
 export class ArticleRepository {
+	readonly activity: ArticleActivity;
 	constructor(
 		private db: Database,
 		private rawDb?: BunDatabase,
-	) {}
+	) {
+		this.activity = new ArticleActivity(db);
+	}
 
 	private selectArticleListPage(
 		userId: string,
@@ -321,8 +326,13 @@ export class ArticleRepository {
 		return setArticleSavedState(this.db, userId, articleId, saved, options);
 	}
 
-	async markAllRead(userId: string, feedIds: string[]) {
-		return markArticlesRead(this.db, userId, feedIds);
+	async markAllRead(
+		userId: string,
+		feedIds: string[],
+		older?: OlderReadInput & { before: number },
+		undoId?: string,
+	) {
+		return markArticlesRead(this.db, userId, feedIds, older, undoId);
 	}
 
 	cleanupStateMutationHistory(cutoff: Date, batchSize: number) {
@@ -591,46 +601,32 @@ export class ArticleRepository {
 		});
 	}
 
-	/**
-	 * Delete articles older than the specified number of days that have neither been read nor saved.
-	 * When dryRun is true, returns the count of articles that would be deleted without
-	 * actually deleting them. This is useful for safely previewing cleanup impact.
-	 */
-	async deleteOlderThan(days: number, dryRun = false) {
-		if (dryRun) {
-			return this.countOlderThan(days);
-		}
+	// Preserve unfinished progress and use the last open as a fresh retention window.
+	private expiredArticles(days: number) {
 		const cutoff = sql`unixepoch('now', '-' || ${days} || ' days')`;
-		const result = await this.db
-			.delete(articles)
-			.where(
-				and(
-					lt(articles.fetchedAt, cutoff),
-					sql`${articles.id} NOT IN (SELECT article_id FROM article_reads)`,
-					sql`${articles.id} NOT IN (SELECT article_id FROM article_saves)`,
-				),
-			)
-			.returning({ id: articles.id });
-		return result.length;
+		return and(
+			lt(articles.fetchedAt, cutoff),
+			sql`${articles.id} NOT IN (SELECT article_id FROM article_reads)`,
+			sql`${articles.id} NOT IN (SELECT article_id FROM article_saves)`,
+			sql`NOT EXISTS (SELECT 1 FROM article_user_states s WHERE s.article_id=${articles.id} AND
+                (s.opened_at >= ${cutoff}*1000 OR (json_valid(s.position) AND json_extract(s.position,'$.fraction') >= 0.02 AND json_extract(s.position,'$.fraction') < 0.99)))`,
+		);
 	}
 
-	/**
-	 * Count articles that would be deleted by retention cleanup.
-	 * Returns the number of unread, unsaved articles older than the cutoff date.
-	 * This is always a read-only operation.
-	 */
+	async deleteOlderThan(days: number, dryRun = false) {
+		if (dryRun) return this.countOlderThan(days);
+		const removed = await this.db
+			.delete(articles)
+			.where(this.expiredArticles(days))
+			.returning({ id: articles.id });
+		return removed.length;
+	}
+
 	async countOlderThan(days: number) {
-		const cutoff = sql`unixepoch('now', '-' || ${days} || ' days')`;
-		const result = await this.db
+		const rows = await this.db
 			.select({ count: sql<number>`count(*)` })
 			.from(articles)
-			.where(
-				and(
-					lt(articles.fetchedAt, cutoff),
-					sql`${articles.id} NOT IN (SELECT article_id FROM article_reads)`,
-					sql`${articles.id} NOT IN (SELECT article_id FROM article_saves)`,
-				),
-			);
-		return result[0]?.count ?? 0;
+			.where(this.expiredArticles(days));
+		return rows[0]?.count ?? 0;
 	}
 }

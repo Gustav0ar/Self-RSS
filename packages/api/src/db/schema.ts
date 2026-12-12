@@ -1,3 +1,4 @@
+import type { ReadingSettings } from '@self-feed/shared';
 import { desc, relations, sql } from 'drizzle-orm';
 import {
 	type AnySQLiteColumn,
@@ -18,6 +19,10 @@ const uuidPrimaryKey = (name: string) =>
 		.$defaultFn(() => crypto.randomUUID());
 const boolean = (name: string) => integer(name, { mode: 'boolean' });
 const timestamp = (name: string) => integer(name, { mode: 'timestamp' });
+const timestampNow = (name: string) =>
+	timestamp(name)
+		.notNull()
+		.$defaultFn(() => new Date());
 const nonNullIndex = (name: string, col: AnySQLiteColumn) =>
 	index(name).on(col).where(sql`${col} IS NOT NULL`);
 
@@ -29,12 +34,8 @@ export const users = sqliteTable('users', {
 	passwordHash: text('password_hash').notNull(),
 	role: text('role').notNull().default('user'),
 	isActive: boolean('is_active').notNull().default(true),
-	createdAt: timestamp('created_at')
-		.notNull()
-		.$defaultFn(() => new Date()),
-	updatedAt: timestamp('updated_at')
-		.notNull()
-		.$defaultFn(() => new Date()),
+	createdAt: timestampNow('created_at'),
+	updatedAt: timestampNow('updated_at'),
 });
 
 export const usersRelations = relations(users, ({ one, many }) => ({
@@ -66,12 +67,8 @@ export const authSessions = sqliteTable(
 		deviceName: text('device_name').notNull().default('Unknown device'),
 		userAgent: text('user_agent'),
 		ipAddress: text('ip_address'),
-		createdAt: timestamp('created_at')
-			.notNull()
-			.$defaultFn(() => new Date()),
-		lastSeenAt: timestamp('last_seen_at')
-			.notNull()
-			.$defaultFn(() => new Date()),
+		createdAt: timestampNow('created_at'),
+		lastSeenAt: timestampNow('last_seen_at'),
 		rotatedAt: timestamp('rotated_at')
 			.notNull()
 			.$defaultFn(() => new Date()),
@@ -132,6 +129,7 @@ export const userPreferences = sqliteTable('user_preferences', {
 	hideRead: boolean('hide_read').notNull().default(false),
 	keyboardShortcutsEnabled: boolean('keyboard_shortcuts_enabled').notNull().default(true),
 	autoMarkReadMode: text('auto_mark_read_mode').notNull().default('on_navigate'),
+	reading: text('reading', { mode: 'json' }).$type<ReadingSettings>(),
 	accentColor: text('accent_color').notNull().default('indigo'),
 	createdAt: timestamp('created_at')
 		.notNull()
@@ -457,6 +455,7 @@ export const articleReads = sqliteTable(
 		articleId: uuid('article_id')
 			.notNull()
 			.references(() => articles.id, { onDelete: 'cascade' }),
+		bulkId: text('bulk_id'),
 		readAt: timestamp('read_at')
 			.notNull()
 			.$defaultFn(() => new Date()),
@@ -464,6 +463,7 @@ export const articleReads = sqliteTable(
 	},
 	(t) => [
 		uniqueIndex('article_reads_pk').on(t.userId, t.articleId),
+		index('article_reads_bulk_idx').on(t.userId, t.bulkId),
 		index('article_reads_user_id_idx').on(t.userId),
 		index('article_reads_article_id_idx').on(t.articleId),
 	],

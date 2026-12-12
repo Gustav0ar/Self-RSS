@@ -99,6 +99,7 @@ class RepositoryAccountOwnershipTest {
 
     private fun repository(api: RssApi): RssRepository {
         val monitor = mockk<NetworkMonitor> {
+            every { wifiChanges } returns kotlinx.coroutines.flow.emptyFlow()
             every { online } returns this@RepositoryAccountOwnershipTest.online
             every { unmetered } returns MutableStateFlow(false)
         }

@@ -59,7 +59,7 @@ async function run() {
 	const metrics = JSON.parse(readFileSync(tmpOut, 'utf8')) as BenchmarkMetric[];
 	rmSync(tmpOut, { force: true });
 
-	printMetricTable(`Android Mobile Benchmark (${label})`, metrics);
+	printMetricTable(`Android host JVM benchmark (Robolectric) (${label})`, metrics);
 
 	const result = {
 		suite: 'android' as const,
@@ -67,6 +67,7 @@ async function run() {
 		gitSha: gitSha(),
 		timestamp: new Date().toISOString(),
 		environment: {
+			runner: 'Robolectric',
 			javaHome: process.env.JAVA_HOME ?? defaultJavaHome,
 		},
 		metrics,

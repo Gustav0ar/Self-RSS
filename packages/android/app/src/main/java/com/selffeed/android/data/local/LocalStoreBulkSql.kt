@@ -12,7 +12,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * on `execSQL`, so Flow/Paging observers remain fully reactive.
  */
 internal object LocalStoreBulkSql {
-    private const val ARTICLES_CHUNK = 64 // 64 * 14 = 896 params
+    private const val ARTICLES_CHUNK = 64 // 64 * 15 = 960 params
     private const val QUERY_ENTRIES_CHUNK = 300 // 300 * 3 = 900 params
     private const val FTS_CHUNK = 225 // 225 * 4 = 900 params
     private const val REVISIONS_CHUNK = 110 // 110 * 8 = 880 params
@@ -52,11 +52,11 @@ internal object LocalStoreBulkSql {
                 append(
                     "INSERT OR REPLACE INTO `articles` " +
                         "(`id`,`feedId`,`feedTitle`,`feedFaviconUrl`,`title`,`author`,`excerpt`," +
-                        "`heroImageUrl`,`publishedAt`,`displayedAt`,`isRead`,`isSaved`,`contentStatus`,`contentVersion`) VALUES ",
+                        "`heroImageUrl`,`publishedAt`,`displayedAt`,`isRead`,`isSaved`,`contentStatus`,`contentVersion`,`canonicalUrl`) VALUES ",
                 )
-                appendPlaceholders(this, count, 14)
+                appendPlaceholders(this, count, 15)
             }.toString()
-            val args = arrayOfNulls<Any>(count * 14)
+            val args = arrayOfNulls<Any>(count * 15)
             var idx = 0
             for (i in start until end) {
                 val item = items[i]
@@ -74,6 +74,7 @@ internal object LocalStoreBulkSql {
                 args[idx++] = boolInt(item.isSaved)
                 args[idx++] = item.contentStatus
                 args[idx++] = item.contentVersion
+                args[idx++] = item.canonicalUrl
             }
             db.execSQL(sql, args)
             start = end

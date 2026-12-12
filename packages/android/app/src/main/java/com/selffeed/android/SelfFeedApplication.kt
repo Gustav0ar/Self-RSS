@@ -57,6 +57,7 @@ class SelfFeedApplication : Application(), SingletonImageLoader.Factory, WorkCon
                 FeedSyncWorker.ensureScheduled(this@SelfFeedApplication)
                 ArticleStateSyncWorker.ensureScheduled(this@SelfFeedApplication)
                 ArticleStateSyncWorker.ensureScheduled(this@SelfFeedApplication, downloadSaved = true)
+                ArticleStateSyncWorker.ensureScheduled(this@SelfFeedApplication, positions = true)
                 OfflineContentSyncWorker.ensureScheduled(this@SelfFeedApplication)
             }
         }

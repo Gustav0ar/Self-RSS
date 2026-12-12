@@ -110,6 +110,9 @@ fun SearchTab(
                     },
                     shape = RoundedCornerShape(20.dp),
                 )
+                com.selffeed.android.ui.SavedSearches(queryState.text.toString().trim()) { text ->
+                    queryState.edit { replace(0, length, text) }
+                }
                 if (state.currentCategoryAvailable) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

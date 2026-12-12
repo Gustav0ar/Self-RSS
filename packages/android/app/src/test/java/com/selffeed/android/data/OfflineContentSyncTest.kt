@@ -15,6 +15,8 @@ import com.selffeed.android.data.remote.SettingsRemoteDataSource
 import com.selffeed.android.network.ApiListResponse
 import com.selffeed.android.network.ArticleDetail
 import com.selffeed.android.network.ArticleListItem
+import com.selffeed.android.network.ReadingSettings
+import com.selffeed.android.network.UserPreferences
 import com.selffeed.android.network.NetworkModule
 import com.selffeed.android.network.NetworkMonitor
 import com.selffeed.android.network.SessionRefreshCoordinator
@@ -23,6 +25,8 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
+import com.selffeed.android.data.repository.SavedCoverage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -60,6 +64,7 @@ class OfflineContentSyncTest {
     private lateinit var mediaCache: OfflineMediaCache
     private lateinit var repository: RssRepository
 
+    private val wifiFlow = MutableStateFlow(false)
     private val onlineFlow = MutableStateFlow(true)
     private val unmeteredFlow = MutableStateFlow(true)
     private val articleRemote = mockk<ArticleRemoteDataSource>(relaxed = true)
@@ -105,11 +110,15 @@ class OfflineContentSyncTest {
         every { sessionStore.getRefreshCookie() } returns "rss_refresh_token=abc"
 
         val networkMonitor = object : NetworkMonitor {
+            override val wifi get() = wifiFlow.value
+            override val wifiChanges = wifiFlow
             override val online = onlineFlow
             override val unmetered = unmeteredFlow
             override val hasBeenOnline = true
         }
 
+        coEvery { articleRemote.articles(null, null, false, true, "latest", any(), any(), any()) } returns
+            ApiListResponse(data = emptyList(), cursor = null, hasMore = false)
         coEvery { feedRemote.feeds(any(), any()) } returns emptyList()
         coEvery { feedRemote.categories(any()) } returns emptyList()
 
@@ -172,6 +181,105 @@ class OfflineContentSyncTest {
         assertTrue(offlineArticle is AppResult.Success)
         assertEquals(d1.contentHtml, (offlineArticle as AppResult.Success).data.contentHtml)
         assertNotNull(mediaCache.openCachedResponse("https://cdn.example.com/a1.webp"))
+    }
+
+    @Test
+    fun `offline sync refreshes recent saves while advancing older pages across bounded passes`() = runBlocking {
+        val saved = (1..3).map { listItem("saved-$it", "Saved $it").copy(isSaved = true) }
+        coEvery {
+            articleRemote.articles(null, null, false, false, "latest", any(), null, any())
+        } returns ApiListResponse(data = emptyList(), cursor = null, hasMore = false)
+        saved.forEachIndexed { index, item ->
+            val cursor = if (index == 0) null else "page-$index"
+            val next = if (index == saved.lastIndex) null else "page-${index + 1}"
+            coEvery {
+                articleRemote.articles(null, null, false, true, "latest", any(), cursor, any())
+            } returns ApiListResponse(data = listOf(item), cursor = next, hasMore = next != null)
+            coEvery { articleRemote.article(item.id, any()) } returns
+                detail(item, "<p>Offline $index</p>").copy(isSaved = true)
+        }
+
+        assertTrue(repository.syncOfflineContent())
+        coVerify(exactly = 0) { articleRemote.article("saved-3", any()) }
+        assertEquals("page-2", localStore.savedBackfillCursor())
+        assertTrue(repository.syncOfflineContent())
+        assertEquals(null, localStore.savedBackfillCursor())
+        coVerify(exactly = 2) { articleRemote.articles(null, null, false, true, "latest", any(), null, any()) }
+        onlineFlow.value = false
+        assertEquals(SavedCoverage(saved.map { it.id }.toSet(), 3), localStore.savedCoverage().first())
+        saved.forEachIndexed { index, item ->
+            assertEquals("<p>Offline $index</p>", localStore.readArticleDetail(item.id)?.contentHtml)
+            coVerify(exactly = 1) { articleRemote.article(item.id, any()) }
+        }
+    }
+
+    @Test
+    fun `only temporary bodies can be evicted to meet a cache limit`() = runBlocking {
+        val saved = listItem("saved", "Pinned").copy(isSaved = true)
+        val other = listItem("other", "Temporary")
+        localStore.upsertOfflineArticles(listOf(saved, other))
+        localStore.writeArticleDetails(listOf(
+            detail(saved, "<p>Keep</p>").copy(isSaved = true), detail(other, "<p>Evict</p>"),
+        ))
+        assertTrue(localStore.trimTemporaryBodies(0) > 0)
+        assertEquals(null, localStore.readArticleDetail(other.id))
+        assertEquals("<p>Keep</p>", localStore.readArticleDetail(saved.id)?.contentHtml)
+    }
+
+    @Test
+    fun `wifi only blocks automatic work on an unmetered non wifi network and permits manual retry`() = runBlocking {
+        localStore.writePreferences(UserPreferences(
+            theme = "dark", fontFamily = "Inter", textSize = 16, density = "compact", defaultSort = "latest",
+            hideRead = false, keyboardShortcutsEnabled = true, autoMarkReadMode = "disabled",
+            reading = ReadingSettings(downloadPolicy = "wifi"),
+        ))
+        val saved = listItem("wifi", "Saved").copy(isSaved = true)
+        coEvery { articleRemote.articles(null, null, false, true, "latest", any(), null, any()) } returns
+            ApiListResponse(data = listOf(saved), cursor = null, hasMore = false)
+        coEvery { articleRemote.article(saved.id, any()) } returns detail(saved, "<p>Manual</p>").copy(isSaved = true)
+        assertFalse(repository.syncOfflineContent())
+        assertFalse(repository.downloadMissingSavedArticles())
+        coVerify(exactly = 0) { articleRemote.article(any(), any()) }
+        coVerify(exactly = 0) { feedRemote.feeds(any(), any()) }
+        assertTrue(repository.downloadMissingSavedArticles(retryFailed = true))
+        assertEquals("<p>Manual</p>", localStore.readArticleDetail(saved.id)?.contentHtml)
+        wifiFlow.value = true
+        coEvery { articleRemote.articles(null, null, false, false, "latest", any(), null, any()) } returns
+            ApiListResponse(data = emptyList(), cursor = null, hasMore = false)
+        assertTrue(repository.syncOfflineContent())
+        coVerify { feedRemote.feeds(any(), any()) }
+    }
+
+    @Test
+    fun `manual retry revisits failed saved texts without automatic retry loops`() = runBlocking {
+        val saved = listItem("saved", "Saved").copy(isSaved = true)
+        localStore.upsertOfflineArticles(listOf(saved))
+        localStore.writeArticleDetail(
+            detail(saved, "").copy(isSaved = true, contentText = null, contentStatus = "failed"),
+        )
+        coEvery { articleRemote.article(saved.id, any()) } returns
+            detail(saved, "<p>Recovered</p>").copy(isSaved = true)
+
+        assertTrue(repository.downloadMissingSavedArticles())
+        coVerify(exactly = 0) { articleRemote.article(saved.id, any()) }
+        assertTrue(repository.downloadMissingSavedArticles(retryFailed = true))
+        assertEquals("<p>Recovered</p>", localStore.readArticleDetail(saved.id)?.contentHtml)
+        coVerify(exactly = 1) { articleRemote.article(saved.id, any()) }
+    }
+
+    @Test
+    fun `failed saved page schedules retry without blocking regular offline downloads`() = runBlocking {
+        val recent = listItem("recent", "Latest article")
+        coEvery {
+            articleRemote.articles(null, null, false, true, "latest", any(), null, any())
+        } throws HttpException(retrofit2.Response.error<Unit>(400, "Invalid cursor".toResponseBody()))
+        coEvery {
+            articleRemote.articles(null, null, false, false, "latest", any(), null, any())
+        } returns ApiListResponse(data = listOf(recent), cursor = null, hasMore = false)
+        coEvery { articleRemote.article(recent.id, any()) } returns detail(recent, "<p>Latest</p>")
+
+        assertFalse(repository.syncOfflineContent())
+        assertEquals("<p>Latest</p>", localStore.readArticleDetail(recent.id)?.contentHtml)
     }
 
     @Test

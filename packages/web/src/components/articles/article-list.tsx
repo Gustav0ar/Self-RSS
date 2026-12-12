@@ -21,6 +21,9 @@ interface ArticleListItemData {
 }
 
 interface ArticleListProps {
+	sources?: ReadonlyMap<string, number>;
+	expanded?: ReadonlySet<string>;
+	onToggleSources?: (id: string) => void;
 	articles: ArticleListItemData[];
 	selectedId: string | null;
 	onSelect: (id: string) => void;
@@ -54,6 +57,9 @@ const VISIBLE_WARM_DEBOUNCE_MS = 150;
 const SKELETON_IDS = Array.from({ length: 8 }, (_, i) => `skeleton-${i}`);
 
 export const ArticleList = memo(function ArticleList({
+	sources,
+	expanded,
+	onToggleSources,
 	articles,
 	selectedId,
 	onSelect,
@@ -253,6 +259,9 @@ export const ArticleList = memo(function ArticleList({
 								}}
 							>
 								<ArticleRow
+									sourceCount={sources?.get(article.id)}
+									expanded={expanded?.has(article.id)}
+									onToggleSources={onToggleSources}
 									article={article}
 									isSelected={article.id === selectedId}
 									offlineStatus={offlineStatus}
@@ -288,6 +297,9 @@ const OFFLINE_STATUS_LABEL: Record<OfflineBadgeStatus, string> = {
 };
 
 function ArticleRowImpl({
+	sourceCount,
+	expanded,
+	onToggleSources,
 	article,
 	isSelected,
 	offlineStatus,
@@ -298,6 +310,9 @@ function ArticleRowImpl({
 	density,
 	style,
 }: {
+	sourceCount?: number;
+	expanded?: boolean;
+	onToggleSources?: (id: string) => void;
 	article: ArticleListItemData;
 	isSelected: boolean;
 	offlineStatus: OfflineBadgeStatus;
@@ -314,10 +329,10 @@ function ArticleRowImpl({
 		<div
 			style={style}
 			className={cn(
-				'surface-card surface-compact relative flex w-full overflow-hidden rounded-xl border text-left hover:bg-accent/45',
+				'relative flex w-full overflow-hidden border-b border-border text-left hover:bg-accent/45',
 				density === 'compact' ? 'gap-2 px-2.5 py-2' : 'gap-2.5 px-3 py-2.5',
-				isSelected && 'border-l-4 !border-primary/60 !border-l-primary !bg-primary/12 shadow-sm',
-				!isSelected && !article.isRead && 'border-primary/12 bg-card/95',
+				isSelected && 'border-l-2 border-l-primary',
+				!isSelected && !article.isRead && 'bg-background',
 			)}
 		>
 			<button
@@ -379,6 +394,17 @@ function ArticleRowImpl({
 					</span>
 				</div>
 			</button>
+			{sourceCount && (
+				<button
+					type="button"
+					className="shrink-0 text-xs text-primary"
+					aria-expanded={expanded}
+					aria-label={`${expanded ? 'Collapse' : 'Show'} ${sourceCount} sources for ${article.title}`}
+					onClick={() => onToggleSources?.(article.id)}
+				>
+					{sourceCount} sources
+				</button>
+			)}
 			<button
 				type="button"
 				onClick={onToggleSaved}
@@ -400,6 +426,9 @@ function ArticleRowImpl({
 
 const ArticleRow = memo(ArticleRowImpl, (prev, next) => {
 	return (
+		prev.sourceCount === next.sourceCount &&
+		prev.expanded === next.expanded &&
+		prev.onToggleSources === next.onToggleSources &&
 		prev.article === next.article &&
 		prev.isSelected === next.isSelected &&
 		prev.offlineStatus === next.offlineStatus &&

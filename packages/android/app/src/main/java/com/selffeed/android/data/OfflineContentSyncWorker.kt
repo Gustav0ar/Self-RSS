@@ -62,6 +62,14 @@ class OfflineContentSyncWorker @AssistedInject constructor(
                 .addStates(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED))
                 .build()
             val unfinished = workManager.getWorkInfosFlow(query).first()
+            // A policy or Wi-Fi change can wake an automatic retry without cancelling a running sync.
+            if (appendIfRunning && unfinished.singleOrNull()?.let {
+                    it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0
+                } == true
+            ) {
+                enqueue(context, ExistingWorkPolicy.REPLACE, initialDelaySeconds = 0L, requireBatteryNotLow = false).await()
+                return@withLock
+            }
             if (unfinished.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }) {
                 return@withLock
             }

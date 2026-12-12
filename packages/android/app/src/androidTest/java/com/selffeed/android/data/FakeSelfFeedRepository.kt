@@ -1,5 +1,11 @@
 package com.selffeed.android.data
 
+import com.selffeed.android.network.ReadingPosition
+import com.selffeed.android.network.HistoryEntry
+import com.selffeed.android.network.UndoReadResult
+import com.selffeed.android.network.OlderReadRequest
+import com.selffeed.android.network.OlderReadResult
+import com.selffeed.android.network.PositionResult
 import com.selffeed.android.data.repository.ArticleMutationReceipt
 import com.selffeed.android.data.repository.LocalArticleState
 import kotlinx.coroutines.flow.map
@@ -433,6 +439,13 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
         }
     }
 
+    override suspend fun position(id: String, position: ReadingPosition?) = AppResult.Success(PositionResult(position))
+    override suspend fun readingHistory() = AppResult.Success(emptyList<HistoryEntry>())
+    override suspend fun undoRead(id: String) = AppResult.Success(UndoReadResult(0))
+    override suspend fun olderRead(request: OlderReadRequest) = AppResult.Success(OlderReadResult(0, 1, "review"))
+    override fun savedCoverage() = kotlinx.coroutines.flow.flowOf(com.selffeed.android.data.repository.SavedCoverage(emptySet(), 0))
+    override fun retrySavedDownloads() = Unit
+
     override suspend fun markAllRead(
         feedId: String?,
         categoryId: String?
@@ -477,6 +490,8 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
     override suspend fun search(query: String, categoryId: String?, cursor: String?) =
         AppResult.Success(ApiListResponse(data = currentArticles(), cursor = null, hasMore = false))
 
+    override fun observePreferences() = kotlinx.coroutines.flow.emptyFlow<UserPreferences?>()
+
     override suspend fun preferences(): AppResult<UserPreferences> {
         preferenceRequests++
         if (preferenceFailuresRemaining > 0) {
@@ -488,6 +503,7 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
 
     override suspend fun updatePreferences(request: UpdatePreferencesRequest): AppResult<UserPreferences> {
         preferences = preferences.copy(
+            reading = request.reading ?: preferences.reading,
             theme = request.theme ?: preferences.theme,
             fontFamily = request.fontFamily ?: preferences.fontFamily,
             textSize = request.textSize ?: preferences.textSize,

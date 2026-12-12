@@ -11,6 +11,7 @@ import { ArticleRepository } from '../../src/repositories/article.repository.js'
 import { replaceArticleEnrichedContent } from '../../src/repositories/article-enrichment.persistence.js';
 import { CategoryRepository } from '../../src/repositories/category.repository.js';
 import { FeedRepository } from '../../src/repositories/feed.repository.js';
+import { FeedIngestionRepository } from '../../src/repositories/feed-ingestion.repository.js';
 import { UserRepository } from '../../src/repositories/user.repository.js';
 
 const migrationsFolder = resolve(dirname(fileURLToPath(import.meta.url)), '../../drizzle');
@@ -87,6 +88,42 @@ function seedArticleGraph(sqlite: Database) {
 }
 
 describe('Bun SQLite repository transaction atomicity', () => {
+	it.each(['single', 'batch'] as const)(
+		'reserves the writer before %s feed source creation',
+		async (mode) => {
+			const { sqlite, databasePath } = await setupDatabase();
+			sqlite.exec('PRAGMA journal_mode = WAL');
+			seedArticleGraph(sqlite);
+			const worker = new Database(databasePath);
+			databases.push(worker);
+			worker.exec('PRAGMA busy_timeout = 0');
+			const update = "UPDATE articles SET title = 'Worker update' WHERE id = 'article-1'";
+			let attempted = false;
+			const repository = new FeedIngestionRepository(
+				drizzle(sqlite, {
+					schema,
+					logger: {
+						logQuery(query) {
+							if (attempted || !query.startsWith('insert into "feed_origins"')) return;
+							attempted = true;
+							// Force a competing commit between the origin lookup and insert.
+							expect(() => worker.exec(update)).toThrow('database is locked');
+						},
+					},
+				}),
+			);
+			const origin = { scheme: 'https', host: 'reader.example', port: 443 };
+			const normalizedUrl = 'https://reader.example/feed';
+			const result =
+				mode === 'single'
+					? repository.upsertOriginAndSource(origin, { normalizedUrl, requestedUrl: normalizedUrl })
+					: repository.upsertOriginsAndSourcesBatch([{ ...origin, normalizedUrl }])[0];
+			expect(attempted).toBe(true);
+			expect(result?.source.normalizedUrl).toBe(normalizedUrl);
+			worker.exec(update);
+		},
+	);
+
 	it.each(['read', 'saved'] as const)(
 		'commits the %s revision when a worker writes concurrently',
 		async (kind) => {

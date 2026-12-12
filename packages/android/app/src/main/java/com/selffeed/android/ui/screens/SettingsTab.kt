@@ -374,6 +374,7 @@ fun SettingsTab(state: SettingsTabState, actions: SettingsTabActions) {
                 }
             }
         }
+        item { com.selffeed.android.ui.ReadingOptions(state.feeds) }
         item {
             LocalServerAccessButton(onGranted = actions.onRetryPreferences)
             OfflineStorageSection(isOnline = state.isOnline)

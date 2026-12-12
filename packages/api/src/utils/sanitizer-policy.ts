@@ -156,30 +156,6 @@ export const TEXT_BOUNDARY_TAGS = new Set<string>([
 	'ul',
 ]);
 
-export const KNOWN_EMBED_HOSTS = new Set([
-	'www.youtube.com',
-	'youtube.com',
-	'm.youtube.com',
-	'www.youtube-nocookie.com',
-	'youtube-nocookie.com',
-	'youtu.be',
-	'player.vimeo.com',
-	'www.vimeo.com',
-	'vimeo.com',
-	'www.streamable.com',
-	'streamable.com',
-	'www.videopress.com',
-	'videopress.com',
-	'video.wordpress.com',
-	'videos.files.wordpress.com',
-	'videos.wordpress.com',
-	'platform.twitter.com',
-	'www.twitter.com',
-	'twitter.com',
-	'www.x.com',
-	'x.com',
-]);
-
 export const NAMED_HTML_ENTITIES: Record<string, string> = {
 	amp: '&',
 	apos: "'",

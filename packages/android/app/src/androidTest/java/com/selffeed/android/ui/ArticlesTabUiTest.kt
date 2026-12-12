@@ -83,12 +83,14 @@ class ArticlesTabUiTest {
                     state = state,
                     actions = noOpArticleActions(),
                     pagedArticles = pages.collectAsLazyPagingItems(),
+                    queueHeader = { androidx.compose.material3.Text("Reading history") },
                 )
             }
         }
         composeRule.onNodeWithText("No articles left to read").assertDoesNotExist()
         composeRule.runOnIdle { pages.value = page(LoadState.NotLoading(true)) }
         composeRule.onNodeWithText("No articles left to read").assertIsDisplayed()
+        composeRule.onNodeWithText("Reading history").assertIsDisplayed()
         val emptyBounds = composeRule.onNodeWithText("No articles left to read")
             .fetchSemanticsNode().boundsInRoot
         repeat(3) {

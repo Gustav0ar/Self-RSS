@@ -1,5 +1,9 @@
 package com.selffeed.android.data.repository
 
+import com.selffeed.android.network.ReadingPosition
+import com.selffeed.android.network.OlderReadRequest
+import com.selffeed.android.network.OlderReadResult
+import com.selffeed.android.network.PositionResult
 import com.selffeed.android.network.CategoryOrderUpdate
 import androidx.paging.PagingData
 import com.selffeed.android.data.AppResult
@@ -15,6 +19,8 @@ import com.selffeed.android.network.CategoryWithCounts
 import com.selffeed.android.network.FeedWithCounts
 import com.selffeed.android.network.FeedSyncAllStatus
 import com.selffeed.android.network.FeedSyncHistoryResponse
+import com.selffeed.android.network.HistoryEntry
+import com.selffeed.android.network.UndoReadResult
 import com.selffeed.android.network.MarkAllReadResponse
 import com.selffeed.android.network.OpmlImportSummary
 import com.selffeed.android.network.ReadStateSyncEvent
@@ -132,7 +138,17 @@ data class LocalArticleState(
     val savedRevision: Int? = null,
 )
 
+data class SavedCoverage(val availableIds: Set<String>, val total: Int) {
+    val available: Int get() = availableIds.size
+}
+
 interface ArticleRepository {
+    suspend fun position(id: String, position: ReadingPosition? = null): AppResult<PositionResult>
+    suspend fun readingHistory(): AppResult<List<HistoryEntry>>
+    suspend fun undoRead(id: String): AppResult<UndoReadResult>
+    suspend fun olderRead(request: OlderReadRequest): AppResult<OlderReadResult>
+    fun savedCoverage(): Flow<SavedCoverage>
+    fun retrySavedDownloads()
     fun observeArticleStates(articleIds: Set<String>): Flow<AppResult<Map<String, LocalArticleState>>>
     suspend fun refreshArticleStates(articleIds: Set<String>): AppResult<Unit>
     suspend fun localArticleState(articleId: String): AppResult<LocalArticleState>
@@ -188,6 +204,7 @@ interface SearchRepository {
 }
 
 interface SettingsRepository : LibraryCountsRepository {
+    fun observePreferences(): Flow<UserPreferences?>
     suspend fun preferences(): AppResult<UserPreferences>
     suspend fun updatePreferences(request: UpdatePreferencesRequest): AppResult<UserPreferences>
     suspend fun stats(): AppResult<StatsResponse>

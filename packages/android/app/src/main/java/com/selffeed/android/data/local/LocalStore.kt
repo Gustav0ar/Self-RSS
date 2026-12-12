@@ -698,7 +698,7 @@ class LocalStore internal constructor(
             dao.readArticleDetail(articleId)?.let { entity ->
                 decodeArticleDetail(entity.payloadJson)?.let { detail ->
                     dao.upsertArticleDetail(
-                        entity.copy(payloadJson = encodeArticleDetail(detail.copy(isSaved = false))),
+                        entity.withPayload(encodeArticleDetail(detail.copy(isSaved = false))),
                     )
                 }
             }
@@ -712,6 +712,15 @@ class LocalStore internal constructor(
 
     suspend fun readArticleRemoteKey(queryKey: String): ArticleRemoteKeyEntity? =
         dao.readArticleRemoteKey(queryKey)
+
+    suspend fun savedBackfillCursor(): String? = dao.readArticleRemoteKey(SAVED_BACKFILL_KEY)?.nextCursor
+
+    suspend fun rememberSavedBackfill(cursor: String?) {
+        if (cursor == null) dao.clearArticleRemoteKey(SAVED_BACKFILL_KEY)
+        else dao.upsertArticleRemoteKey(
+            ArticleRemoteKeyEntity(SAVED_BACKFILL_KEY, cursor, endReached = false, updatedAt = System.currentTimeMillis()),
+        )
+    }
 
     suspend fun writeArticleRemotePage(
         queryKey: String,
@@ -1030,7 +1039,7 @@ class LocalStore internal constructor(
                     savedRevision = if (savedPatch != null) savedPatch.second else detail.savedRevision,
                 )
                 if (patched != detail) {
-                    updated += entity.copy(payloadJson = encodeArticleDetail(patched))
+                    updated += entity.withPayload(encodeArticleDetail(patched))
                 }
             }
         }
@@ -1116,7 +1125,7 @@ class LocalStore internal constructor(
             dao.updateArticleReadState(articleId, visible)
             dao.readArticleDetail(articleId)?.let { entity ->
                 decodeDetail(entity)?.let { detail ->
-                    dao.upsertArticleDetail(entity.copy(payloadJson = encodeArticleDetail(detail.copy(isRead = visible, readRevision = confirmed.revision))))
+                    dao.upsertArticleDetail(entity.withPayload(encodeArticleDetail(detail.copy(isRead = visible, readRevision = confirmed.revision))))
                 }
             }
         }
@@ -1142,7 +1151,7 @@ class LocalStore internal constructor(
             dao.updateArticleSavedState(articleId, visible)
             dao.readArticleDetail(articleId)?.let { entity ->
                 decodeDetail(entity)?.let { detail ->
-                    dao.upsertArticleDetail(entity.copy(payloadJson = encodeArticleDetail(detail.copy(isSaved = visible, savedRevision = confirmed.revision))))
+                    dao.upsertArticleDetail(entity.withPayload(encodeArticleDetail(detail.copy(isSaved = visible, savedRevision = confirmed.revision))))
                 }
             }
         }
@@ -1163,7 +1172,7 @@ class LocalStore internal constructor(
     }
 
     /** The offline bulk choice is atomic and covers only articles available in the chosen scope. */
-    suspend fun queueCachedArticlesRead(feedIds: List<String>, allFeeds: Boolean): List<String> {
+    suspend fun queueCachedArticlesRead(feedIds: List<String>, allFeeds: Boolean, receipt: MutableMap<String, String>? = null): List<String> {
         val marked = database.withTransaction {
             val pending = if (mayHavePendingReadMutations.get()) {
                 val list = dao.readPendingReadStateMutations()
@@ -1257,9 +1266,7 @@ class LocalStore internal constructor(
                 if (detailEntity != null) {
                     decodeArticleDetail(detailEntity.payloadJson)?.let { detail ->
                         if (!detail.isRead) {
-                            updatedDetails += detailEntity.copy(
-                                payloadJson = encodeArticleDetail(detail.copy(isRead = true)),
-                            )
+                            updatedDetails += detailEntity.withPayload(encodeArticleDetail(detail.copy(isRead = true)))
                         }
                     }
                 }
@@ -1273,6 +1280,7 @@ class LocalStore internal constructor(
             unreadIds.chunked(SQL_BATCH_SIZE).forEach { dao.updateArticlesReadState(it, true) }
             if (updatedDetails.isNotEmpty()) dao.upsertArticleDetails(updatedDetails)
             LocalStoreBulkSql.bulkUpsertPendingReadStateMutations(db, mutations)
+            if (receipt != null) mutations.associateTo(receipt) { it.articleId to it.mutationId }
             LocalStoreBulkSql.bulkUpsertArticleStateRevisions(db, updatedRevisions)
             counts.recordBatchedLocalReadChanges(countChanges, capturedScopes)
             if (missingStateRows.isNotEmpty()) pruneArticleStateHistory()
@@ -1283,6 +1291,22 @@ class LocalStore internal constructor(
         }
         notifyInvalidation(TABLE_ARTICLE_READ_OVERRIDES)
         return marked
+    }
+
+    /** Revert just the intents issued by this action. Newer individual changes always win. */
+    suspend fun undoCachedRead(receipt: Map<String, String>): List<String> {
+        val changed = database.withTransaction {
+            receipt.mapNotNull { (id, key) ->
+                if (stateRecord(id).lastReadMutationId != key) return@mapNotNull null
+                queueReadStateInTransaction(id, false, "manual")
+                id
+            }
+        }
+        if (changed.isNotEmpty()) {
+            bumpBothLibrarySnapshots()
+            notifyInvalidation(TABLE_ARTICLE_READ_OVERRIDES)
+        }
+        return changed
     }
 
     private suspend fun queueReadStateInTransaction(articleId: String, read: Boolean, source: String): PendingReadStateMutationEntity {
@@ -1309,7 +1333,7 @@ class LocalStore internal constructor(
         dao.updateArticleReadState(articleId, read)
         if (detailEntity != null && detail != null) {
             dao.upsertArticleDetail(
-                detailEntity.copy(payloadJson = encodeArticleDetail(detail.copy(isRead = read))),
+                detailEntity.withPayload(encodeArticleDetail(detail.copy(isRead = read))),
             )
         }
         dao.upsertPendingReadStateMutation(queued)
@@ -1357,7 +1381,7 @@ class LocalStore internal constructor(
             dao.updateArticleSavedState(articleId, saved)
             if (detailEntity != null && detail != null) {
                 dao.upsertArticleDetail(
-                    detailEntity.copy(payloadJson = encodeArticleDetail(detail.copy(isSaved = saved))),
+                    detailEntity.withPayload(encodeArticleDetail(detail.copy(isSaved = saved))),
                 )
             }
             dao.upsertPendingSavedStateMutation(queued)
@@ -1744,6 +1768,7 @@ class LocalStore internal constructor(
                         isSaved = stored.isSaved,
                         contentStatus = stored.contentStatus,
                         contentVersion = stored.contentVersion,
+                        canonicalUrl = stored.canonicalUrl ?: row.canonicalUrl,
                     )
                     if (updated != row) {
                         updatedArticleRows[id] = updated
@@ -1755,9 +1780,10 @@ class LocalStore internal constructor(
                     id = stored.id,
                     feedId = stored.feedId,
                     payloadJson = encodeArticleDetail(stored),
+                    textState = stored.textState(),
                     writtenAt = now,
                 )
-                writtenTextEntries += stored.id to ReadableTextEntry(now, stored.hasReadableText())
+                writtenTextEntries += stored.id to ReadableTextEntry(now, detailEntities.last().textState == TextState.READABLE)
 
                 val body = stored.contentText?.takeIf(String::isNotBlank)
                     ?: stored.contentHtml?.let(::stripHtmlForSearch).orEmpty()
@@ -1924,67 +1950,16 @@ class LocalStore internal constructor(
         return readable
     }
 
-    private fun ArticleDetail.hasReadableText(): Boolean {
-        if (!contentText.isNullOrBlank()) return true
-        val html = contentHtml?.takeIf(String::isNotBlank) ?: return false
-        return hasReadableHtmlText(html)
-    }
-
-    /** Fast non-Spannable check for visible non-whitespace text outside non-text/media HTML elements. */
-    private fun hasReadableHtmlText(html: String): Boolean {
-        val strippedBlocks = if (NON_TEXT_BLOCK_HINT_REGEX.containsMatchIn(html)) {
-            NON_TEXT_HTML_BLOCK_REGEX.replace(html, " ")
-        } else {
-            html
-        }
-        var inTag = false
-        var i = 0
-        val len = strippedBlocks.length
-        while (i < len) {
-            val ch = strippedBlocks[i]
-            if (inTag) {
-                if (ch == '>') inTag = false
-                i += 1
-                continue
-            }
-            if (ch == '<') {
-                inTag = true
-                i += 1
-                continue
-            }
-            if (ch == '&') {
-                val semi = strippedBlocks.indexOf(';', i + 1)
-                if (semi in (i + 2)..(i + 12)) {
-                    val entity = strippedBlocks.substring(i + 1, semi)
-                    if (entity.equals("nbsp", ignoreCase = true) ||
-                        entity == "#160" ||
-                        entity.equals("#xa0", ignoreCase = true) ||
-                        entity.equals("ensp", ignoreCase = true) ||
-                        entity.equals("emsp", ignoreCase = true) ||
-                        entity.equals("thinsp", ignoreCase = true)
-                    ) {
-                        i = semi + 1
-                        continue
-                    }
-                    // Any other named/numeric entity (e.g. &amp;, &#39;, &mdash;) represents visible text.
-                    return true
-                }
-            }
-            if (!ch.isWhitespace() && ch != '\u00A0' && ch != '\uFFFC') {
-                return true
-            }
-            i += 1
-        }
-        return false
-    }
-
     suspend fun articleDetailWrittenAt(articleId: String): Long? = dao.articleDetailWrittenAt(articleId)
 
-    suspend fun savedArticleIdsWithoutText(): List<String> = withContext(processingDispatcher) {
+    fun savedCoverage() = dao.observeSavedArticleContent().map { rows ->
+        val available = rows.mapNotNullTo(mutableSetOf()) { row -> row.id.takeIf { row.textState == TextState.READABLE } }
+        com.selffeed.android.data.repository.SavedCoverage(available, rows.size)
+    }.distinctUntilChanged().flowOn(processingDispatcher)
+
+    suspend fun savedArticleIdsWithoutText(retryFailed: Boolean = false): List<String> = withContext(processingDispatcher) {
         dao.readSavedArticleContent().mapNotNull { row ->
-            if (peekArticleTextAvailability(row.id) == true) return@mapNotNull null
-            val detail = row.payloadJson?.let(::decodeArticleDetail)
-            row.id.takeUnless { detail?.hasReadableText() == true || detail?.contentStatus == "failed" }
+            row.id.takeUnless { row.textState == TextState.READABLE || (!retryFailed && row.textState == TextState.FAILED) }
         }
     }
 
@@ -2095,12 +2070,41 @@ class LocalStore internal constructor(
         notifyInvalidation(TABLE_ARTICLE_DETAILS)
     }
 
+    /** Saved text, legacy pins and work awaiting delivery are never eviction candidates. */
+    suspend fun trimTemporaryBodies(limit: Long): Long {
+        val removed = mutableListOf<String>()
+        val remaining = database.withTransaction {
+            var used = dao.detailBytes()
+            if (used > limit) {
+                for (candidate in dao.temporaryBodies()) {
+                    if (used <= limit) break
+                    val entity = dao.readArticleDetail(candidate.id) ?: continue
+                    if (decodeArticleDetail(entity.payloadJson)?.isSaved != false) continue
+                    dao.clearArticleDetail(candidate.id)
+                    readableTextCache.remove(candidate.id)
+                    removed.add(candidate.id)
+                    used -= candidate.bytes
+                }
+            }
+            used
+        }
+        if (removed.isNotEmpty()) {
+            notifyArticleTextChanged(removed)
+            notifyInvalidation(TABLE_ARTICLE_DETAILS)
+        }
+        return remaining
+    }
+
     suspend fun writePreferences(preferences: UserPreferences) {
         val payload = withContext(processingDispatcher) { encodePreferences(preferences) }
         dao.upsertPreferences(
             PreferencesEntity(payloadJson = payload, writtenAt = System.currentTimeMillis()),
         )
     }
+
+    fun observePreferences() = dao.observePreferences().map { row ->
+        row?.let { decodePreferences(it.payloadJson) }
+    }.distinctUntilChanged().flowOn(processingDispatcher)
 
     suspend fun readPreferences(): UserPreferences? = withContext(processingDispatcher) {
         dao.readPreferences()?.let { entity -> decodePreferences(entity.payloadJson) }
@@ -2463,6 +2467,7 @@ class LocalStore internal constructor(
             isSaved = isSaved,
             contentStatus = contentStatus,
             contentVersion = contentVersion,
+            canonicalUrl = canonicalUrl,
         )
 
     private fun String.toReadOverride(read: Boolean): ArticleReadOverrideEntity =
@@ -2488,9 +2493,11 @@ class LocalStore internal constructor(
             isSaved = isSaved,
             contentStatus = contentStatus,
             contentVersion = contentVersion,
+            canonicalUrl = canonicalUrl,
         )
 
     companion object {
+        private const val SAVED_BACKFILL_KEY = "offline-saved-backfill"
         private const val SQL_BATCH_SIZE = 250
         private const val ABSENT_DETAIL_STAMP = -1L
         private const val MAX_FTS_BODY_CHARS = 65_536
@@ -2498,14 +2505,6 @@ class LocalStore internal constructor(
         private const val EXPIRED_DETAIL_SWEEP_INTERVAL_MS = 60_000L
         private val HTML_TAG_REGEX = Regex("<[^>]+>")
         private val WHITESPACE_REGEX = Regex("\\s+")
-        private val NON_TEXT_BLOCK_HINT_REGEX = Regex(
-            "<\\s*(?:iframe|video|audio|embed|object|svg|script|style|noscript)\\b",
-            RegexOption.IGNORE_CASE,
-        )
-        private val NON_TEXT_HTML_BLOCK_REGEX = Regex(
-            "<\\s*(iframe|video|audio|embed|object|svg|script|style|noscript)\\b[^>]*>.*?<\\s*/\\s*\\1\\s*>",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-        )
         private const val DB_NAME = "selffeed.db"
         const val TABLE_CATEGORIES = LocalTables.CATEGORIES
         const val TABLE_FEEDS = LocalTables.FEEDS

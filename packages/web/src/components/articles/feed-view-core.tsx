@@ -1,4 +1,4 @@
-import type { SortOrder } from '@self-feed/shared';
+import type { ReadingHistoryEntry, SortOrder } from '@self-feed/shared';
 import type { ReactNode, RefObject } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArticleList } from '@/components/articles/article-list';
@@ -31,11 +31,13 @@ import {
 	useWarmNextArticles,
 	useWarmVisibleArticles,
 } from '@/hooks/queries';
+import { GroupedCopies } from '@/hooks/queries/article-hooks';
 import { infiniteArticleQueryKey } from '@/hooks/queries/cache-query-helpers';
 import { useDebouncedSearchTerm } from '@/hooks/search-queries';
 import { useFeedLifecycleActions } from '@/hooks/use-feed-lifecycle-actions';
 import { useFeedRefresh } from '@/hooks/use-feed-refresh';
 import { useKeyboardNav } from '@/hooks/use-keyboard-nav';
+import { useActiveReading, useBackgroundDownloads } from '@/hooks/use-reading-policy';
 import { useSilentArticleRefresh } from '@/hooks/use-silent-article-refresh';
 import {
 	normalizeAutoMarkReadPreference,
@@ -43,9 +45,14 @@ import {
 	normalizeSortPreference,
 	readArticleListPrefHint,
 } from '@/lib/preferences';
+import { filterStories, groupStories } from '@/lib/reading';
 import { toSafeExternalUrl } from '@/lib/utils';
 import { useFeedSyncState } from '@/providers/app-state';
 import { useAuth } from '@/providers/auth';
+import { useOfflineArticleIds } from '@/providers/offline-status';
+import { OlderRead } from './older-read';
+import { type BulkReceipt, ReadingHistory, ReadingTarget, UndoRead } from './reading-history';
+import { SavedDownloads } from './saved-downloads';
 
 export interface ReaderSlotProps {
 	articleId: string | null;
@@ -100,7 +107,7 @@ export function FeedViewCore({
 	const updatePrefs = useUpdatePreferences();
 	const setArticleSaved = useSetArticleSaved();
 	const setArticleSavedMutate = setArticleSaved.mutate;
-	const { isOffline } = useAuth();
+	const { isOffline, user } = useAuth();
 	const { feedSyncError } = useFeedSyncState();
 	const categoriesQuery = useCategories();
 	const { data: categories } = categoriesQuery;
@@ -120,6 +127,9 @@ export function FeedViewCore({
 	} = useFeedRefresh(categoryId, flatFeeds);
 	const isSyncingSelectedFeed = isRefreshingFeed(feedId);
 	const isRefreshingCurrentSelection = feedId ? isSyncingSelectedFeed : isRefreshingAllFeeds;
+	const background = useBackgroundDownloads(
+		preferencesReady ? (prefs.reading?.downloadPolicy ?? 'any') : undefined,
+	);
 	const prefetchArticleBase = usePrefetchArticle();
 	const prefetchArticle = useCallback(
 		(id: string) => {
@@ -147,12 +157,17 @@ export function FeedViewCore({
 	);
 	useSilentArticleRefresh(articleQueryParams, { enabled: preferencesReady });
 
-	const markRead = useMarkRead();
-	const markReadMutate = markRead.mutate;
 	const fetchedArticles = useMemo(() => dedupeArticlePages(data?.pages), [data?.pages]);
+	const [onlyDownloads, setOnlyDownloads] = useState(false);
+	const downloads = useOfflineArticleIds();
+	const offlineFilter = savedOnly && onlyDownloads ? downloads : null;
 	const displayedTitle = savedOnly ? 'Saved' : viewTitle;
-	const displayedEmptyState =
-		savedOnly && !unreadOnly
+	const displayedEmptyState = offlineFilter
+		? {
+				title: 'No matching downloads',
+				description: 'Show all saved articles to check pending downloads.',
+			}
+		: savedOnly && !unreadOnly
 			? {
 					title: 'No saved articles yet',
 					description: 'Save articles from the list or reader to keep them here.',
@@ -168,14 +183,57 @@ export function FeedViewCore({
 	const refreshBlocked = selectedLifecycle?.refreshBlocked ?? false;
 	const refreshActionBlocked =
 		refreshBlocked || (isRefreshBlockedByActiveRequest?.(feedId, categoryId) ?? false);
-	const { articles, resetRetainedReadArticles, retainReadArticle } = useRetainedReadArticles({
+	const {
+		articles: retained,
+		resetRetainedReadArticles,
+		retainReadArticle,
+	} = useRetainedReadArticles({
 		categoryId,
 		feedId,
 		fetchedArticles,
 		sort,
 		unreadOnly,
 	});
-	const searchArticles = useMemo(() => dedupeArticlePages(searchData?.pages), [searchData?.pages]);
+	const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+	const toggleSources = useCallback(
+		(id: string) =>
+			setExpanded((old) => {
+				const next = new Set(old);
+				if (!next.delete(id)) next.add(id);
+				return next;
+			}),
+		[],
+	);
+	const reading = useActiveReading(prefs?.reading);
+	const [historyTarget, setHistoryTarget] = useState<ReadingHistoryEntry | null>(null);
+	const [receipt, setReceipt] = useState<BulkReceipt | null>(null);
+	const clearReceipt = useCallback(() => setReceipt(null), []);
+	function afterBulk(action?: BulkReceipt) {
+		resetRetainedReadArticles();
+		if (action?.undoId && action.count) setReceipt(action);
+	}
+	const isHistory = !!selectedArticleId && selectedArticleId === historyTarget?.id;
+	useEffect(() => {
+		if (!isHistory) setHistoryTarget(null);
+	}, [isHistory]);
+	const { articles, sources, copies } = useMemo(() => {
+		const queue = offlineFilter ? retained.filter((item) => offlineFilter.has(item.id)) : retained;
+		return groupStories(
+			filterStories(queue, reading),
+			expanded,
+			reading?.groupDuplicates,
+			reading?.readGroupedCopies,
+		);
+	}, [retained, reading, expanded, offlineFilter]);
+	useEffect(() => {
+		if (!articles.length && hasNextPage && !isFetching && !articlesQuery.isFetchNextPageError)
+			void fetchNextPage();
+	}, [articles.length, hasNextPage, isFetching, articlesQuery.isFetchNextPageError, fetchNextPage]);
+	const searchArticles = useMemo(
+		() => filterStories(dedupeArticlePages(searchData?.pages), reading),
+		[searchData?.pages, reading],
+	);
+	const markReadMutate = useMarkRead(searchTerm ? undefined : copies).mutate;
 	const readingQueue = searchTerm && searchArticles.length > 0 ? searchArticles : articles;
 	const prevArticleIdsRef = useRef<string[]>([]);
 	const articleIds = useMemo(() => {
@@ -222,7 +280,7 @@ export function FeedViewCore({
 	const articleIsInLoadedList = selectedArticleId ? articleIdsSet.has(selectedArticleId) : false;
 	const effectiveArticleId = resolveEffectiveArticleId({
 		articleIds: articleIdsSet,
-		fromDeepLink,
+		fromDeepLink: fromDeepLink || isHistory,
 		selectedArticleId,
 	});
 	const loadedUnreadCount = useMemo(
@@ -245,29 +303,25 @@ export function FeedViewCore({
 
 	useEffect(() => {
 		if (isLoading) return;
-		if (fromDeepLink) return;
+		if (fromDeepLink || isHistory) return;
 		if (!selectedArticleId) return;
 		if (articleIsInLoadedList) return;
 		onSelectArticle(null);
-	}, [articleIsInLoadedList, fromDeepLink, isLoading, onSelectArticle, selectedArticleId]);
+	}, [
+		articleIsInLoadedList,
+		fromDeepLink,
+		isHistory,
+		isLoading,
+		onSelectArticle,
+		selectedArticleId,
+	]);
 
 	useEffect(() => {
-		if (articleIds.length === 0) {
-			return;
-		}
-		const selectedIndex = selectedArticleId ? (queueIndexById.get(selectedArticleId) ?? -1) : -1;
-		const idsToWarm =
-			selectedIndex >= 0
-				? articleIds.slice(selectedIndex + 1, selectedIndex + 6)
-				: articleIds.slice(0, 5);
-		if (selectedArticleId) {
-			warmNextArticles(idsToWarm);
-			return;
-		}
-		// Defer speculative detail warming on initial unselected list paint so first-screen boot stays fast.
-		const timer = globalThis.setTimeout(() => warmNextArticles(idsToWarm), 400);
-		return () => globalThis.clearTimeout(timer);
-	}, [articleIds, queueIndexById, selectedArticleId, warmNextArticles]);
+		// The list already warms visible rows. Only read ahead once a story is selected.
+		if (!background || !selectedArticleId || articleIds.length === 0) return;
+		const selectedIndex = queueIndexById.get(selectedArticleId) ?? -1;
+		warmNextArticles(articleIds.slice(selectedIndex + 1, selectedIndex + 6));
+	}, [articleIds, queueIndexById, selectedArticleId, warmNextArticles, background]);
 
 	useEffect(() => {
 		if (!unreadOnly || !selectedArticleId) {
@@ -440,6 +494,39 @@ export function FeedViewCore({
 						onRefresh={handleRefresh}
 					/>
 
+					{receipt && <UndoRead key={receipt.undoId} receipt={receipt} close={clearReceipt} />}
+					{user?.id && !savedOnly && !categoryId && !feedId && (
+						<ReadingHistory
+							userId={user.id}
+							reading={reading}
+							offline={isOffline}
+							selected={selectedArticleId}
+							onOpen={(entry) => {
+								setHistoryTarget(entry);
+								handleSelectArticle(entry.id);
+							}}
+						/>
+					)}
+					{!!reading?.olderDays && !savedOnly && !isOffline && (
+						<OlderRead
+							key={[feedId, categoryId, reading.olderDays].join(':')}
+							days={reading.olderDays}
+							feedId={feedId}
+							categoryId={categoryId}
+							title={displayedTitle}
+							onSuccess={afterBulk}
+						/>
+					)}
+					{user?.id && (
+						<SavedDownloads
+							background={background}
+							onlyDownloads={onlyDownloads}
+							onFilter={setOnlyDownloads}
+							userId={user.id}
+							offline={isOffline}
+							visible={!!savedOnly}
+						/>
+					)}
 					<FeedRefreshStatusBanner
 						feedId={feedId}
 						categoryId={categoryId}
@@ -455,13 +542,16 @@ export function FeedViewCore({
 					articles={articlesQuery}
 				>
 					<ArticleList
+						sources={sources}
+						expanded={expanded}
+						onToggleSources={toggleSources}
 						articles={articles}
 						selectedId={effectiveArticleId}
 						onSelect={handleSelectArticle}
 						onToggleSaved={handleToggleSaved}
 						savedActionsDisabled={false}
-						onPrefetch={prefetchArticle}
-						onVisible={warmVisibleArticles}
+						onPrefetch={background ? prefetchArticle : undefined}
+						onVisible={background ? warmVisibleArticles : undefined}
 						loading={showListLoader}
 						hasMore={hasNextPage}
 						onLoadMore={handleLoadMore}
@@ -475,12 +565,16 @@ export function FeedViewCore({
 			</div>
 
 			<div className="article-reader-pane min-h-0 flex-1 bg-background/10">
-				{renderReader({
-					articleId: effectiveArticleId,
-					articles: readingQueue,
-					onSelectArticle: handleSelectArticle,
-					focusTargetRef: readerFocusRef,
-				})}
+				<GroupedCopies.Provider value={searchTerm ? undefined : copies}>
+					<ReadingTarget.Provider value={isHistory ? historyTarget : null}>
+						{renderReader({
+							articleId: effectiveArticleId,
+							articles: readingQueue,
+							onSelectArticle: handleSelectArticle,
+							focusTargetRef: readerFocusRef,
+						})}
+					</ReadingTarget.Provider>
+				</GroupedCopies.Provider>
 			</div>
 
 			{markAllDialogOpen ? (
@@ -490,7 +584,7 @@ export function FeedViewCore({
 					feedTitle={selectedFeed?.title}
 					categoryTitle={categoryId ? displayedTitle : undefined}
 					unreadCount={unreadBadgeCount}
-					onSuccess={resetRetainedReadArticles}
+					onSuccess={afterBulk}
 					onClose={handleCloseMarkAllDialog}
 				/>
 			) : null}

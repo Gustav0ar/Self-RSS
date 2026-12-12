@@ -8,7 +8,7 @@ interface MarkAllReadDialogProps {
 	feedTitle?: string;
 	categoryTitle?: string;
 	unreadCount: number;
-	onSuccess: () => void;
+	onSuccess: (receipt?: { count: number; undoId?: string }) => void;
 	onClose: () => void;
 }
 
@@ -48,8 +48,12 @@ export function MarkAllReadDialog({
 		setError(null);
 		let succeeded = false;
 		try {
-			await markAllRead.mutateAsync({ feedId, categoryId });
-			onSuccess();
+			const response = await markAllRead.mutateAsync({ feedId, categoryId });
+			onSuccess(
+				response?.data
+					? { count: response.data.markedCount, undoId: response.data.undoId }
+					: undefined,
+			);
 			succeeded = true;
 		} catch (submitError) {
 			const detail = submitError instanceof Error ? ` ${submitError.message}` : '';

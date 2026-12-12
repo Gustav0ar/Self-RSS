@@ -1,4 +1,10 @@
-import type { ApiResponse, AuthSession, AuthSessionsResponse } from '@self-feed/shared';
+import type {
+	ApiResponse,
+	AuthSession,
+	AuthSessionsResponse,
+	ReadingSettings,
+} from '@self-feed/shared';
+import { defaultReadingSettings } from '@self-feed/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
@@ -7,6 +13,7 @@ import { writeArticleListPrefHint } from '@/lib/preferences';
 // --- Preferences ---
 
 export interface Preferences {
+	reading?: ReadingSettings;
 	theme: string;
 	fontFamily: string;
 	textSize: number;
@@ -44,12 +51,12 @@ export function usePreferences() {
 export function useUpdatePreferences() {
 	const qc = useQueryClient();
 	return useMutation({
-		mutationFn: (data: Partial<Preferences>) =>
+		mutationFn: (data: Partial<Preferences> & { readingBase?: ReadingSettings }) =>
 			apiFetch<ApiResponse<Preferences>>('/preferences', {
 				method: 'PATCH',
 				body: JSON.stringify(data),
 			}).then((response) => response.data),
-		onMutate: async (data) => {
+		onMutate: async ({ readingBase: _base, ...data }) => {
 			await qc.cancelQueries({ queryKey: ['preferences'] });
 			const previous = qc.getQueryData<Preferences>(['preferences']);
 			if (previous) {
@@ -83,6 +90,7 @@ export function usePreferenceSaveQueue(
 	const [savePhase, setSavePhase] = useState<PreferenceSavePhase>('clean');
 	const [closeRequested, setCloseRequested] = useState(false);
 	const pendingPatchRef = useRef<Partial<Preferences> | null>(null);
+	const pendingReadingBase = useRef<ReadingSettings | undefined>(undefined);
 	const saveInFlightRef = useRef(false);
 	const saveFailedRef = useRef(false);
 	const closeRequestedRef = useRef(false);
@@ -123,12 +131,16 @@ export function usePreferenceSaveQueue(
 			try {
 				while (pendingPatchRef.current) {
 					const patch = pendingPatchRef.current;
+					const readingBase = pendingReadingBase.current;
+					pendingReadingBase.current = undefined;
 					pendingPatchRef.current = null;
 					setPendingPatch(null);
 					setSavePhase(isRetry ? 'retrying' : 'saving');
 
 					try {
-						const savedPreferences = normalizePreferences(await mutatePreferences(patch));
+						const savedPreferences = normalizePreferences(
+							await mutatePreferences(readingBase ? { ...patch, readingBase } : patch),
+						);
 						acknowledgedPreferencesRef.current = savedPreferences;
 						const queuedPatch = pendingPatchRef.current as Partial<Preferences> | null;
 						setDraftPreferences({ ...savedPreferences, ...(queuedPatch ?? {}) });
@@ -137,6 +149,7 @@ export function usePreferenceSaveQueue(
 						}
 						isRetry = false;
 					} catch {
+						if (readingBase) pendingReadingBase.current = readingBase;
 						const retainedPatch = { ...patch, ...(pendingPatchRef.current ?? {}) };
 						pendingPatchRef.current = retainedPatch;
 						setPendingPatch(retainedPatch);
@@ -187,6 +200,9 @@ export function usePreferenceSaveQueue(
 			setTheme(normalizeThemePreference(value));
 		}
 
+		// An in-flight response can include remote edits the user hasn't seen yet.
+		if (key === 'reading')
+			pendingReadingBase.current ??= draftPreferences?.reading ?? defaultReadingSettings;
 		const nextPatch = { ...(pendingPatchRef.current ?? {}), [key]: nextValue };
 		pendingPatchRef.current = nextPatch;
 		setPendingPatch(nextPatch);
@@ -210,6 +226,7 @@ export function usePreferenceSaveQueue(
 		if (!acknowledged) return;
 
 		pendingPatchRef.current = null;
+		pendingReadingBase.current = undefined;
 		saveFailedRef.current = false;
 		closeRequestedRef.current = false;
 		setPendingPatch(null);

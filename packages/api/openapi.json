@@ -19,6 +19,196 @@
 			}
 		},
 		"schemas": {
+			"ReadingHistoryEntry": {
+				"type": "object",
+				"required": [
+					"id",
+					"title",
+					"feedTitle",
+					"position",
+					"openedAt"
+				],
+				"properties": {
+					"id": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"title": {
+						"type": "string"
+					},
+					"feedTitle": {
+						"type": "string"
+					},
+					"author": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"excerpt": {
+						"type": [
+							"string",
+							"null"
+						]
+					},
+					"openedAt": {
+						"type": "integer",
+						"format": "int64"
+					},
+					"position": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/ReadingPosition"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				}
+			},
+			"UndoReadResult": {
+				"type": "object",
+				"required": [
+					"count",
+					"feedIds"
+				],
+				"properties": {
+					"count": {
+						"type": "integer"
+					},
+					"feedIds": {
+						"type": "array",
+						"items": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				}
+			},
+			"ReadingPosition": {
+				"type": "object",
+				"required": [
+					"fraction",
+					"device"
+				],
+				"properties": {
+					"fraction": {
+						"type": "number",
+						"minimum": 0,
+						"maximum": 1
+					},
+					"recordedAt": {
+						"type": "integer",
+						"description": "Time of the scroll in Unix milliseconds. Older deliveries cannot rewind a newer position."
+					},
+					"paragraph": {
+						"type": "integer",
+						"minimum": 0,
+						"maximum": 100000
+					},
+					"device": {
+						"type": "string",
+						"enum": [
+							"web",
+							"android"
+						]
+					}
+				}
+			},
+			"ReadingPositionResult": {
+				"type": "object",
+				"required": [
+					"position"
+				],
+				"properties": {
+					"position": {
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/ReadingPosition"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				}
+			},
+			"OlderReadResult": {
+				"type": "object",
+				"required": [
+					"count",
+					"before",
+					"reviewId"
+				],
+				"properties": {
+					"count": {
+						"type": "integer"
+					},
+					"before": {
+						"type": "integer"
+					},
+					"reviewId": {
+						"type": "string"
+					},
+					"undoId": {
+						"type": "string",
+						"format": "uuid"
+					}
+				}
+			},
+			"ArticlesReadChangedEvent": {
+				"type": "object",
+				"required": [
+					"type",
+					"eventId",
+					"updatedAt",
+					"clientId"
+				],
+				"properties": {
+					"type": {
+						"type": "string",
+						"const": "articles.read_changed"
+					},
+					"eventId": {
+						"type": "string"
+					},
+					"updatedAt": {
+						"type": "string",
+						"format": "date-time"
+					},
+					"clientId": {
+						"type": [
+							"string",
+							"null"
+						]
+					}
+				}
+			},
+			"ArticleMutationAck": {
+				"type": "object",
+				"required": [
+					"mutationId",
+					"result"
+				],
+				"properties": {
+					"mutationId": {
+						"type": "string",
+						"format": "uuid"
+					},
+					"result": {
+						"description": "Null if missing or unowned.",
+						"oneOf": [
+							{
+								"$ref": "#/components/schemas/ArticleStateMutation"
+							},
+							{
+								"type": "null"
+							}
+						]
+					}
+				}
+			},
 			"ArticleStateSnapshot": {
 				"type": "object",
 				"required": [
@@ -1559,6 +1749,10 @@
 					"markedCount": {
 						"type": "integer"
 					},
+					"undoId": {
+						"type": "string",
+						"format": "uuid"
+					},
 					"clientId": {
 						"type": [
 							"string",
@@ -1836,6 +2030,9 @@
 						"$ref": "#/components/schemas/ArticlesMarkedReadEvent"
 					},
 					{
+						"$ref": "#/components/schemas/ArticlesReadChangedEvent"
+					},
+					{
 						"$ref": "#/components/schemas/ArticlesNewEvent"
 					},
 					{
@@ -1888,6 +2085,78 @@
 					"userId": {
 						"type": "string",
 						"format": "uuid"
+					},
+					"reading": {
+						"type": "object",
+						"properties": {
+							"olderDays": {
+								"type": "integer",
+								"minimum": 0,
+								"maximum": 3650,
+								"default": 0,
+								"description": "Zero disables the manual age cutoff."
+							},
+							"cacheLimitMb": {
+								"type": "integer",
+								"minimum": 1,
+								"maximum": 2000,
+								"default": 500
+							},
+							"downloadPolicy": {
+								"type": "string",
+								"enum": [
+									"any",
+									"wifi",
+									"manual"
+								],
+								"default": "any"
+							},
+							"muteUntil": {
+								"type": "object",
+								"additionalProperties": {
+									"type": "integer",
+									"format": "int64"
+								},
+								"description": "Unix milliseconds keyed by author:term or keyword:term. Missing keys are permanent."
+							},
+							"groupDuplicates": {
+								"type": "boolean",
+								"default": true
+							},
+							"readGroupedCopies": {
+								"type": "boolean",
+								"default": false
+							},
+							"mutedKeywords": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							},
+							"mutedAuthors": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							},
+							"savedSearches": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							},
+							"feedModes": {
+								"type": "object",
+								"additionalProperties": {
+									"type": "string",
+									"enum": [
+										"full",
+										"excerpt",
+										"original"
+									]
+								}
+							}
+						}
 					},
 					"theme": {
 						"type": "string"
@@ -2088,7 +2357,459 @@
 		}
 	},
 	"paths": {
+		"/articles/history": {
+			"get": {
+				"tags": [
+					"Articles"
+				],
+				"security": [
+					{
+						"bearerAuth": []
+					}
+				],
+				"summary": "Last 50 articles opened by this account",
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"required": [
+										"data"
+									],
+									"properties": {
+										"data": {
+											"type": "array",
+											"items": {
+												"$ref": "#/components/schemas/ReadingHistoryEntry"
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/articles/open": {
+			"post": {
+				"tags": [
+					"Articles"
+				],
+				"security": [
+					{
+						"bearerAuth": []
+					}
+				],
+				"parameters": [
+					{
+						"in": "header",
+						"name": "X-Self-Feed-Client-Time",
+						"required": false,
+						"description": "Device time at dispatch in Unix milliseconds for correcting clock skew.",
+						"schema": {
+							"type": "integer",
+							"format": "int64"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"required": [
+										"data"
+									],
+									"properties": {
+										"data": {
+											"$ref": "#/components/schemas/ReadingPositionResult"
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"summary": "Record an explicit open and return the reading position",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"required": [
+									"articleId",
+									"openedAt"
+								],
+								"properties": {
+									"articleId": {
+										"type": "string",
+										"format": "uuid"
+									},
+									"openedAt": {
+										"type": "integer",
+										"format": "int64"
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/articles/undo-read": {
+			"patch": {
+				"tags": [
+					"Articles"
+				],
+				"security": [
+					{
+						"bearerAuth": []
+					}
+				],
+				"summary": "Undo remaining reads from one bulk action within five minutes",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"required": [
+									"undoId"
+								],
+								"properties": {
+									"undoId": {
+										"type": "string",
+										"format": "uuid"
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"required": [
+										"data"
+									],
+									"properties": {
+										"data": {
+											"$ref": "#/components/schemas/UndoReadResult"
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"/articles/{articleId}/position": {
+			"get": {
+				"tags": [
+					"Articles"
+				],
+				"security": [
+					{
+						"bearerAuth": []
+					}
+				],
+				"parameters": [
+					{
+						"in": "path",
+						"name": "articleId",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"required": [
+										"data"
+									],
+									"properties": {
+										"data": {
+											"$ref": "#/components/schemas/ReadingPositionResult"
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"summary": "Get the reader position for this account"
+			},
+			"patch": {
+				"tags": [
+					"Articles"
+				],
+				"security": [
+					{
+						"bearerAuth": []
+					}
+				],
+				"parameters": [
+					{
+						"in": "path",
+						"name": "articleId",
+						"required": true,
+						"schema": {
+							"type": "string",
+							"format": "uuid"
+						}
+					},
+					{
+						"in": "header",
+						"name": "X-Self-Feed-Client-Time",
+						"required": false,
+						"description": "Device time at dispatch in Unix milliseconds for correcting clock skew.",
+						"schema": {
+							"type": "integer",
+							"format": "int64"
+						}
+					}
+				],
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"required": [
+										"data"
+									],
+									"properties": {
+										"data": {
+											"$ref": "#/components/schemas/ReadingPositionResult"
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"summary": "Save the reader position",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"$ref": "#/components/schemas/ReadingPosition"
+							}
+						}
+					}
+				}
+			}
+		},
+		"/articles/read-older": {
+			"patch": {
+				"tags": [
+					"Articles"
+				],
+				"security": [
+					{
+						"bearerAuth": []
+					}
+				],
+				"summary": "Preview or confirm an enabled age cutoff in one scope",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"required": [
+									"preview",
+									"days"
+								],
+								"properties": {
+									"preview": {
+										"type": "boolean"
+									},
+									"reviewId": {
+										"type": "string",
+										"description": "Required on confirmation. A changed selection returns 409."
+									},
+									"days": {
+										"type": "integer",
+										"minimum": 1,
+										"maximum": 3650
+									},
+									"before": {
+										"type": "integer",
+										"description": "Use the Unix timestamp returned by preview to confirm."
+									},
+									"feedId": {
+										"type": "string",
+										"format": "uuid"
+									},
+									"categoryId": {
+										"type": "string",
+										"format": "uuid"
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"required": [
+										"data"
+									],
+									"properties": {
+										"data": {
+											"$ref": "#/components/schemas/OlderReadResult"
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
 		"/articles/states": {
+			"patch": {
+				"tags": [
+					"Articles"
+				],
+				"security": [
+					{
+						"bearerAuth": []
+					}
+				],
+				"summary": "Apply queued changes in order and acknowledge each unique mutation ID",
+				"requestBody": {
+					"required": true,
+					"content": {
+						"application/json": {
+							"schema": {
+								"type": "object",
+								"required": [
+									"mutations"
+								],
+								"properties": {
+									"mutations": {
+										"type": "array",
+										"minItems": 1,
+										"maxItems": 20,
+										"items": {
+											"type": "object",
+											"required": [
+												"mutationId",
+												"articleId",
+												"kind",
+												"desiredState"
+											],
+											"properties": {
+												"mutationId": {
+													"type": "string",
+													"format": "uuid"
+												},
+												"articleId": {
+													"type": "string",
+													"format": "uuid"
+												},
+												"kind": {
+													"type": "string",
+													"enum": [
+														"read",
+														"saved"
+													]
+												},
+												"desiredState": {
+													"type": "boolean"
+												},
+												"source": {
+													"type": "string",
+													"enum": [
+														"manual",
+														"auto_navigate",
+														"auto_open"
+													],
+													"default": "manual"
+												},
+												"baseRevision": {
+													"type": "integer",
+													"minimum": 0
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"responses": {
+					"200": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"required": [
+										"data"
+									],
+									"properties": {
+										"data": {
+											"type": "array",
+											"items": {
+												"$ref": "#/components/schemas/ArticleMutationAck"
+											}
+										}
+									}
+								}
+							}
+						}
+					},
+					"400": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ApiError"
+								}
+							}
+						}
+					},
+					"401": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ApiError"
+								}
+							}
+						}
+					},
+					"429": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/ApiError"
+								}
+							}
+						}
+					}
+				}
+			},
 			"post": {
 				"tags": [
 					"Articles"
@@ -4492,7 +5213,196 @@
 					"content": {
 						"application/json": {
 							"schema": {
-								"$ref": "#/components/schemas/Preferences"
+								"type": "object",
+								"properties": {
+									"userId": {
+										"type": "string",
+										"format": "uuid"
+									},
+									"reading": {
+										"type": "object",
+										"properties": {
+											"olderDays": {
+												"type": "integer",
+												"minimum": 0,
+												"maximum": 3650,
+												"default": 0,
+												"description": "Zero disables the manual age cutoff."
+											},
+											"cacheLimitMb": {
+												"type": "integer",
+												"minimum": 1,
+												"maximum": 2000,
+												"default": 500
+											},
+											"downloadPolicy": {
+												"type": "string",
+												"enum": [
+													"any",
+													"wifi",
+													"manual"
+												],
+												"default": "any"
+											},
+											"muteUntil": {
+												"type": "object",
+												"additionalProperties": {
+													"type": "integer",
+													"format": "int64"
+												},
+												"description": "Unix milliseconds keyed by author:term or keyword:term. Missing keys are permanent."
+											},
+											"groupDuplicates": {
+												"type": "boolean",
+												"default": true
+											},
+											"readGroupedCopies": {
+												"type": "boolean",
+												"default": false
+											},
+											"mutedKeywords": {
+												"type": "array",
+												"items": {
+													"type": "string"
+												}
+											},
+											"mutedAuthors": {
+												"type": "array",
+												"items": {
+													"type": "string"
+												}
+											},
+											"savedSearches": {
+												"type": "array",
+												"items": {
+													"type": "string"
+												}
+											},
+											"feedModes": {
+												"type": "object",
+												"additionalProperties": {
+													"type": "string",
+													"enum": [
+														"full",
+														"excerpt",
+														"original"
+													]
+												}
+											}
+										}
+									},
+									"theme": {
+										"type": "string"
+									},
+									"fontFamily": {
+										"type": "string"
+									},
+									"textSize": {
+										"type": "integer"
+									},
+									"density": {
+										"type": "string"
+									},
+									"defaultSort": {
+										"type": "string"
+									},
+									"hideRead": {
+										"type": "boolean"
+									},
+									"keyboardShortcutsEnabled": {
+										"type": "boolean"
+									},
+									"autoMarkReadMode": {
+										"type": "string"
+									},
+									"accentColor": {
+										"type": [
+											"string",
+											"null"
+										]
+									},
+									"createdAt": {
+										"type": "string",
+										"format": "date-time"
+									},
+									"updatedAt": {
+										"type": "string",
+										"format": "date-time"
+									},
+									"readingBase": {
+										"type": "object",
+										"properties": {
+											"olderDays": {
+												"type": "integer",
+												"minimum": 0,
+												"maximum": 3650,
+												"default": 0,
+												"description": "Zero disables the manual age cutoff."
+											},
+											"cacheLimitMb": {
+												"type": "integer",
+												"minimum": 1,
+												"maximum": 2000,
+												"default": 500
+											},
+											"downloadPolicy": {
+												"type": "string",
+												"enum": [
+													"any",
+													"wifi",
+													"manual"
+												],
+												"default": "any"
+											},
+											"muteUntil": {
+												"type": "object",
+												"additionalProperties": {
+													"type": "integer",
+													"format": "int64"
+												},
+												"description": "Unix milliseconds keyed by author:term or keyword:term. Missing keys are permanent."
+											},
+											"groupDuplicates": {
+												"type": "boolean",
+												"default": true
+											},
+											"readGroupedCopies": {
+												"type": "boolean",
+												"default": false
+											},
+											"mutedKeywords": {
+												"type": "array",
+												"items": {
+													"type": "string"
+												}
+											},
+											"mutedAuthors": {
+												"type": "array",
+												"items": {
+													"type": "string"
+												}
+											},
+											"savedSearches": {
+												"type": "array",
+												"items": {
+													"type": "string"
+												}
+											},
+											"feedModes": {
+												"type": "object",
+												"additionalProperties": {
+													"type": "string",
+													"enum": [
+														"full",
+														"excerpt",
+														"original"
+													]
+												}
+											}
+										},
+										"description": "The reading settings before the edit, used to merge concurrent changes."
+									}
+								}
 							}
 						}
 					}

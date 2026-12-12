@@ -285,7 +285,7 @@ describe('AuthProvider', () => {
 		expect(queryClient.getQueryData(['stats'])).toBeUndefined();
 	});
 
-	it('clears cached user data on logout even when the API call succeeds', async () => {
+	it('clears cached user data on logout while retaining pending edits for that account', async () => {
 		getAccessTokenMock.mockReturnValue('current-token');
 		apiFetchMock.mockImplementation(async (path: string) => {
 			if (path === '/auth/me') return { data: user('current@example.com') };
@@ -309,6 +309,7 @@ describe('AuthProvider', () => {
 		await waitFor(() => {
 			expect(screen.getByText('logged-out')).toBeTruthy();
 		});
+		expect(clearOfflineStateMock).toHaveBeenCalledWith('user-1', { keepPendingChanges: true });
 		expect(clearTokensMock).toHaveBeenCalled();
 		expect(queryClient.getQueryData(['stats'])).toBeUndefined();
 	});

@@ -14,7 +14,7 @@ import {
 	useQuery,
 	useQueryClient,
 } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef } from 'react';
 import { ApiClientError, apiFetch } from '@/lib/api';
 import { ARTICLE_LIMITS, REFRESH_INTERVALS } from '@/lib/constants';
 import {
@@ -61,7 +61,7 @@ function fetchArticle(articleId: string, signal?: AbortSignal) {
 	).then((r) => r.data);
 }
 
-async function fetchArticleDetailsBatch(
+export async function fetchArticleDetailsBatch(
 	articleIds: readonly string[],
 	signal?: AbortSignal,
 ): Promise<ArticleDetail[]> {
@@ -148,6 +148,9 @@ export function buildSavedArticlesFallback(
 ): InfiniteData<ApiListResponse<ArticleListItem>, string | null> | undefined {
 	if (!params.savedOnly || params.categoryId) return undefined;
 	const byId = new Map<string, ArticleListItem>();
+	for (const [, items] of qc.getQueriesData<ArticleListItem[]>({ queryKey: ['offline-saved'] })) {
+		for (const item of items ?? []) byId.set(item.id, item);
+	}
 	for (const [, value] of qc.getQueriesData({ queryKey: ['articles'] })) {
 		for (const article of articleItemsFromCachedValue(value)) byId.set(article.id, article);
 	}
@@ -209,7 +212,7 @@ export function useArticles(params: ArticleQueryParams = {}) {
 
 export function useInfiniteArticles(
 	params: ArticleQueryParams = {},
-	options: { enabled?: boolean } = {},
+	options: { enabled?: boolean; savedFallback?: boolean } = {},
 ) {
 	const qc = useQueryClient();
 	const handledCursorError = useRef<unknown>(null);
@@ -244,7 +247,8 @@ export function useInfiniteArticles(
 		},
 		getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.cursor : undefined),
 		// Offline rows have no usable server cursor. Keep all retained matches in one page.
-		initialData: () => buildSavedArticlesFallback(qc, params),
+		initialData: () =>
+			options.savedFallback === false ? undefined : buildSavedArticlesFallback(qc, params),
 		initialDataUpdatedAt: 0,
 	});
 	useEffect(() => {
@@ -445,9 +449,16 @@ function reconcileArticleReadState(qc: QueryClient, articleId: string, read: boo
 	}
 }
 
-export function useMarkRead() {
+export const GroupedCopies = createContext<ReadonlyMap<string, readonly string[]> | undefined>(
+	undefined,
+);
+
+export function useMarkRead(groups?: ReadonlyMap<string, readonly string[]>) {
 	const qc = useQueryClient();
-	return useMutation({
+	const inherited = useContext(GroupedCopies);
+	const copies = useRef(groups ?? inherited);
+	copies.current = groups ?? inherited;
+	const mutation = useMutation({
 		// The mutation persists its own outbox before attempting network delivery.
 		networkMode: 'always',
 		mutationFn: async ({ articleId, read }: { articleId: string; read: boolean }) => {
@@ -512,6 +523,17 @@ export function useMarkRead() {
 			}
 		},
 	});
+	const send = mutation.mutate;
+	const mutate = useCallback<typeof send>(
+		(input, options) => {
+			send(input, options);
+			if (input.read)
+				for (const articleId of copies.current?.get(input.articleId) ?? [])
+					send({ articleId, read: true });
+		},
+		[send],
+	);
+	return { ...mutation, mutate };
 }
 
 export function useSetArticleSaved() {
@@ -576,7 +598,7 @@ export function useMarkAllRead() {
 	const qc = useQueryClient();
 	return useMutation({
 		mutationFn: (data: { feedId?: string; categoryId?: string }) =>
-			apiFetch('/articles/mark-all-read', {
+			apiFetch<ApiResponse<{ markedCount: number; undoId?: string }>>('/articles/mark-all-read', {
 				method: 'PATCH',
 				body: JSON.stringify(data),
 			}),

@@ -247,6 +247,98 @@ async function selectBunFeed(page: Page) {
 }
 
 test.describe('bounded browser matrix', () => {
+	test('resumes an Android paragraph across a different layout and records web progress', async ({
+		page,
+	}) => {
+		await installStableReaderFixture(page);
+		const contentHtml = Array.from(
+			{ length: 60 },
+			(_, i) => `<p>Paragraph ${i}. Read this report across screen sizes.</p>`,
+		).join('');
+		await page.route('**/api/v1/articles/detail?*', (route) =>
+			route.fulfill({ json: { data: { ...articleDetail(alphaArticle), contentHtml } } }),
+		);
+		const saved: unknown[] = [];
+		await page.route(/\/api\/v1\/articles\/(?:open|[a-f0-9-]+\/position)$/, (route) => {
+			const request = route.request();
+			if (request.method() === 'PATCH') saved.push(request.postDataJSON());
+			return route.fulfill({
+				json: { data: { position: { device: 'android', paragraph: 16, fraction: 0.62 } } },
+			});
+		});
+		await loginThroughUi(page);
+		await page.getByRole('button', { name: /Alpha Launch/ }).click();
+		const resume = page.getByRole('button', { name: /Resume at 62%.*Android/ });
+		await expect(resume).toBeVisible();
+		expect(saved).toEqual([]);
+		await resume.click();
+		await expect.poll(() => saved.at(-1)).toMatchObject({ device: 'web', paragraph: 16 });
+		await page.getByRole('button', { name: /From start/ }).click();
+		await expect.poll(() => saved.at(-1)).toMatchObject({ device: 'web', fraction: 0 });
+	});
+
+	test('history opens an unfinished story outside the current inbox and resumes it', async ({
+		page,
+	}) => {
+		await installStableReaderFixture(page);
+		const old = {
+			...alphaArticle,
+			id: '88888888-8888-4888-8888-888888888888',
+			title: 'Night train',
+			openedAt: Date.now(),
+			position: { fraction: 0.25, paragraph: 7, device: 'android' },
+		};
+		const contentHtml = Array.from(
+			{ length: 65 },
+			(_, i) => `<p>Railway paragraph ${i}. Across the foothills and up into the valley.</p>`,
+		).join('');
+		await page.route('**/api/v1/articles/history', (route) =>
+			route.fulfill({
+				json: {
+					data: [
+						old,
+						{ ...betaArticle, openedAt: Date.now() - 10, position: { fraction: 1, device: 'web' } },
+					],
+				},
+			}),
+		);
+		await page.route('**/api/v1/articles/detail?*', (route) =>
+			route.fulfill({ json: { data: { ...articleDetail(old), contentHtml } } }),
+		);
+		// Progress advanced on the phone after the Inbox loaded.
+		await page.route('**/api/v1/articles/open', (route) =>
+			route.fulfill({
+				json: { data: { position: { ...old.position, fraction: 0.42, paragraph: 12 } } },
+			}),
+		);
+		await loginThroughUi(page);
+		await expect(page.getByRole('button', { name: /Continue reading.*Night train/ })).toBeVisible();
+		await page.getByRole('button', { name: 'History', exact: true }).click();
+		const dialog = page.getByRole('dialog', { name: 'Reading history' });
+		await dialog.getByRole('button', { name: 'Unfinished' }).click();
+		await expect(dialog.getByText('Beta Update')).toHaveCount(0);
+		await dialog.getByRole('button', { name: /Night train/ }).click();
+		await expect(page.getByRole('heading', { name: 'Night train' })).toBeVisible();
+		await expect(page.getByRole('button', { name: /From start/ })).toBeVisible();
+		await expect
+			.poll(() =>
+				page
+					.locator('.reader-content p')
+					.nth(12)
+					.evaluate((node) => {
+						const scroller = node.closest('div.overflow-auto');
+						if (!scroller) throw Error('Missing reader scroller');
+						const bar = scroller.querySelector('.reader-mobile-bar');
+						return Math.abs(
+							node.getBoundingClientRect().top -
+								scroller.getBoundingClientRect().top -
+								(bar?.getBoundingClientRect().height ?? 0),
+						);
+					}),
+			)
+			.toBeLessThan(2);
+	});
+
 	test('mobile reader returns to the feed list after an article fails to load', async ({
 		page,
 	}) => {
@@ -373,6 +465,21 @@ test.describe('bounded browser matrix', () => {
 		await expect(dialog).toHaveCount(0);
 		expect(markAllRequests).toBe(0);
 		await expect(page.getByRole('button', { name: /Alpha Launch/ })).toBeVisible();
+		const undoId = '99999999-9999-4999-8999-999999999999';
+		await page.route('**/api/v1/articles/mark-all-read', (route) =>
+			route.fulfill({ json: { data: { markedCount: 2, feedIds: [bunFeedId], undoId } } }),
+		);
+		let receipt: unknown;
+		await page.route('**/api/v1/articles/undo-read', (route) => {
+			receipt = route.request().postDataJSON();
+			return route.fulfill({ json: { data: { count: 2, feedIds: [bunFeedId] } } });
+		});
+		await page.getByRole('button', { name: 'Mark all read' }).click();
+		await dialog.getByRole('button', { name: 'Mark all read' }).click();
+		const undo = page.getByRole('button', { name: 'Undo', exact: true });
+		await undo.click();
+		await expect(undo).toHaveCount(0);
+		expect(receipt).toEqual({ undoId });
 	});
 
 	test('failed search is distinct from an empty result and Retry recovers', async ({ page }) => {

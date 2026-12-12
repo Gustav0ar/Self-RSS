@@ -49,6 +49,27 @@ class StartupBenchmark {
             "Synthetic startup fixture was not rendered"
         }
     }
+
+    @Test
+    fun openReader() = benchmarkRule.measureRepeated(
+        packageName = TARGET_PACKAGE,
+        metrics = listOf(FrameTimingMetric()),
+        compilationMode = CompilationMode.Partial(),
+        iterations = 10,
+        setupBlock = {
+            killProcess()
+            startActivityAndWait(benchmarkReaderIntent())
+            check(device.wait(Until.hasObject(By.desc(BenchmarkArticleCardDescription)), UiTimeoutMillis)) {
+                "Benchmark article card was not rendered"
+            }
+        },
+    ) {
+        device.findObject(By.desc(BenchmarkArticleCardDescription)).click()
+        check(device.wait(Until.hasObject(By.desc(BenchmarkReaderReadyDescription)), UiTimeoutMillis)) {
+            "Benchmark reader did not become ready"
+        }
+        device.waitForIdle()
+    }
 }
 
 /**

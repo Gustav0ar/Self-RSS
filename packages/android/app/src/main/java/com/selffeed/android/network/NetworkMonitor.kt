@@ -30,6 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * fully torn down.
  */
 interface NetworkMonitor {
+    val wifi: Boolean get() = false
+    val wifiChanges: kotlinx.coroutines.flow.Flow<Boolean> get() = kotlinx.coroutines.flow.emptyFlow()
     val online: StateFlow<Boolean>
     val unmetered: StateFlow<Boolean>
         get() = online
@@ -55,6 +57,23 @@ class AndroidNetworkMonitor(
 
     private val cm: ConnectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    // A second validated interface may be present while cellular is the default route.
+    override val wifi: Boolean
+        get() = cm.getNetworkCapabilities(cm.activeNetwork)?.let {
+            it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } == true
+
+    private val defaultWifi = MutableStateFlow(wifi)
+    override val wifiChanges = defaultWifi.asStateFlow()
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            defaultWifi.value = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        override fun onLost(network: Network) { defaultWifi.value = false }
+    }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -102,6 +121,7 @@ class AndroidNetworkMonitor(
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         cm.registerNetworkCallback(request, callback)
+        cm.registerDefaultNetworkCallback(defaultCallback)
 
         val registerObserver = Runnable { lifecycleOwner.lifecycle.addObserver(this) }
         val mainLooper = Looper.getMainLooper()
@@ -118,6 +138,7 @@ class AndroidNetworkMonitor(
 
     override fun onDestroy(owner: LifecycleOwner) {
         runCatching { cm.unregisterNetworkCallback(callback) }
+        runCatching { cm.unregisterNetworkCallback(defaultCallback) }
     }
 
     private fun recalculateConnectivity() {

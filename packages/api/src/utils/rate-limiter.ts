@@ -12,8 +12,9 @@ const TEST_READ_RATE_LIMIT_MAX = 1_000;
 const DAILY_COUNTER_TTL_MS = 48 * 60 * 60 * 1_000;
 
 const INCREMENT_WITH_TTL_SCRIPT = `
-local current = redis.call("INCR", KEYS[1])
-if current == 1 then
+local cost = tonumber(ARGV[2]) or 1
+local current = redis.call("INCRBY", KEYS[1], cost)
+if current == cost then
 	redis.call("PEXPIRE", KEYS[1], ARGV[1])
 end
 return current
@@ -26,8 +27,9 @@ const CHECK_REVOKED_AND_INCREMENT_SCRIPT = `
 if redis.call("EXISTS", KEYS[2]) == 1 then
 	return -1
 end
-local current = redis.call("INCR", KEYS[1])
-if current == 1 then
+local cost = tonumber(ARGV[2]) or 1
+local current = redis.call("INCRBY", KEYS[1], cost)
+if current == cost then
 	redis.call("PEXPIRE", KEYS[1], ARGV[1])
 end
 return current
@@ -46,27 +48,29 @@ function getReadRateLimit(productionMaxRequests = STANDARD_READ_RATE_LIMIT_MAX) 
 export interface RateLimitConfig {
 	windowMs: number;
 	maxRequests: number;
+	cost?: number;
 	failureMode?: 'open' | 'closed';
 }
 
 export class RateLimiter {
 	constructor(private redis: Redis) {}
 
-	private async incrementWithTtl(redisKey: string, ttlMs: number): Promise<number> {
+	private async incrementWithTtl(redisKey: string, ttlMs: number, cost?: number): Promise<number> {
+		const args = cost === undefined ? [String(ttlMs)] : [String(ttlMs), String(cost)];
 		let result: unknown;
 		if (typeof this.redis.evalsha === 'function') {
 			try {
-				result = await this.redis.evalsha(INCREMENT_WITH_TTL_SHA, 1, redisKey, String(ttlMs));
+				result = await this.redis.evalsha(INCREMENT_WITH_TTL_SHA, 1, redisKey, ...args);
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);
 				if (message.includes('NOSCRIPT')) {
-					result = await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, redisKey, String(ttlMs));
+					result = await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, redisKey, ...args);
 				} else {
 					throw err;
 				}
 			}
 		} else {
-			result = await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, redisKey, String(ttlMs));
+			result = await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, redisKey, ...args);
 		}
 		if (typeof result !== 'number' && typeof result !== 'string') {
 			throw new Error('Invalid Redis rate limit counter response');
@@ -99,6 +103,7 @@ export class RateLimiter {
 						redisKey,
 						revokedSessionKey,
 						String(config.windowMs),
+						String(config.cost ?? 1),
 					);
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
@@ -109,6 +114,7 @@ export class RateLimiter {
 							redisKey,
 							revokedSessionKey,
 							String(config.windowMs),
+							String(config.cost ?? 1),
 						);
 					} else {
 						throw err;
@@ -121,6 +127,7 @@ export class RateLimiter {
 					redisKey,
 					revokedSessionKey,
 					String(config.windowMs),
+					String(config.cost ?? 1),
 				);
 			}
 			const current = Number(result);
@@ -159,7 +166,7 @@ export class RateLimiter {
 	): Promise<{ allowed: boolean; remaining: number }> {
 		const redisKey = CacheKeys.rateLimit(key);
 		try {
-			const current = await this.incrementWithTtl(redisKey, config.windowMs);
+			const current = await this.incrementWithTtl(redisKey, config.windowMs, config.cost);
 			const remaining = Math.max(0, config.maxRequests - current);
 			return { allowed: current <= config.maxRequests, remaining };
 		} catch (error) {

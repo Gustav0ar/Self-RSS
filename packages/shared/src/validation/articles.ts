@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ARTICLE_MUTATION_BATCH_LIMIT } from '../contracts/api.js';
 
 export const markReadSchema = z.object({
 	read: z.boolean(),
@@ -13,6 +14,27 @@ export const saveArticleSchema = z.object({
 	baseRevision: z.number().int().nonnegative().optional(),
 });
 
+export const articleMutationBatchSchema = z.object({
+	mutations: z
+		.array(
+			z.object({
+				articleId: z.string().uuid(),
+				mutationId: z.string().uuid(),
+				kind: z.enum(['read', 'saved']),
+				desiredState: z.boolean(),
+				baseRevision: markReadSchema.shape.baseRevision,
+				source: markReadSchema.shape.source,
+			}),
+		)
+		.min(1)
+		.max(ARTICLE_MUTATION_BATCH_LIMIT)
+		.refine(
+			(items) => new Set(items.map((item) => item.mutationId)).size === items.length,
+			'Mutation IDs must be unique',
+		),
+});
+export type ArticleMutationBatch = z.infer<typeof articleMutationBatchSchema>;
+
 export const markAllReadSchema = z
 	.object({
 		categoryId: z.string().uuid().optional(),
@@ -22,6 +44,41 @@ export const markAllReadSchema = z
 		message: 'Specify either categoryId or feedId, not both',
 		path: ['feedId'],
 	});
+
+export const olderReadSchema = markAllReadSchema.and(
+	z.object({
+		days: z.number().int().min(1).max(3650),
+		preview: z.boolean(),
+		before: z.number().int().positive().optional(),
+		reviewId: z
+			.string()
+			.regex(/^[a-f0-9]{64}$/)
+			.optional(),
+	}),
+);
+export type OlderReadInput = z.infer<typeof olderReadSchema>;
+export const undoReadSchema = z.object({ undoId: z.string().uuid() });
+export const openArticleSchema = z.object({
+	articleId: z.string().uuid(),
+	openedAt: z.number().int().positive().safe(),
+});
+export const readingPositionSchema = z.object({
+	fraction: z.number().min(0).max(1),
+	recordedAt: z.number().int().positive().safe().optional(),
+	paragraph: z.number().int().min(0).max(100000).optional(),
+	device: z.enum(['web', 'android']),
+});
+export type ReadingPosition = z.infer<typeof readingPositionSchema>;
+
+export interface ReadingHistoryEntry {
+	id: string;
+	title: string;
+	feedTitle: string;
+	author: string | null;
+	excerpt: string | null;
+	openedAt: number;
+	position: ReadingPosition | null;
+}
 
 export const articleQuerySchema = z.object({
 	categoryId: z.string().uuid().optional(),
@@ -143,6 +200,7 @@ export const feedHealthUpdatedEventSchema = z.object({
 });
 
 export const realtimeEventSchema = z.discriminatedUnion('type', [
+	readStateEventMetadataSchema.extend({ type: z.literal('articles.read_changed') }),
 	articleReadStateChangedEventSchema,
 	articleSavedStateChangedEventSchema,
 	articlesMarkedReadEventSchema,

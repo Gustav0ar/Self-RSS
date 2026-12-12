@@ -687,7 +687,12 @@ describe('ArticleService', () => {
 
 		const result = await service.markAllRead('user-1', {}, 'client-1');
 
-		expect(articleRepo.markAllRead).toHaveBeenCalledWith('user-1', ['feed-1', 'feed-2']);
+		expect(articleRepo.markAllRead).toHaveBeenCalledWith(
+			'user-1',
+			['feed-1', 'feed-2'],
+			undefined,
+			result.undoId,
+		);
 		expect(metricsRepo.incrementReadCount).toHaveBeenCalledWith('user-1', 3);
 		expect(redis.del).toHaveBeenCalledWith(
 			'unread:user-1',
@@ -704,7 +709,11 @@ describe('ArticleService', () => {
 				clientId: 'client-1',
 			}),
 		);
-		expect(result).toEqual({ markedCount: 3, feedIds: ['feed-1', 'feed-2'] });
+		expect(result).toEqual({
+			undoId: expect.any(String),
+			markedCount: 3,
+			feedIds: ['feed-1', 'feed-2'],
+		});
 	});
 
 	it('does not publish markAllRead events when nothing changed', async () => {

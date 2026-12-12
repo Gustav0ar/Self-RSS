@@ -4,7 +4,6 @@ import {
 	ALLOWED_HTML_ATTRS,
 	ALLOWED_HTML_TAGS,
 	FORBID_HTML_TAGS,
-	KNOWN_EMBED_HOSTS,
 	TEXT_BOUNDARY_TAGS,
 	VIDEO_LOADER_PLACEHOLDER_PATH,
 	VOID_HTML_TAGS,
@@ -46,6 +45,13 @@ const VIMEO_HOSTS = new Set(['vimeo.com', 'www.vimeo.com']);
 const STREAMABLE_HOSTS = new Set(['streamable.com', 'www.streamable.com']);
 const VIDEOPRESS_HOSTS = new Set(['videopress.com', 'www.videopress.com', 'video.wordpress.com']);
 const WP_VIDEO_FILE_HOSTS = new Set(['videos.files.wordpress.com', 'videos.wordpress.com']);
+const X_HOSTS = new Set([
+	'twitter.com',
+	'www.twitter.com',
+	'platform.twitter.com',
+	'x.com',
+	'www.x.com',
+]);
 const YOUTUBE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const NUMERIC_ID_REGEX = /^\d+$/;
 const ALPHANUMERIC_ID_REGEX = /^[a-zA-Z0-9]+$/;
@@ -106,13 +112,11 @@ export function getProviderFromUrl(url: string): string {
 		const hostname = new URL(url, 'https://placeholder.invalid').hostname
 			.toLowerCase()
 			.replace(/\.$/, '');
-		if (KNOWN_EMBED_HOSTS.has(hostname)) {
-			if (hostname.includes('youtube') || hostname === 'youtu.be') return 'youtube';
-			if (hostname.includes('vimeo')) return 'vimeo';
-			if (hostname.includes('streamable')) return 'streamable';
-			if (hostname.includes('videopress') || hostname.includes('wordpress')) return 'videopress';
-			if (hostname.includes('twitter') || hostname.endsWith('x.com')) return 'x';
-		}
+		if (YOUTUBE_HOSTS.has(hostname) || hostname === 'youtu.be') return 'youtube';
+		if (VIMEO_HOSTS.has(hostname) || hostname === 'player.vimeo.com') return 'vimeo';
+		if (STREAMABLE_HOSTS.has(hostname)) return 'streamable';
+		if (VIDEOPRESS_HOSTS.has(hostname) || WP_VIDEO_FILE_HOSTS.has(hostname)) return 'videopress';
+		if (X_HOSTS.has(hostname)) return 'x';
 		return hostname.replace(/^www\./, '') || 'embed';
 	} catch {
 		return 'embed';

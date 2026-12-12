@@ -1,124 +1,109 @@
 import { resolve } from 'node:path';
-import { type BenchmarkMetric, parseArg, readBenchmarkResult, round3 } from './lib/stats.js';
+import { parseArg, readBenchmarkResult, type SuiteBenchmarkResult } from './lib/stats.js';
 
-interface ComparisonRow {
-	name: string;
-	unit: string;
-	baseline: number;
-	optimized: number;
-	reductionPct: number;
-	speedupX: number;
+type Suite = SuiteBenchmarkResult['suite'];
+const targets = {
+	api: ['HTTP latency'],
+	web: ['Browser elapsed time', 'Browser main-thread work'],
+	android: ['Android host JVM (Robolectric)'],
+} as const;
+
+function metricGroup(suite: Suite, name: string) {
+	if (suite === 'android') return targets.android[0];
+	if (suite === 'api')
+		return name.startsWith('http.') ? targets.api[0] : 'API subsystem diagnostics';
+	if (name.startsWith('browser.')) {
+		if (name.endsWith('Wall')) return targets.web[0];
+		if (name.includes('MainThread')) return targets.web[1];
+		return 'Browser diagnostics';
+	}
+	return 'Web microbenchmarks and bundle diagnostics';
 }
 
 function compareSuite(baselinePath: string, optimizedPath: string) {
 	const baseline = readBenchmarkResult(baselinePath);
 	const optimized = readBenchmarkResult(optimizedPath);
-	const optMap = new Map<string, BenchmarkMetric>(optimized.metrics.map((m) => [m.name, m]));
-
-	const rows: ComparisonRow[] = [];
-	const latencyRatios: number[] = [];
-
-	for (const base of baseline.metrics) {
-		const opt = optMap.get(base.name);
-		if (!opt) continue;
-		const bVal = base.median;
-		const oVal = opt.median;
-		const reductionPct = bVal > 0 ? ((bVal - oVal) / bVal) * 100 : 0;
-		const speedupX = oVal > 0 ? bVal / oVal : bVal === 0 ? 1 : Number.POSITIVE_INFINITY;
-		rows.push({
-			name: base.name,
-			unit: base.unit,
-			baseline: bVal,
-			optimized: oVal,
-			reductionPct: round3(reductionPct),
-			speedupX: round3(speedupX),
-		});
-		if (base.unit === 'ms' && bVal > 0 && oVal > 0) {
-			latencyRatios.push(oVal / bVal);
-		}
-	}
-
-	const geoMeanRatio =
-		latencyRatios.length > 0
-			? Math.exp(
-					latencyRatios.reduce((acc, ratio) => acc + Math.log(ratio), 0) / latencyRatios.length,
-				)
-			: 1;
-	const geoReductionPct = round3((1 - geoMeanRatio) * 100);
-	const geoSpeedupX = round3(1 / geoMeanRatio);
-
-	const totalBaseMs = rows
-		.filter((r) => r.unit === 'ms')
-		.reduce((sum, row) => sum + row.baseline, 0);
-	const totalOptMs = rows
-		.filter((r) => r.unit === 'ms')
-		.reduce((sum, row) => sum + row.optimized, 0);
-	const totalReductionPct =
-		totalBaseMs > 0 ? round3(((totalBaseMs - totalOptMs) / totalBaseMs) * 100) : 0;
-
-	console.log(
-		`\n==================== ${baseline.suite.toUpperCase()} COMPARISON ====================`,
-	);
-	console.log(`Baseline : ${baseline.label} (${baseline.gitSha})`);
-	console.log(`Optimized: ${optimized.label} (${optimized.gitSha})`);
-	console.log(
-		`${'Metric'.padEnd(42)} | ${'Base'.padStart(10)} | ${'Opt'.padStart(10)} | ${'Change'.padStart(9)} | ${'Speedup'.padStart(8)}`,
-	);
-	console.log('-'.repeat(92));
-	for (const row of rows) {
-		const sign = row.reductionPct >= 0 ? '-' : '+';
-		const absPct = Math.abs(row.reductionPct).toFixed(1);
-		console.log(
-			`${row.name.padEnd(42)} | ${`${row.baseline}${row.unit === 'ms' ? 'ms' : row.unit === 'bytes' ? 'B' : ''}`.padStart(10)} | ${`${row.optimized}${row.unit === 'ms' ? 'ms' : row.unit === 'bytes' ? 'B' : ''}`.padStart(10)} | ${`${sign}${absPct}%`.padStart(9)} | ${`${row.speedupX.toFixed(2)}x`.padStart(8)}`,
+	const { suite } = baseline;
+	if (
+		suite !== optimized.suite ||
+		baseline.environment.workload !== optimized.environment.workload
+	) {
+		throw new Error(
+			'Benchmark suites or workload versions differ. Rerun both revisions with the same harness.',
 		);
 	}
-	console.log('-'.repeat(92));
-	console.log(
-		`Geometric Mean Latency Reduction: ${geoReductionPct.toFixed(1)}% faster (${geoSpeedupX.toFixed(2)}x speedup)`,
-	);
-	console.log(
-		`Total Latency Sum: ${round3(totalBaseMs)}ms -> ${round3(totalOptMs)}ms (-${totalReductionPct.toFixed(1)}%)`,
-	);
+	const candidates = new Map(optimized.metrics.map((m) => [m.name, m]));
+	const groups = new Map<string, string[]>();
+	const ratios = new Map<string, number[]>(targets[suite].map((group) => [group, []]));
+	for (const base of baseline.metrics) {
+		const opt = candidates.get(base.name);
+		if (!opt || opt.unit !== base.unit)
+			throw new Error(`Missing or incompatible metric: ${base.name}`);
+		candidates.delete(base.name);
+		const group = metricGroup(suite, base.name);
+		const gated = base.unit === 'ms' ? ratios.get(group) : undefined;
+		for (const sample of [base, opt]) {
+			if (
+				!sample.samples ||
+				!Number.isFinite(sample.median) ||
+				!Number.isFinite(sample.p95) ||
+				(gated && sample.median <= 0)
+			)
+				throw new Error(`Invalid sample: ${base.name}`);
+		}
+		const ratio = base.median > 0 ? opt.median / base.median : undefined;
+		if (gated && ratio !== undefined) gated.push(ratio);
+		const delta = ratio === undefined ? 'n/a' : `${((ratio - 1) * 100).toFixed(1)}%`;
+		const row = [
+			base.name.padEnd(44),
+			base.unit.padEnd(5),
+			`${base.samples}/${opt.samples}`.padStart(9),
+			`${base.median} -> ${opt.median}`.padStart(22),
+			`${base.p95} -> ${opt.p95}`.padStart(22),
+			delta.padStart(8),
+		].join(' | ');
+		const lines = groups.get(group) ?? [];
+		lines.push(row);
+		groups.set(group, lines);
+	}
 
-	return {
-		suite: baseline.suite,
-		geoReductionPct,
-		geoSpeedupX,
-		totalReductionPct,
-		rows,
-	};
+	console.log(
+		`\n${suite.toUpperCase()}   ${baseline.label} (${baseline.gitSha}) -> ${optimized.label} (${optimized.gitSha})`,
+	);
+	if (suite === 'android')
+		console.log(
+			'Measure cold startup and reader frames separately on a device with StartupBenchmark.',
+		);
+	for (const [group, lines] of groups) {
+		console.log(`\n${group}`);
+		console.log(
+			'Metric                                       | Unit  |   Samples |                 Median |                    P95 | Median Δ',
+		);
+		console.log(lines.join('\n'));
+	}
+	if (candidates.size) console.log('No baseline for', [...candidates.keys()].join(', '));
+	for (const [group, values] of ratios) {
+		if (!values.length) throw new Error(`No timings for ${group}`);
+		const mean = Math.exp(values.reduce((sum, value) => sum + Math.log(value), 0) / values.length);
+		const passed = mean <= 0.7;
+		console.log(
+			`[${passed ? 'PASS' : 'FAIL'}] ${group}   ${((1 - mean) * 100).toFixed(1)}% geometric mean reduction (target 30%)`,
+		);
+		if (!passed) process.exitCode = 1;
+	}
 }
 
-const pairs: [string, string][] = [];
-const singleBase = parseArg(process.argv, '--baseline');
-const singleOpt = parseArg(process.argv, '--optimized');
-
-if (singleBase && singleOpt) {
-	pairs.push([resolve(singleBase), resolve(singleOpt)]);
+const baseline = parseArg(process.argv, '--baseline');
+const optimized = parseArg(process.argv, '--optimized');
+if (baseline && optimized) {
+	compareSuite(resolve(baseline), resolve(optimized));
+} else if (baseline || optimized) {
+	throw new Error('Supply both --baseline and --optimized.');
 } else {
-	for (const suite of ['api', 'web', 'android'] as const) {
-		pairs.push([
+	for (const suite of ['api', 'web', 'android']) {
+		compareSuite(
 			resolve(`benchmarks/results/${suite}-baseline.json`),
 			resolve(`benchmarks/results/${suite}-optimized.json`),
-		]);
-	}
-}
-
-let allPassed = true;
-for (const [b, o] of pairs) {
-	const summary = compareSuite(b, o);
-	if (summary.geoReductionPct < 30) {
-		allPassed = false;
-		console.error(
-			`[FAIL] ${summary.suite} geometric mean latency reduction (${summary.geoReductionPct}%) is below 30% target!`,
-		);
-	} else {
-		console.log(
-			`[PASS] ${summary.suite} achieved ${summary.geoReductionPct}% latency reduction (${summary.geoSpeedupX}x speedup) >= 30% target.`,
 		);
 	}
-}
-
-if (!allPassed) {
-	process.exit(1);
 }

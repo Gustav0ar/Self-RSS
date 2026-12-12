@@ -4,11 +4,13 @@ import type {
 	ApiListResponse,
 	ArticleDetail,
 	ArticleListItem,
+	ArticleMutationBatch,
 	CategoryWithCounts,
 	FeedWithCounts,
+	MarkReadInput,
 } from '@self-feed/shared';
 import { QueryClient } from '@tanstack/react-query';
-import { describe, it } from 'vitest';
+import { describe, it, vi } from 'vitest';
 import {
 	type BenchmarkMetric,
 	measureAsync,
@@ -20,11 +22,15 @@ import { applyArticleReadState } from '../../src/hooks/queries/article-cache-upd
 import { applyUnreadCountDelta } from '../../src/hooks/queries/unread-count-cache';
 import {
 	clearOfflineState,
+	flushOfflineArticleMutations,
 	persistQueryClient,
+	queueArticleStateMutation,
 	readOfflineSnapshot,
 	setOfflineSessionUser,
 } from '../../src/lib/offline-store';
 import { sanitizeArticleHtml } from '../../src/lib/sanitize-article';
+
+const USER_ID = 'bench-user-1';
 
 function buildHeavyArticleHtml(index: number): string {
 	const sections: string[] = [];
@@ -60,7 +66,8 @@ function makeArticleListItem(index: number, feedId: string, baseMs: number): Art
 		feedId,
 		feedTitle: `Feed ${index % 50}`,
 		title: `Benchmark Article ${index}`,
-		url: `https://example.com/articles/${index}`,
+		feedFaviconUrl: null,
+		canonicalUrl: `https://example.com/articles/${index}`,
 		author: `Author ${index % 8}`,
 		excerpt: `Short summary excerpt for benchmark article ${index}.`,
 		heroImageUrl: `https://cdn.example.com/hero-${index % 20}.jpg`,
@@ -80,6 +87,14 @@ function makeArticleDetail(index: number, feedId: string, baseMs: number): Artic
 	const html = buildHeavyArticleHtml(index).slice(0, 10_000);
 	return {
 		...item,
+		guid: item.id,
+		hash: item.id,
+		feedSiteUrl: null,
+		isEnriched: true,
+		enrichmentQueuedAt: null,
+		enrichmentAttemptedAt: null,
+		enrichedAt: null,
+		enrichmentError: null,
 		contentHtml: html,
 		contentText: `Full readable content text for article ${index}. `.repeat(40),
 		fetchedAt: item.publishedAt ?? new Date(baseMs).toISOString(),
@@ -88,7 +103,9 @@ function makeArticleDetail(index: number, feedId: string, baseMs: number): Artic
 				id: `media-${index}`,
 				type: 'image',
 				url: item.heroImageUrl ?? 'https://cdn.example.com/hero.jpg',
-				mimeType: 'image/jpeg',
+				provider: 'unknown',
+				articleId: item.id,
+				embedUrl: null,
 				width: 800,
 				height: 450,
 				position: 0,
@@ -119,12 +136,14 @@ function buildCategoryTree(
 				siteUrl: `https://feed-${idx}.example.com`,
 				description: null,
 				faviconUrl: null,
-				status: 'active',
+				lifecycleStatus: 'active',
+				userId: USER_ID,
+				pollingIntervalMinutes: 60,
 				lastSyncedAt: '2026-12-09T12:00:00.000Z',
-				lastSyncStatus: 'idle',
+				syncStatus: 'idle',
 				lastSyncError: null,
 				lastSyncErrorAt: null,
-				consecutiveFailures: 0,
+				updatedAt: '2026-12-09T12:00:00.000Z',
 				unreadCount: 25,
 				createdAt: '2026-10-01T00:00:00.000Z',
 			};
@@ -133,6 +152,9 @@ function buildCategoryTree(
 		}
 		categories.push({
 			id: catId,
+			userId: USER_ID,
+			createdAt: '2026-10-01T00:00:00.000Z',
+			updatedAt: '2026-12-09T12:00:00.000Z',
 			parentCategoryId: null,
 			name: `Category ${c}`,
 			slug: `category-${c}`,
@@ -188,7 +210,7 @@ describe('web micro benchmarks', () => {
 		);
 
 		// 3. Offline IndexedDB persistQueryClient + readOfflineSnapshot (250 cached articles ~2.5MB)
-		const userId = 'bench-user-1';
+		const userId = USER_ID;
 		setOfflineSessionUser(userId);
 		await clearOfflineState();
 		const persistQc = new QueryClient();
@@ -218,6 +240,79 @@ describe('web micro benchmarks', () => {
 				{ warmup: 1, iterations: 6 },
 			),
 		);
+		// Measure writes and IndexedDB reads separately from the warm mirror paths above.
+		const changed = makeArticleDetail(0, 'feed-0', baseMs);
+		metrics.push(
+			await measureAsync(
+				'micro.offlinePersistChanged250',
+				async () => {
+					persistQc.setQueryData<ArticleDetail>(['article', changed.id], (article) => {
+						if (!article) throw new Error('Expected a cached article');
+						return { ...article, isRead: !article.isRead };
+					});
+					await persistQueryClient(persistQc, userId);
+				},
+				{ warmup: 1, iterations: 10 },
+			),
+		);
+		metrics.push(
+			await measureAsync(
+				'micro.offlineSnapshotReload250',
+				async () => {
+					setOfflineSessionUser(null);
+					setOfflineSessionUser(userId);
+					const snapshot = await readOfflineSnapshot(userId);
+					if (!snapshot.articleIds.has(changed.id) || snapshot.articleIds.size < 200) {
+						throw new Error('IndexedDB snapshot is incomplete');
+					}
+				},
+				{ warmup: 1, iterations: 10 },
+			),
+		);
+		// Queue outside the timer. The local responder isolates acknowledgement and storage costs.
+		const replayTimes: number[] = [];
+		const replayRequests: number[] = [];
+		const responder = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+			const body = JSON.parse(String(init?.body)) as ArticleMutationBatch | MarkReadInput;
+			if ('read' in body) {
+				return Response.json({
+					data: {
+						read: body.read,
+						revision: (body.baseRevision ?? 0) + 1,
+						conflict: false,
+						success: true,
+					},
+				});
+			}
+			const { mutations } = body;
+			return Response.json({
+				data: mutations.map(({ mutationId, kind, desiredState, baseRevision }) => ({
+					mutationId,
+					result: { [kind]: desiredState, revision: (baseRevision ?? 0) + 1, conflict: false },
+				})),
+			});
+		});
+		try {
+			const ids = Array.from({ length: 20 }, () => crypto.randomUUID());
+			for (let run = 0; run < 11; run++) {
+				for (const id of ids) await queueArticleStateMutation('read', id, run % 2 === 0);
+				responder.mockClear();
+				const start = performance.now();
+				const results = await flushOfflineArticleMutations();
+				const elapsed = performance.now() - start;
+				if (results.length !== ids.length || !results.every((item) => item.status === 'applied')) {
+					throw new Error('Incomplete offline sync');
+				}
+				if (run > 0) {
+					replayTimes.push(elapsed);
+					replayRequests.push(responder.mock.calls.length);
+				}
+			}
+		} finally {
+			responder.mockRestore();
+		}
+		metrics.push(summarizeSamples('micro.outbox.flush20', replayTimes));
+		metrics.push(summarizeSamples('micro.outbox.requests20', replayRequests, 'count'));
 		await clearOfflineState();
 
 		// 4. TanStack Query cache updates: applyArticleReadState + applyUnreadCountDelta
@@ -242,7 +337,7 @@ describe('web micro benchmarks', () => {
 					}
 					data.push(item);
 				}
-				pages.push({ data, meta: { cursor: null, hasMore: false } });
+				pages.push({ data, cursor: null, hasMore: false });
 			}
 			cacheQc.setQueryData(
 				['articles', { feedId: q === 0 ? undefined : `feed-${q}`, sort: 'latest' }],

@@ -44,6 +44,54 @@ class SessionOwnerMigrationTest {
     }
 
     @Test
+    fun `version two preserves pending progress and new opens survive a restart`() = runTest {
+        val prefs = preferences()
+        val key = stringPreferencesKey("reading_positions")
+        val journal = """{"story":{"position":{"fraction":0.4,"device":"android","recordedAt":120},"pending":true}}"""
+        prefs.edit { it[versionKey] = 2L; it[ownerKey] = "owner"; it[key] = journal }
+        fun store() = SessionStore(ApplicationProvider.getApplicationContext(), StandardTestDispatcher(testScheduler), dataStore = prefs)
+        val session = store()
+        session.preload()
+        assertEquals(3L, prefs.data.first()[versionKey])
+        assertEquals(journal, prefs.data.first()[key])
+        session.recordOpen("story", 200)
+        val next = store()
+        next.preload()
+        next.recordOpen("story", 180, delivered = true)
+        assertEquals(200L, next.pendingOpens()["story"])
+        next.beginAuthentication()
+        assertTrue(next.pendingOpens().isEmpty())
+    }
+
+    @Test
+    fun `version one keeps its owner and queue and positions survive restarts and late acknowledgements`() = runTest {
+        val prefs = preferences()
+        val events = stringPreferencesKey("product_analytics_events")
+        prefs.edit { it[versionKey] = 1L; it[ownerKey] = "owner"; it[events] = "retained" }
+        fun store() = SessionStore(ApplicationProvider.getApplicationContext(), StandardTestDispatcher(testScheduler), dataStore = prefs)
+        val original = store()
+        original.preload()
+        assertEquals("owner", prefs.data.first()[ownerKey])
+        assertEquals("retained", prefs.data.first()[events])
+        assertEquals(3L, prefs.data.first()[versionKey])
+        val first = com.selffeed.android.network.ReadingPosition(0.2, "android", 2, 100L)
+        val second = first.copy(fraction = 0.6, recordedAt = 200L)
+        original.storePosition("a", first, true)
+        original.storePosition("a", second, true)
+        val restored = store()
+        restored.preload()
+        restored.storePosition("a", first, false, expected = 100L)
+        assertEquals(SessionStore.Bookmark(second, true), restored.readingPositions()["a"])
+        restored.storePosition("a", second, false, expected = 200L)
+        assertEquals(SessionStore.Bookmark(second, false), restored.readingPositions()["a"])
+        val laterOnSlowPhone = second.copy(fraction = 0.9, recordedAt = 150L)
+        restored.storePosition("a", laterOnSlowPhone, true)
+        assertEquals(SessionStore.Bookmark(laterOnSlowPhone, true), restored.readingPositions()["a"])
+        restored.beginAuthentication()
+        assertTrue(restored.readingPositions().isEmpty())
+    }
+
+    @Test
     fun `new authentication discards the previous accounts analytics and sync request`() = runTest {
         val store = SessionStore(
             ApplicationProvider.getApplicationContext(), StandardTestDispatcher(testScheduler), dataStore = preferences(),
@@ -114,7 +162,7 @@ class SessionOwnerMigrationTest {
         writer.preload()
         val owner = writer.currentSession().ownerId
         assertEquals(owner, UUID.fromString(owner).toString())
-        assertEquals(1L, preferences.data.first()[versionKey])
+        assertEquals(3L, preferences.data.first()[versionKey])
 
         val restored = SessionStore(context, StandardTestDispatcher(testScheduler), dataStore = preferences)
         restored.preload()
@@ -146,12 +194,14 @@ class SessionOwnerMigrationTest {
 
         val migrated = preferences.data.first().asMap()
         original.forEach { (key, value) -> assertEquals(value, migrated[key]) }
-        assertEquals(original.size + 2, migrated.size)
+        assertEquals(original.size + 4, migrated.size)
+        assertEquals("{}", migrated[stringPreferencesKey("pending_article_opens")])
+        assertEquals("{}", migrated[stringPreferencesKey("reading_positions")])
         assertEquals("existing-install", store.getClientId())
         assertEquals("pending-refresh", store.getFeedRefreshRequestId())
         assertEquals("existing-event", store.pendingProductAnalyticsEvents().single().id)
         assertTrue(store.hasValidOfflineAccessLease(1_700_000_001_000L))
-        assertEquals(1L, migrated[versionKey])
+        assertEquals(3L, migrated[versionKey])
     }
 
     @Test
@@ -178,14 +228,14 @@ class SessionOwnerMigrationTest {
         store.clear()
         assertNotEquals(replacement.ownerId, store.currentSession().ownerId)
         assertEquals(store.currentSession().ownerId, preferences.data.first()[ownerKey])
-        assertEquals(1L, preferences.data.first()[versionKey])
+        assertEquals(3L, preferences.data.first()[versionKey])
     }
 
     @Test
     fun `unsupported future schema remains unchanged`() = runTest {
         val preferences = preferences()
         preferences.edit {
-            it[versionKey] = 2
+            it[versionKey] = 4
             it[ownerKey] = "future-owner"
             it[stringPreferencesKey("access_token")] = "opaque-future-token"
         }

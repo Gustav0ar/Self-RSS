@@ -49,7 +49,8 @@ const errors = compareAndroidOpenApiContract(openApi, retrofitSource, modelsSour
 		// Android remains on the backward-compatible read-state stream until it
 		// adopts the web-only feed progress and health event handling.
 		operationKey('GET', '/events/stream'),
-		// Android offline sync fetches per-article details until it adopts batch detail lookup.
+		// Android uses its own per-mutation delivery worker and individual detail requests.
+		operationKey('PATCH', '/articles/states'),
 		operationKey('POST', '/articles/details'),
 	]),
 	schemaMappings: {

@@ -1,4 +1,9 @@
-import { ApiClientError } from './api';
+import type {
+	ApiResponse,
+	ArticleMutationAck,
+	ArticleStateMutationResponse,
+} from '@self-feed/shared';
+import { ApiClientError, apiFetch } from './api';
 
 export const MAX_OUTBOX_ENTRIES = 1_000;
 
@@ -17,13 +22,6 @@ export interface OfflineArticleMutation {
 export interface ArticleRevisionState {
 	read?: number;
 	saved?: number;
-}
-
-export interface ArticleStateMutationResponse {
-	conflict: boolean;
-	read?: boolean;
-	saved?: boolean;
-	revision: number;
 }
 
 export interface OfflineMutationFlushResult {
@@ -62,22 +60,114 @@ export function buildQueuedOutbox(
 	return { mutation, next };
 }
 
-export function applyOutboxAcknowledgement(
-	pendingEntries: OfflineArticleMutation[] | null,
-	mutation: OfflineArticleMutation,
-	conflictRevision?: number,
-): OfflineArticleMutation[] {
-	const pending = pendingEntries ?? [];
-	return conflictRevision === undefined
-		? pending.filter((entry) => entry.mutationId !== mutation.mutationId)
-		: pending.map((entry) =>
-				entry.articleId === mutation.articleId && entry.kind === mutation.kind
-					? { ...entry, mutationId: crypto.randomUUID(), baseRevision: conflictRevision }
-					: entry,
-			);
+// Bound the extra history while retaining every article with a pending edit.
+export const REVISION_HISTORY_LIMIT = 1024;
+
+export function acknowledgeOutbox(
+	revisions: Record<string, ArticleRevisionState> | null,
+	pending: OfflineArticleMutation[] | null,
+	results: OfflineMutationFlushResult[],
+) {
+	const history = new Map(Object.entries(revisions ?? {}));
+	const byId = new Map(results.map((result) => [result.mutation.mutationId, result]));
+	const remaining: OfflineArticleMutation[] = [];
+	for (const entry of pending ?? []) {
+		const receipt = byId.get(entry.mutationId);
+		if (!receipt) remaining.push(entry);
+		else if (receipt.status === 'reconciled') {
+			remaining.push({ ...entry, mutationId: crypto.randomUUID(), baseRevision: receipt.revision });
+		}
+	}
+	for (const { mutation, revision } of results) {
+		if (revision === undefined) continue;
+		const { articleId, kind } = mutation;
+		const previous = history.get(articleId);
+		history.delete(articleId);
+		history.set(articleId, { ...previous, [kind]: Math.max(previous?.[kind] ?? 0, revision) });
+	}
+	if (history.size > REVISION_HISTORY_LIMIT) {
+		const protectedIds = new Set(remaining.map((entry) => entry.articleId));
+		for (const id of history.keys()) {
+			if (history.size <= REVISION_HISTORY_LIMIT) break;
+			if (!protectedIds.has(id)) history.delete(id);
+		}
+	}
+	return { writeA: Object.fromEntries(history), writeB: remaining };
 }
 
-export function buildArticleMutationRequest(mutation: OfflineArticleMutation): {
+function receipt(
+	mutation: OfflineArticleMutation,
+	result: ArticleStateMutationResponse | null,
+): OfflineMutationFlushResult {
+	if (result === null) return { mutation, status: 'discarded' };
+	const authoritativeState = result[mutation.kind];
+	if (
+		typeof authoritativeState !== 'boolean' ||
+		typeof result.conflict !== 'boolean' ||
+		!Number.isSafeInteger(result.revision) ||
+		result.revision < 0
+	) {
+		throw new Error('Invalid article acknowledgement');
+	}
+	return {
+		mutation,
+		status: result.conflict ? 'reconciled' : 'applied',
+		authoritativeState,
+		revision: result.revision,
+	};
+}
+
+type SingleMutationResponse =
+	| ArticleStateMutationResponse
+	| (Omit<ArticleStateMutationResponse, 'conflict'> & { success: true })
+	| { success: true };
+
+export async function sendOutboxBatch(
+	batch: OfflineArticleMutation[],
+	signal: AbortSignal,
+): Promise<OfflineMutationFlushResult[]> {
+	if (batch.length > 1) {
+		try {
+			const mutations = batch.map(({ createdAt: _, ...entry }) => entry);
+			const { data } = await apiFetch<ApiResponse<ArticleMutationAck[]>>('/articles/states', {
+				method: 'PATCH',
+				body: JSON.stringify({ mutations }),
+				signal,
+			});
+			// Never remove a queued edit on a partial or mismatched success response.
+			if (!Array.isArray(data) || data.length !== batch.length) throw new Error('Incomplete batch');
+			return batch.map((item, index) => {
+				const ack = data[index];
+				if (ack?.mutationId !== item.mutationId) throw new Error('Unexpected mutation ID');
+				return receipt(item, ack.result);
+			});
+		} catch (error) {
+			// Older servers and invalid legacy entries can still be handled individually.
+			if (!(error instanceof ApiClientError) || ![400, 404, 405, 413, 422].includes(error.status))
+				throw error;
+		}
+	}
+	const mutation = batch[0]!;
+	const { path, body } = buildArticleMutationRequest(mutation);
+	try {
+		const { data } = await apiFetch<ApiResponse<SingleMutationResponse>>(path, {
+			method: 'PATCH',
+			signal,
+			body: JSON.stringify(body),
+		});
+		if (!data) throw new Error('Missing article acknowledgement');
+		// A legacy single PATCH can acknowledge just the requested state without a revision.
+		if ('conflict' in data) return [receipt(mutation, data)];
+		if (data.success !== true) throw new Error('Incomplete article acknowledgement');
+		if (!('revision' in data)) return [{ mutation, status: 'applied' }];
+		return [receipt(mutation, { ...data, conflict: false })];
+	} catch (error) {
+		if (isTransientMutationError(error)) throw error;
+		return [{ mutation, status: 'discarded' }];
+	}
+}
+
+function buildArticleMutationRequest(mutation: OfflineArticleMutation): {
 	path: string;
 	body: Record<string, unknown>;
 } {
@@ -98,7 +188,7 @@ export function buildArticleMutationRequest(mutation: OfflineArticleMutation): {
 	return { path, body };
 }
 
-export function isTransientMutationError(error: unknown): boolean {
+function isTransientMutationError(error: unknown): boolean {
 	if (!(error instanceof ApiClientError)) return true;
 	return (
 		error.status === 401 ||

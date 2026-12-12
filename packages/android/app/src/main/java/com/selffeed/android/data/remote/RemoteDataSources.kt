@@ -1,5 +1,9 @@
 package com.selffeed.android.data.remote
 
+import com.selffeed.android.network.OpenArticleRequest
+import com.selffeed.android.network.UndoReadRequest
+import com.selffeed.android.network.ReadingPosition
+import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.data.ApiSession
 import com.selffeed.android.network.ApiListResponse
 import com.selffeed.android.network.AdminCreateUserRequest
@@ -191,6 +195,18 @@ class ArticleRemoteDataSource @Inject constructor(
         SaveArticleRequest(saved, mutationId, baseRevision),
         session = session,
     ).data
+
+    suspend fun position(id: String, position: ReadingPosition?, session: ApiSession) =
+        if (position == null) api.openArticle(OpenArticleRequest(id, System.currentTimeMillis()), session).data else api.saveReadingPosition(id, position, session).data
+
+    suspend fun recordOpen(id: String, at: Long, session: ApiSession) =
+        api.openArticle(OpenArticleRequest(id, at), session).data
+
+    suspend fun readingHistory(session: ApiSession) = api.readingHistory(session).data
+
+    suspend fun undoRead(id: String, session: ApiSession) = api.undoRead(UndoReadRequest(id), session).data
+
+    suspend fun olderRead(request: OlderReadRequest, session: ApiSession) = api.olderRead(request, session).data
 
     suspend fun markAllRead(feedId: String?, categoryId: String?, session: ApiSession) =
         api.markAllRead(MarkAllReadRequest(feedId = feedId, categoryId = categoryId), session = session).data

@@ -1,3 +1,4 @@
+import type { ArticleDetail } from '@self-feed/shared';
 import { X } from 'lucide-react';
 import type { MouseEvent, ReactNode } from 'react';
 import { memo, useEffect, useMemo, useRef } from 'react';
@@ -229,3 +230,33 @@ export const ReaderContentBody = memo(function ReaderContentBody({
 		/>
 	);
 });
+
+export function ReaderHeading({
+	article,
+	safeCanonicalUrl,
+}: {
+	article: Pick<ArticleDetail, 'title' | 'author'>;
+	safeCanonicalUrl: string | undefined | null;
+}) {
+	return (
+		<>
+			<h1 className="mt-3 text-2xl font-semibold leading-tight tracking-tight text-foreground sm:text-3xl">
+				{safeCanonicalUrl ? (
+					<a
+						href={safeCanonicalUrl}
+						target="_blank"
+						rel="noopener noreferrer"
+						className="transition-colors hover:text-primary"
+					>
+						{article.title}
+					</a>
+				) : (
+					article.title
+				)}
+			</h1>
+			{article.author ? (
+				<p className="mt-2 text-sm text-muted-foreground">by {article.author}</p>
+			) : null}
+		</>
+	);
+}

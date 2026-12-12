@@ -1,0 +1,67 @@
+<resources>
+    <string name="reading_queue">Reading queue</string>
+    <string name="reading_group_read">Mark grouped copies read together</string>
+    <string name="reading_group">Group duplicate stories</string>
+    <string name="reading_show_older">Show “Mark older articles as read”</string>
+    <string name="reading_days">Age in days (1 to 3650)</string>
+    <string name="reading_apply">Apply</string>
+    <string name="reading_keyword">Keyword</string>
+    <string name="reading_author">Author</string>
+    <string name="reading_mute">Mute</string>
+    <string name="reading_unmute">Unmute</string>
+    <string name="reading_save_search">Save search</string>
+    <string name="reading_remove_search">Remove saved search</string>
+    <plurals name="reading_coverage">
+        <item quantity="one">%1$d of %2$d saved text offline</item>
+        <item quantity="other">%1$d of %2$d saved texts offline</item>
+    </plurals>
+    <string name="reading_retry">Retry downloads</string>
+    <plurals name="reading_older_days">
+        <item quantity="one">Mark older than %1$d day as read</item>
+        <item quantity="other">Mark older than %1$d days as read</item>
+    </plurals>
+    <string name="reading_none">No eligible articles</string>
+    <string name="reading_confirm_title">Mark %1$d as read?</string>
+    <plurals name="reading_confirm_detail">
+        <item quantity="one">Includes muted stories in this queue older than %1$d day.</item>
+        <item quantity="other">Includes muted stories in this queue older than %1$d days.</item>
+    </plurals>
+    <string name="reading_confirm">Mark as read</string>
+    <string name="reading_full">Full text</string>
+    <string name="reading_excerpt">Feed excerpt</string>
+    <string name="reading_original">Original site</string>
+    <string name="reading_feed_mode">This feed · %1$s ▾</string>
+    <plurals name="reading_sources">
+        <item quantity="one">%1$d source ▾</item>
+        <item quantity="other">%1$d sources ▾</item>
+    </plurals>
+    <plurals name="reading_collapse">
+        <item quantity="one">Collapse %1$d source ▴</item>
+        <item quantity="other">Collapse %1$d sources ▴</item>
+    </plurals>
+    <string name="reading_resume">Resume at %1$d%% from %2$s</string>
+    <string name="reading_by_feed">Reading mode by feed</string>
+    <string name="reading_show_saved">Show all saved</string>
+    <string name="reading_offline_only">Offline only</string>
+    <string name="reading_from_start">From start</string>
+    <string name="reading_history">History</string>
+    <string name="history_all">Show all</string>
+    <string name="history_unfinished">Unfinished</string>
+    <string name="history_empty">No recent articles</string>
+    <string name="reading_undo">Undo</string>
+    <string name="continue_reading_progress">Continue reading · %1$d%% · %2$s</string>
+    <string name="mute_duration">Duration</string>
+    <string name="mute_permanent">Until I unmute</string>
+    <string name="mute_day">24 hours</string>
+    <string name="mute_week">7 days</string>
+    <string name="mute_month">30 days</string>
+    <string name="mute_until">Until %1$s</string>
+    <string name="reading_storage">Offline storage</string>
+    <string name="reading_limit">Cache limit</string>
+    <string name="cache_mb">%1$d MB</string>
+    <string name="reading_network">Background downloads</string>
+    <string name="reading_wifi">Wi-Fi only</string>
+    <string name="reading_any">Any network</string>
+    <string name="reading_manual">Manual</string>
+    <string name="reading_protected_text">Saved text stays even if it exceeds the limit. Oldest temporary files go first.</string>
+</resources>

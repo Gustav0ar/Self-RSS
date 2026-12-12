@@ -3,9 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SearchBar } from '../../src/components/search/search-bar';
 
 const useSearchMock = vi.fn();
+const savePreferences = vi.fn();
 let shortcutsEnabled = true;
 
 vi.mock('../../src/hooks/queries', () => ({
+	useUpdatePreferences: () => ({ mutate: savePreferences }),
 	usePreferences: () => ({ data: { keyboardShortcutsEnabled: shortcutsEnabled } }),
 	useSearch: (...args: unknown[]) => useSearchMock(...args),
 	usePrefetchArticle: () => vi.fn(),
@@ -25,6 +27,16 @@ describe('SearchBar', () => {
 			isFetchingNextPage: false,
 			isLoading: false,
 			refetch: vi.fn(),
+		});
+	});
+
+	it('saves the trimmed search as a reusable account preference', () => {
+		render(<SearchBar onSelectArticle={() => {}} />);
+		fireEvent.change(screen.getByRole('combobox'), { target: { value: '  rail  ' } });
+		fireEvent.click(screen.getByRole('button', { name: 'Save search' }));
+		expect(savePreferences).toHaveBeenCalledWith({
+			readingBase: expect.objectContaining({ savedSearches: [] }),
+			reading: expect.objectContaining({ savedSearches: ['rail'] }),
 		});
 	});
 

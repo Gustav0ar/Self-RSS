@@ -4,7 +4,7 @@ import { authPaths, authSchemas } from './auth.spec';
 import { durableFeedPaths, durableFeedSchemas } from './durable-feeds.spec';
 import { feedHistoryPaths } from './feed-history.spec';
 import { apiDataArrayRef, apiDataRef, bearerSecurity, json, listResponse } from './helpers';
-import { preferencesAndStatsSchemas } from './preferences-stats.spec';
+import { preferencesAndStatsPaths, preferencesAndStatsSchemas } from './preferences-stats.spec';
 import { productAnalyticsPaths, productAnalyticsSchemas } from './product-analytics.spec';
 import { realtimePaths, realtimeSchemas } from './realtime.spec';
 
@@ -347,6 +347,7 @@ export const openApiSpec = {
 						},
 					},
 					markedCount: { type: 'integer' },
+					undoId: { type: 'string', format: 'uuid' },
 					clientId: { type: ['string', 'null'] },
 					updatedAt: { type: 'string', format: 'date-time' },
 				},
@@ -799,25 +800,6 @@ export const openApiSpec = {
 				},
 			},
 		},
-		'/preferences': {
-			get: {
-				tags: ['Preferences'],
-				security: bearerSecurity,
-				responses: { '200': json(apiDataRef('#/components/schemas/Preferences')) },
-			},
-			patch: {
-				tags: ['Preferences'],
-				security: bearerSecurity,
-				requestBody: json({ $ref: '#/components/schemas/Preferences' }),
-				responses: { '200': json(apiDataRef('#/components/schemas/Preferences')) },
-			},
-		},
-		'/stats': {
-			get: {
-				tags: ['Stats'],
-				security: bearerSecurity,
-				responses: { '200': json(apiDataRef('#/components/schemas/Stats')) },
-			},
-		},
+		...preferencesAndStatsPaths,
 	},
 } as const;

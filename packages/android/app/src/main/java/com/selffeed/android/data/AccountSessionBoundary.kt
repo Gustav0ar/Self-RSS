@@ -165,13 +165,8 @@ private class AsyncReadWriteLock {
             try {
                 waiter.await()
             } catch (cancelled: CancellationException) {
-                var needsRelease = false
-                synchronized(stateLock) {
-                    if (!waitingReaders.remove(waiter)) {
-                        // Already granted ownership before cancellation observed.
-                        needsRelease = waiter.isCompleted && !waiter.isCancelled
-                    }
-                }
+                // Dequeue reserves ownership under stateLock. Completion happens later.
+                val needsRelease = synchronized(stateLock) { !waitingReaders.remove(waiter) }
                 if (needsRelease) releaseRead()
                 throw cancelled
             }
@@ -208,7 +203,8 @@ private class AsyncReadWriteLock {
                 val readersToWake = mutableListOf<CompletableDeferred<Unit>>()
                 synchronized(stateLock) {
                     if (!waitingWriters.remove(waiter)) {
-                        needsRelease = waiter.isCompleted && !waiter.isCancelled
+                        // The previous holder reserved our write slot before waking us.
+                        needsRelease = true
                     } else if (!writerActive && waitingWriters.isEmpty()) {
                         while (waitingReaders.isNotEmpty()) {
                             activeReaders += 1

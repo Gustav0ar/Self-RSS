@@ -112,7 +112,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 	);
 
 	const clearLocalSession = useCallback(
-		async (userId?: string | null, { keepPendingChanges = false } = {}) => {
+		async (userId?: string | null) => {
 			session.current = null;
 			clearTokens();
 			setOfflineSessionUser(null);
@@ -123,14 +123,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 			setUsername(null);
 			setUser(null);
 			setProductAnalyticsUser(null);
-			await clearOfflineState(userId ?? null, { keepPendingChanges });
+			// Retain only account-scoped delivery state. Sign-in verifies the owner before replay.
+			await clearOfflineState(userId ?? null, { keepPendingChanges: true });
 		},
 		[queryClient],
 	);
 
 	useEffect(() => {
 		setAuthLostHandler((message) => {
-			void clearLocalSession(session.current?.userId, { keepPendingChanges: true }).finally(() => {
+			void clearLocalSession(session.current?.userId).finally(() => {
 				setAuthLostMessage(message);
 				setIsLoading(false);
 			});
@@ -215,7 +216,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 				if (!cancelled && getLastRefreshOutcome() === 'unavailable' && offlineUser) {
 					await restoreSession(offlineUser, true);
 				} else if (!cancelled) {
-					await clearLocalSession(offlineUser?.id, { keepPendingChanges: true });
+					await clearLocalSession(offlineUser?.id);
 				}
 				if (!cancelled) setIsLoading(false);
 				return;
@@ -241,7 +242,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 				if (offlineUser && isUnavailable(error)) {
 					await restoreSession(offlineUser, true);
 				} else {
-					await clearLocalSession(offlineUser?.id, { keepPendingChanges: true });
+					await clearLocalSession(offlineUser?.id);
 				}
 			} finally {
 				if (!cancelled) setIsLoading(false);
@@ -300,7 +301,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 				if (!getAccessToken() && !(await refreshAccessToken())) {
 					if (current.signal.aborted) return;
 					if (getLastRefreshOutcome() === 'rejected') {
-						await clearLocalSession(current.userId, { keepPendingChanges: true });
+						await clearLocalSession(current.userId);
 						setAuthLostMessage('Authentication was lost. Please sign in again.');
 					} else {
 						setIsOffline(true);
@@ -310,7 +311,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 				const response = await apiFetch<ApiResponse<User>>('/auth/me');
 				if (current.signal.aborted) return;
 				if (response.data.id !== current.userId) {
-					await clearLocalSession(current.userId, { keepPendingChanges: true });
+					await clearLocalSession(current.userId);
 					setAuthLostMessage('The signed-in account changed. Please sign in again.');
 					return;
 				}
@@ -327,7 +328,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 				if (isUnavailable(error)) {
 					setIsOffline(true);
 				} else {
-					await clearLocalSession(current.userId, { keepPendingChanges: true });
+					await clearLocalSession(current.userId);
 					setAuthLostMessage('Authentication was lost. Please sign in again.');
 				}
 			} finally {

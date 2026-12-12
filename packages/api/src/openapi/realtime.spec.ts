@@ -74,6 +74,7 @@ export const realtimeSchemas = {
 			{ $ref: '#/components/schemas/ArticleReadStateChangedEvent' },
 			{ $ref: '#/components/schemas/ArticleSavedStateChangedEvent' },
 			{ $ref: '#/components/schemas/ArticlesMarkedReadEvent' },
+			{ $ref: '#/components/schemas/ArticlesReadChangedEvent' },
 			{ $ref: '#/components/schemas/ArticlesNewEvent' },
 			{ $ref: '#/components/schemas/ArticleUpdatedEvent' },
 			{ $ref: '#/components/schemas/FeedSyncProgressEvent' },

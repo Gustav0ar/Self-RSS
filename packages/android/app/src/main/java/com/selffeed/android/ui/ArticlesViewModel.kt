@@ -8,6 +8,9 @@ import androidx.paging.cachedIn
 import com.selffeed.android.data.AppResult
 import com.selffeed.android.data.ArticlePageQuery
 import com.selffeed.android.data.repository.ArticleRepository
+import com.selffeed.android.network.OlderReadRequest
+import com.selffeed.android.network.OlderReadResult
+import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.ArticleDetail
 import com.selffeed.android.network.ArticleListItem
 import com.selffeed.android.network.EnrichArticleResponse
@@ -52,7 +55,10 @@ import kotlinx.coroutines.yield
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
+data class BulkReceipt(val id: String, val count: Int)
+
 data class ArticlesUiState(
+    val undo: BulkReceipt? = null,
     val items: List<ArticleListItem> = emptyList(),
     val articleStates: Map<String, ArticleFlags> = emptyMap(),
     val readerQueue: List<ArticleListItem> = emptyList(),
@@ -356,6 +362,60 @@ class ArticlesViewModel @Inject constructor(
         refreshArticlePager()
     }
 
+    suspend fun history() = repository.readingHistory()
+
+    private fun showUndo(id: String, count: Int) {
+        if (count == 0) return
+        val receipt = BulkReceipt(id, count)
+        _state.update { it.copy(undo = receipt, statusMessage = null) }
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(30_000)
+            _state.update { if (it.undo == receipt) it.copy(undo = null) else it }
+        }
+    }
+
+    private var undoInFlight: String? = null
+
+    fun undoRead(id: String) {
+        if (_state.value.undo?.id != id || undoInFlight == id) return
+        undoInFlight = id
+        viewModelScope.launch {
+            try {
+                when (repository.undoRead(id)) {
+                    is AppResult.Success -> {
+                        _state.update { if (it.undo?.id == id) it.copy(undo = null) else it }
+                        refreshArticles()
+                        _events.emit(ArticleFeatureEvent.ArticlesChanged())
+                    }
+                    is AppResult.Error -> _state.update {
+                        it.copy(errorMessage = PresentationText.resource(R.string.article_update_read_failed))
+                    }
+                }
+            } finally {
+                if (undoInFlight == id) undoInFlight = null
+            }
+        }
+    }
+
+    fun savedCoverage() = repository.savedCoverage()
+    fun retrySavedDownloads() = repository.retrySavedDownloads()
+
+    suspend fun readingPosition(id: String) = (repository.position(id) as? AppResult.Success)?.data?.position
+
+    fun savePosition(id: String, position: ReadingPosition) {
+        viewModelScope.launch { repository.position(id, position) }
+    }
+
+    suspend fun markOlder(request: OlderReadRequest): AppResult<OlderReadResult> {
+        val result = repository.olderRead(request)
+        if (!request.preview && result is AppResult.Success) {
+            result.data.undoId?.let { showUndo(it, result.data.count) }
+            refreshArticles()
+            _events.emit(ArticleFeatureEvent.ArticlesChanged())
+        }
+        return result
+    }
+
     fun scheduleOfflineContentSync() {
         repository.scheduleOfflineContentSync()
     }
@@ -571,7 +631,16 @@ class ArticlesViewModel @Inject constructor(
         markReadInternal(articleId, read = true, source = ReadStateChangeSource.AutoOpen)
     }
 
+    private var groupedCopies = emptyMap<String, List<String>>()
+    fun setGroupedCopies(groups: Map<String, List<String>>) { groupedCopies = groups }
+
     private fun markReadInternal(articleId: String, read: Boolean, source: ReadStateChangeSource) {
+        val copies = groupedCopies[articleId]
+        markSingleRead(articleId, read, source)
+        if (read) copies?.forEach { markSingleRead(it, true, source) }
+    }
+
+    private fun markSingleRead(articleId: String, read: Boolean, source: ReadStateChangeSource) {
         readStateManager.markRead(
             articleId = articleId,
             read = read,
@@ -598,6 +667,7 @@ class ArticlesViewModel @Inject constructor(
         readStateManager.markAllRead(
             selectedFeedId = snapshot.selectedFeedId,
             selectedCategoryId = snapshot.selectedCategoryId,
+            onReceipt = ::showUndo,
             onSuccess = { _, _, _, markedCount ->
                 _state.update {
                     it.copy(

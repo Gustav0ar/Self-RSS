@@ -89,6 +89,7 @@ export function createApp(deps?: AppDeps, tokenUtils?: TokenUtils, options: AppO
 			'Content-Type',
 			'Authorization',
 			'X-Self-Feed-Client-Id',
+			'X-Self-Feed-Client-Time',
 			'X-Self-Feed-Device-Name',
 			'Idempotency-Key',
 		],

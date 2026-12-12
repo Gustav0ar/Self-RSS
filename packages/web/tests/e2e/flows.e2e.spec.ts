@@ -677,7 +677,12 @@ test('rapid keyboard navigation keeps article reads and read-state writes availa
 		const articleDetailRequests: URL[] = [];
 		page.on('response', (response) => {
 			const url = new URL(response.url());
-			if (response.request().method() === 'GET' && url.pathname.includes('/api/v1/articles/')) {
+			// Inbox history has one fixed path and does not fetch article bodies.
+			if (
+				response.request().method() === 'GET' &&
+				url.pathname.includes('/api/v1/articles/') &&
+				url.pathname !== '/api/v1/articles/history'
+			) {
 				articleDetailRequests.push(url);
 			}
 			if (!url.pathname.startsWith('/api/v1/articles/')) return;
@@ -852,4 +857,47 @@ test('preferences panel can be opened and closed', async ({ page }) => {
 	await expect(page.getByRole('heading', { name: 'Preferences' })).toBeVisible();
 	await page.getByRole('button', { name: 'Close' }).click();
 	await expect(page.getByRole('heading', { name: 'Preferences' })).toHaveCount(0);
+});
+
+test('older read action is opt-in and requires confirmation of a nonempty preview', async ({
+	page,
+	request,
+}) => {
+	const email = 'reader@example.com';
+	const password = 'password123';
+	const requests: unknown[] = [];
+	await page.route('**/api/v1/articles/read-older', async (route) => {
+		requests.push(route.request().postDataJSON());
+		await route.fulfill({
+			json: { data: { count: requests.length === 1 ? 0 : 2, before: 1234, reviewId: 'preview' } },
+		});
+	});
+	await loginThroughUi(page, email, password);
+	const action = page.getByRole('button', { name: /Mark older than/ });
+	await expect(action).toHaveCount(0);
+	try {
+		await page.getByRole('button', { name: 'Preferences' }).click();
+		await page.getByRole('checkbox', { name: /Show .*Mark older articles/ }).check();
+		const days = page.getByRole('spinbutton', { name: /Older than/ });
+		await days.fill('15');
+		await page.getByRole('button', { name: 'Close', exact: true }).click();
+		await expect(action).toHaveText('Mark older than 15 days as read');
+		expect(requests).toEqual([]);
+		await action.click();
+		await expect(page.getByText('No eligible articles')).toBeVisible();
+		await action.click();
+		await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+		await action.click();
+		await page.getByRole('button', { name: 'Mark 2 read' }).click();
+		await expect
+			.poll(() => requests)
+			.toEqual([
+				{ days: 15, preview: true },
+				{ days: 15, preview: true },
+				{ days: 15, preview: true },
+				{ days: 15, preview: false, before: 1234, reviewId: 'preview' },
+			]);
+	} finally {
+		await patchUserPreferences(request, email, password, { reading: { olderDays: 0 } });
+	}
 });

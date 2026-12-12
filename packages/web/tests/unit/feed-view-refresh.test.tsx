@@ -670,18 +670,15 @@ describe('FeedView refresh', () => {
 		});
 	});
 
-	it('warms the first five articles when no article is selected', async () => {
-		render(<FeedView selectedArticleId={null} onSelectArticle={() => {}} />);
-
-		await waitFor(() => {
-			expect(warmNextArticlesMock).toHaveBeenCalledWith([
-				'article-7',
-				'article-8',
-				'article-9',
-				'article-10',
-				'article-11',
-			]);
-		});
+	it('uses visible rows alone to warm the unselected list', () => {
+		vi.useFakeTimers();
+		try {
+			render(<FeedView selectedArticleId={null} onSelectArticle={() => {}} />);
+			vi.advanceTimersByTime(500);
+			expect(warmNextArticlesMock).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('shows a retryable failure instead of an empty state when articles fail without data', () => {

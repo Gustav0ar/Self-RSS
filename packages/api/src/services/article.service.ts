@@ -1,4 +1,8 @@
-import type { ArticleStateLookupResponse } from '@self-feed/shared';
+import type {
+	ArticleStateLookupResponse,
+	OlderReadInput,
+	ReadingPosition,
+} from '@self-feed/shared';
 import type Redis from 'ioredis';
 import { CacheKeys, CacheTTL } from '../db/redis.js';
 import { AppError } from '../middleware/errors.js';
@@ -9,33 +13,12 @@ import type { MetricsRepository } from '../repositories/settings.repository.js';
 import { decodeArticleCursor, encodeArticleCursor } from '../utils/article-cursor.js';
 import { createLogger } from '../utils/logger.js';
 import type { ArticleCacheService } from './article-cache.service.js';
+import type { ArticleDetailResponse, CachedArticleDetail } from './article-detail.types.js';
 import type { FeedSyncService } from './feed-sync.service.js';
 import type { MetricsService } from './metrics.service.js';
 import type { RealtimeService } from './realtime.service.js';
 
 const logger = createLogger();
-
-// Shape of a single article as serialized for the API response and
-// stored in the per-article detail cache. Derived from the repository
-// query so adding a column there propagates here automatically. We
-// Omit the raw Date fields and re-add them as ISO strings, since the
-// repository returns Dates but the API contract (and the JSON we
-// stash in Redis) is string-only.
-type ArticleDetailResponse = Omit<
-	NonNullable<Awaited<ReturnType<ArticleRepository['findDetailForUser']>>>,
-	'publishedAt' | 'fetchedAt' | 'enrichmentQueuedAt' | 'enrichmentAttemptedAt' | 'enrichedAt'
-> & {
-	publishedAt: string | null;
-	fetchedAt: string;
-	enrichmentQueuedAt: string | null;
-	enrichmentAttemptedAt: string | null;
-	enrichedAt: string | null;
-	isEnriched: boolean;
-};
-
-// Older API processes share these caches and can patch flags without revisions.
-// Keep revision metadata only in responses assembled with current SQLite state.
-type CachedArticleDetail = Omit<ArticleDetailResponse, 'readRevision' | 'savedRevision'>;
 
 type CacheMetrics = Pick<MetricsService, 'recordCacheHit' | 'recordCacheMiss'>;
 
@@ -449,10 +432,44 @@ export class ArticleService {
 		}
 	}
 
+	readingHistory(userId: string) {
+		return this.articleRepo.activity.recent(userId);
+	}
+
+	async undoRead(userId: string, undoId: string, clientId: string | null) {
+		const { count, feedIds } = this.articleRepo.activity.undo(userId, undoId);
+		if (count) await this.notifyBulkRead(userId, feedIds, count, clientId, undefined, true);
+		return { count, feedIds };
+	}
+
+	async readingPosition(userId: string, articleId: string, position?: ReadingPosition | number) {
+		if (!(await this.articleRepo.findRefForUser(userId, articleId)))
+			throw new AppError('ARTICLE_NOT_FOUND', 'Article not found', 404);
+		if (typeof position === 'number')
+			return this.articleRepo.activity.opened(userId, articleId, position);
+		return { position: this.articleRepo.activity.readingPosition(userId, articleId, position) };
+	}
+
+	async markOlderRead(userId: string, input: OlderReadInput, clientId: string | null) {
+		const { days, preview, before, reviewId, ...scope } = input;
+		const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
+		if (!preview && (!before || before > cutoff || !reviewId))
+			throw AppError.badRequest('Review the cutoff first.');
+		const older = { ...input, before: preview ? cutoff : before! };
+		const result = await this.markAllRead(userId, scope, clientId, older);
+		return {
+			count: result.markedCount,
+			before: older.before,
+			reviewId: result.reviewId ?? reviewId,
+			undoId: result.undoId,
+		};
+	}
+
 	async markAllRead(
 		userId: string,
 		options: { categoryId?: string; feedId?: string },
 		clientId: string | null = null,
+		older?: OlderReadInput & { before: number },
 	) {
 		let feedIds: string[] = [];
 
@@ -469,8 +486,23 @@ export class ArticleService {
 			feedIds = feeds.map((f) => f.id);
 		}
 
-		const count = await this.articleRepo.markAllRead(userId, feedIds);
+		const undoId = crypto.randomUUID();
+		const count = await this.articleRepo.markAllRead(userId, feedIds, older, undoId);
+		if (typeof count !== 'number')
+			return { markedCount: count.count, reviewId: count.reviewId, feedIds, undoId: undefined };
 
+		await this.notifyBulkRead(userId, feedIds, count, clientId, older ? undefined : options);
+		return { markedCount: count, feedIds, ...(count ? { undoId } : {}) };
+	}
+
+	private async notifyBulkRead(
+		userId: string,
+		feedIds: string[],
+		count: number,
+		clientId: string | null,
+		options?: { feedId?: string; categoryId?: string },
+		undo = false,
+	) {
 		// Metrics, cache invalidation, and realtime publish are all
 		// independent. Run them in parallel so the route doesn't pay the
 		// sum of their latencies.
@@ -479,21 +511,30 @@ export class ArticleService {
 			this.articleCache?.invalidateCache(userId) ?? Promise.resolve(),
 		];
 		if (count > 0) {
-			fanOut.push(this.metricsRepo.incrementReadCount(userId, count));
+			if (!undo) fanOut.push(this.metricsRepo.incrementReadCount(userId, count));
 			fanOut.push(
-				this.realtimeService?.publishReadStateEvent(userId, {
-					type: 'articles.marked_read',
-					eventId: crypto.randomUUID(),
-					feedIds,
-					scope: options,
-					markedCount: count,
-					clientId,
-					updatedAt: new Date().toISOString(),
-				}) ?? Promise.resolve(),
+				this.realtimeService?.publishReadStateEvent(
+					userId,
+					!options
+						? {
+								type: 'articles.read_changed',
+								eventId: crypto.randomUUID(),
+								clientId,
+								updatedAt: new Date().toISOString(),
+							}
+						: {
+								type: 'articles.marked_read',
+								eventId: crypto.randomUUID(),
+								feedIds,
+								scope: options,
+								markedCount: count,
+								clientId,
+								updatedAt: new Date().toISOString(),
+							},
+				) ?? Promise.resolve(),
 			);
 		}
 		await this.settlePostCommit('bulk read state', fanOut);
-		return { markedCount: count, feedIds };
 	}
 
 	async enrichArticle(userId: string, articleId: string) {

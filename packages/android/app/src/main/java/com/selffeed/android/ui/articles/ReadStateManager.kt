@@ -123,6 +123,7 @@ class ReadStateManager @Inject constructor(private val repository: ArticleReposi
         selectedFeedId: String?,
         selectedCategoryId: String?,
         onSuccess: (String?, String?, Set<String>, Int) -> Unit,
+        onReceipt: (String, Int) -> Unit = { _, _ -> },
         onError: (String) -> Unit,
     ) {
         scope?.launch {
@@ -136,6 +137,7 @@ class ReadStateManager @Inject constructor(private val repository: ArticleReposi
                         }
                         _events.emit(ArticleFeatureEvent.ArticleStateRefreshRequested)
                         onSuccess(selectedFeedId, selectedCategoryId, feedIds, marked.markedCount)
+                        marked.undoId?.let { onReceipt(it, marked.markedCount) }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -196,7 +198,7 @@ class ReadStateManager @Inject constructor(private val repository: ArticleReposi
                 }
                 _events.emit(ArticleFeatureEvent.ArticleStateRefreshRequested)
             }
-            is RealtimeConnectedEvent -> {
+            is com.selffeed.android.network.ReadCoverageChangedEvent, is RealtimeConnectedEvent -> {
                 repository.invalidateReadStateCaches()
                 // Realtime has no replay, so known flags cannot recover missed list membership.
                 _events.emit(ArticleFeatureEvent.ArticlesChanged())

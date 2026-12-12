@@ -1,5 +1,7 @@
 package com.selffeed.android.data.repository
 
+import com.selffeed.android.network.ReadingPosition
+import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.network.CategoryOrderUpdate
 import androidx.paging.PagingData
 import com.selffeed.android.data.AppResult
@@ -196,6 +198,14 @@ class ArticleRepositoryImpl @Inject constructor(
     override fun savedStateRejections(): Flow<SavedStateRejection> = access.observe { delegate.savedStateRejections() }
     override fun readStateRejections(): Flow<ReadStateRejection> = access.observe { delegate.readStateRejections() }
 
+    override suspend fun position(id: String, position: ReadingPosition?) =
+        access.withAccount { delegate.position(id, position) }
+    override suspend fun readingHistory() = access.withAccount { delegate.readingHistory() }
+    override suspend fun undoRead(id: String) = access.withAccount { delegate.undoRead(id) }
+    override suspend fun olderRead(request: OlderReadRequest) = access.withAccount { delegate.olderRead(request) }
+    override fun savedCoverage() = access.observe { delegate.savedCoverage() }
+    override fun retrySavedDownloads() = delegate.retrySavedDownloads()
+
     override suspend fun markAllRead(
         feedId: String?,
         categoryId: String?
@@ -243,6 +253,7 @@ class SettingsRepositoryImpl @Inject constructor(
     private val access: AccountAccess,
 ) : SettingsRepository {
     override fun libraryCounts(): Flow<LibraryCounts> = access.observe { source.libraryCounts() }
+    override fun observePreferences() = access.observe { source.observePreferences() }
     override suspend fun preferences(): AppResult<UserPreferences> = access.withAccount { source.preferences() }
     override suspend fun updatePreferences(request: UpdatePreferencesRequest): AppResult<UserPreferences> =
         access.withAccount { source.updatePreferences(request) }

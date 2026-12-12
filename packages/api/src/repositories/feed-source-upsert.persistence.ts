@@ -3,6 +3,7 @@ import type { Database } from '../db/client.js';
 import { feedOrigins, feedSources } from '../db/schema.js';
 import { getFastSqliteClient } from '../db/sqlite-fast.js';
 
+type Transaction = Parameters<Parameters<Database['transaction']>[0]>[0];
 type OriginRow = typeof feedOrigins.$inferSelect;
 type SourceRow = typeof feedSources.$inferSelect;
 type OriginInsert = typeof feedOrigins.$inferInsert;
@@ -166,6 +167,8 @@ function readExistingMatchingSourceAndOrigin(
  * Atomically ensures an origin and source in one SQLite transaction.
  * Fast-paths existing unchanged sources via a single indexed join read so
  * repeated registrations (e.g. OPML imports) avoid write locks and WAL commits.
+ * Both write paths reserve the writer before reading origins. A concurrent worker
+ * commit would otherwise prevent SQLite from upgrading the read snapshot.
  */
 export function upsertOriginAndSourceInTx(
 	db: Database,
@@ -184,7 +187,7 @@ export function upsertOriginAndSourceInTx(
 	const now = new Date();
 	const originId = originData.id ?? crypto.randomUUID();
 	const sourceId = sourceData.id ?? crypto.randomUUID();
-	return db.transaction((tx) => {
+	const upsert = (tx: Transaction) => {
 		let origin = tx
 			.select()
 			.from(feedOrigins)
@@ -223,7 +226,8 @@ export function upsertOriginAndSourceInTx(
 			.returning()
 			.get();
 		return { origin: origin!, source: source! };
-	});
+	};
+	return db.transaction(upsert, { behavior: 'immediate' });
 }
 
 /** Batch ensures many origins and sources inside one SQLite transaction (e.g. OPML import). */
@@ -281,7 +285,7 @@ export function upsertOriginsAndSourcesBatchInTx(
 		}
 	}
 	const now = new Date();
-	return db.transaction((tx) => {
+	const upsert = (tx: Transaction) => {
 		const originCache = new Map<string, typeof feedOrigins.$inferSelect>();
 		const uniqueHosts = [...new Set(entries.map((entry) => entry.host))];
 		const existingOrigins = tx
@@ -397,5 +401,6 @@ export function upsertOriginsAndSourcesBatchInTx(
 			results.push({ origin, source });
 		}
 		return results;
-	});
+	};
+	return db.transaction(upsert, { behavior: 'immediate' });
 }

@@ -43,6 +43,11 @@ export function applyReadStateSyncEvent(
 		return;
 	}
 
+	if (event.type === 'articles.read_changed') {
+		for (const key of ['articles', 'article', 'categories', 'feeds', 'stats', 'search'])
+			void qc.invalidateQueries({ queryKey: [key] });
+		return;
+	}
 	if (event.type === 'article.read_state_changed') {
 		const snapshot = findCachedArticleSnapshot(qc, event.articleId);
 		applyArticleReadState(qc, event.articleId, event.isRead);

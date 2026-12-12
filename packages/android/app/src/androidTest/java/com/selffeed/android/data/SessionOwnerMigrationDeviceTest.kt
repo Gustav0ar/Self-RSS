@@ -57,7 +57,7 @@ class SessionOwnerMigrationDeviceTest {
             assertEquals("encrypted-legacy-fixture-access", migrated.getAccessToken())
             assertEquals("encrypted-legacy-fixture-refresh", migrated.getRefreshCookie())
             assertEquals("existing-legacy-install", migrated.getClientId())
-            assertEquals(1L, preferences.data.first()[longPreferencesKey("session_schema_version")])
+            assertEquals(3L, preferences.data.first()[longPreferencesKey("session_schema_version")])
             assertEquals(migrated.currentSession().ownerId, preferences.data.first()[stringPreferencesKey("session_owner_id")])
             assertEquals(null, legacy.getString("access_token", null))
             assertEquals(null, legacy.getString("refresh_cookie", null))

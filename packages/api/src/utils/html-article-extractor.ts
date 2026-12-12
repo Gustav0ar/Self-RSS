@@ -366,12 +366,9 @@ function removeVideoLoaderPlaceholders(root: Parse5Element): void {
 		const hasNearbyLink =
 			findFirstDescendant(container, (el) => {
 				if (el.tagName !== 'a') return false;
-				const href = getAttr(el, 'href') ?? '';
-				return (
-					href.includes('streamable.com') ||
-					href.includes('videopress.com') ||
-					href.includes('wordpress.com')
-				);
+				const href = getAttr(el, 'href');
+				const provider = href && toEmbedUrl(href)?.provider;
+				return provider === 'streamable' || provider === 'videopress';
 			}) !== null;
 		if (!hasNearbyMedia && !hasNearbyLink) {
 			removeNode(container);

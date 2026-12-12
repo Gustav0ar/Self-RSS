@@ -66,7 +66,23 @@ data class SaveArticleRequest(
 )
 
 @Serializable
+data class OpenArticleRequest(val articleId: String, val openedAt: Long)
+
+@Serializable
+data class UndoReadRequest(val undoId: String)
+
+@Serializable
 data class MarkAllReadRequest(
+    val feedId: String? = null,
+    val categoryId: String? = null,
+)
+
+@Serializable
+data class OlderReadRequest(
+    val days: Int,
+    val reviewId: String? = null,
+    val preview: Boolean,
+    val before: Long? = null,
     val feedId: String? = null,
     val categoryId: String? = null,
 )
@@ -81,6 +97,8 @@ data class UpdatePreferencesRequest(
     val hideRead: Boolean? = null,
     val keyboardShortcutsEnabled: Boolean? = null,
     val autoMarkReadMode: String? = null,
+    val reading: ReadingSettings? = null,
+    val readingBase: ReadingSettings? = null,
 )
 
 @Serializable

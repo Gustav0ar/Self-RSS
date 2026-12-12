@@ -1,3 +1,4 @@
+import { defaultReadingSettings } from '@self-feed/shared';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PreferencesPanel } from '../../src/components/preferences/preferences-panel';
@@ -38,6 +39,7 @@ function deferred<T>() {
 }
 
 vi.mock('../../src/hooks/queries', () => ({
+	useFeeds: () => ({ data: [{ id: 'feed-1', title: 'Local news' }] }),
 	usePreferences: () => ({
 		data: preferencesMock,
 		error: preferencesError,
@@ -115,6 +117,30 @@ describe('PreferencesPanel', () => {
 		});
 		vi.useRealTimers();
 		cleanup();
+	});
+
+	it('keeps the editing snapshot when another device changes a list during a pending save', async () => {
+		const save = deferred<typeof defaultPreferences & { reading: typeof defaultReadingSettings }>();
+		const remote = { ...defaultReadingSettings, mutedAuthors: ['Lee'] };
+		mutateAsyncMock.mockReturnValueOnce(save.promise).mockResolvedValueOnce({
+			...defaultPreferences,
+			reading: { ...remote, groupDuplicates: false },
+		});
+		render(<PreferencesPanel />);
+		fireEvent.click(screen.getByRole('button', { name: 'Preferences' }));
+		fireEvent.change(screen.getByLabelText('Density'), { target: { value: 'compact' } });
+		act(() => {
+			vi.advanceTimersByTime(450);
+		});
+		fireEvent.click(screen.getByRole('checkbox', { name: 'Group duplicate stories' }));
+		await act(async () => {
+			save.resolve({ ...defaultPreferences, reading: remote });
+			await save.promise;
+		});
+		expect(mutateAsyncMock).toHaveBeenNthCalledWith(2, {
+			readingBase: defaultReadingSettings,
+			reading: { ...defaultReadingSettings, groupDuplicates: false },
+		});
 	});
 
 	it('debounces high-frequency preference changes and persists the latest value', async () => {

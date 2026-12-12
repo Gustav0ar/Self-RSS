@@ -212,6 +212,86 @@ function copyMigrationsBefore(baseDir: string, firstExcludedTag: string) {
 }
 
 describe('SQLite migrations', () => {
+	it.each(['clean', 'upgrade', 'upgrade-26'])(
+		'preserves reader state and supports positions after a %s 0027 migration',
+		async (mode) => {
+			const dir = await mkdtemp(join(tmpdir(), 'reader-0026-'));
+			tempDirs.push(dir);
+			const sqlite = new BunDatabase(':memory:');
+			try {
+				const db = drizzle(sqlite, { schema });
+				if (mode !== 'clean') {
+					applyMigrations(db, {
+						migrationsFolder: copyMigrationsBefore(
+							dir,
+							mode === 'upgrade-26'
+								? '0027_history_and_bulk_undo'
+								: '0026_reader_settings_and_progress',
+						),
+					});
+					sqlite.exec(`
+                    INSERT INTO users(id,email,password_hash,created_at,updated_at) VALUES('u','r@example.org','h',1,1);
+                    INSERT INTO user_preferences(user_id,theme,created_at,updated_at) VALUES('u','dark',1,1);
+                    INSERT INTO auth_sessions(id,user_id,refresh_token_hash,created_at,last_seen_at,rotated_at) VALUES('s','u','hash',1,1,1);
+                `);
+					if (mode === 'upgrade-26') {
+						await db
+							.insert(schema.categories)
+							.values({ id: 'c', userId: 'u', name: 'Inbox', slug: 'inbox' });
+						await db.insert(schema.feeds).values({
+							id: 'f',
+							categoryId: 'c',
+							userId: 'u',
+							title: 'Reader',
+							feedUrl: 'https://example.org/feed',
+						});
+						await db
+							.insert(schema.articles)
+							.values({ id: 'a', feedId: 'f', title: 'News', guid: 'guid', hash: 'hash' });
+						sqlite.exec(`INSERT INTO article_user_states(user_id,article_id,position,read_revision,updated_at) VALUES('u','a','{"fraction":0.5,"recordedAt":123,"device":"web"}',8,1);
+                        INSERT INTO article_reads(user_id,article_id,read_at) VALUES ('u','a',1);`);
+					}
+				}
+				applyMigrations(db, { migrationsFolder });
+				expect(sqlite.query('SELECT opened_at FROM article_user_states').all()).toHaveLength(
+					mode === 'upgrade-26' ? 1 : 0,
+				);
+				if (mode === 'upgrade-26') {
+					expect(
+						sqlite
+							.query(
+								"SELECT opened_at,read_revision,json_extract(position,'$.fraction') AS progress FROM article_user_states",
+							)
+							.get(),
+					).toEqual({ opened_at: 123, read_revision: 8, progress: 0.5 });
+					expect(sqlite.query('SELECT bulk_id FROM article_reads').get()).toEqual({
+						bulk_id: null,
+					});
+				}
+				expect(
+					sqlite
+						.query(
+							"SELECT name FROM pragma_table_info('article_user_states') WHERE name='position'",
+						)
+						.get(),
+				).toBeTruthy();
+				expect(
+					sqlite
+						.query("SELECT name FROM pragma_table_info('user_preferences') WHERE name='reading'")
+						.get(),
+				).toBeTruthy();
+				if (mode !== 'clean') {
+					expect(sqlite.query('SELECT theme,reading FROM user_preferences').get()).toEqual({
+						theme: 'dark',
+						reading: null,
+					});
+					expect(sqlite.query('SELECT id FROM auth_sessions').get()).toEqual({ id: 's' });
+				}
+			} finally {
+				sqlite.close();
+			}
+		},
+	);
 	it.each(['fresh', 'upgrade'] as const)(
 		'installs the daily activity marker on a %s database',
 		async (path) => {

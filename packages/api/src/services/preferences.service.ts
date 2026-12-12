@@ -1,3 +1,8 @@
+import {
+	type ReadingSettings,
+	readingSettingsSchema,
+	type UpdatePreferencesInput,
+} from '@self-feed/shared';
 import type { PreferencesRepository } from '../repositories/preferences.repository.js';
 
 const DEFAULTS = {
@@ -12,13 +17,15 @@ const DEFAULTS = {
 	accentColor: 'indigo',
 };
 
-export type PreferenceValues = typeof DEFAULTS;
+export type PreferenceValues = typeof DEFAULTS & { reading?: ReadingSettings };
 
 export function resolvePreferences(
 	stored: Record<string, unknown> | null | undefined,
 ): PreferenceValues {
 	if (!stored) return { ...DEFAULTS };
+	const reading = readingSettingsSchema.safeParse(stored.reading);
 	return {
+		...(reading.success ? { reading: reading.data } : {}),
 		theme: typeof stored.theme === 'string' ? stored.theme : DEFAULTS.theme,
 		fontFamily: typeof stored.fontFamily === 'string' ? stored.fontFamily : DEFAULTS.fontFamily,
 		textSize: typeof stored.textSize === 'number' ? stored.textSize : DEFAULTS.textSize,
@@ -45,9 +52,9 @@ export class PreferencesService {
 		return resolvePreferences(stored as Record<string, unknown> | null);
 	}
 
-	async updatePreferences(userId: string, data: Partial<PreferenceValues>) {
+	async updatePreferences(userId: string, data: UpdatePreferencesInput) {
 		const stored = await this.prefsRepo.findByUserId(userId);
-		const input = stored ? data : { ...DEFAULTS, ...data };
+		const input = stored || data.readingBase ? data : { ...DEFAULTS, ...data };
 		const prefs = await this.prefsRepo.upsert(userId, input);
 		return resolvePreferences(prefs as unknown as Record<string, unknown>);
 	}

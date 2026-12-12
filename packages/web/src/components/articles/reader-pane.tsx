@@ -1,4 +1,5 @@
-import { ArrowLeft, ArrowRight, RefreshCw, Sparkles } from 'lucide-react';
+import { defaultReadingSettings } from '@self-feed/shared';
+import { ArrowLeft, ArrowRight, RefreshCw } from 'lucide-react';
 import type { MouseEvent, RefObject } from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -13,7 +14,9 @@ import { normalizeAutoMarkReadPreference } from '@/lib/preferences';
 import { trackArticleCompletion } from '@/lib/product-analytics';
 import { sanitizeArticleHtml } from '@/lib/sanitize-article';
 import { formatRelativeTime, toSafeExternalUrl } from '@/lib/utils';
+import { useAuth } from '@/providers/auth';
 import { useRouter } from '@/routes/history-router';
+import { FeedMode } from './feed-mode';
 import { OfflineTextStatus } from './offline-text-status';
 import { ReaderCompactActions, ReaderPrimaryActions } from './reader-actions';
 import {
@@ -21,6 +24,7 @@ import {
 	MetadataLine,
 	QueueButton,
 	ReaderContentBody,
+	ReaderHeading,
 	ReaderImageLightbox,
 	ReaderSkeleton,
 } from './reader-chrome';
@@ -32,6 +36,7 @@ import {
 } from './reader-effects';
 import { ReaderEmptyState } from './reader-empty-state';
 import { getReaderPanelMedia, ReaderMediaPanel } from './reader-media-panel';
+import { ResumeReading } from './reading-position';
 
 // Register client-side HTML sanitizer for idle warming once the reader chunk loads.
 registerArticleHtmlPrewarmer(sanitizeArticleHtml);
@@ -65,6 +70,9 @@ export const ReaderPane = memo(function ReaderPane({
 }: ReaderPaneProps) {
 	const { data: article, isLoading, isError, isFetching, refetch } = useArticle(articleId);
 	const { data: prefs } = usePreferences();
+	const settings = prefs?.reading ?? defaultReadingSettings;
+	const { isOffline } = useAuth();
+	const preferredMode = article ? (settings.feedModes[article.feedId] ?? 'full') : 'full';
 	const updatePreferences = useUpdatePreferences();
 	const updatePreferencesMutate = updatePreferences.mutate;
 	const markRead = useMarkRead();
@@ -137,6 +145,11 @@ export const ReaderPane = memo(function ReaderPane({
 		() => toSafeExternalUrl(article?.canonicalUrl),
 		[article?.canonicalUrl],
 	);
+	const mode =
+		(preferredMode === 'original' && (isOffline || !safeCanonicalUrl)) ||
+		(preferredMode === 'excerpt' && !article?.excerpt)
+			? 'full'
+			: preferredMode;
 	const hasContent = useMemo(() => readerHtml.length > 0 && /\S/.test(readerHtml), [readerHtml]);
 	const articleIndexById = useMemo(() => {
 		const map = new Map<string, number>();
@@ -323,28 +336,14 @@ export const ReaderPane = memo(function ReaderPane({
 									<span>{readingMinutes} min read</span>
 								</>
 							) : null}
-							<div className="surface-muted inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] uppercase tracking-[0.16em]">
-								<Sparkles className="h-3 w-3 text-primary" />
-								Reader mode
-							</div>
+							<FeedMode
+								feedId={article.feedId}
+								settings={settings}
+								pending={updatePreferences.isPending || isOffline}
+								onChange={(reading) => updatePreferencesMutate({ readingBase: settings, reading })}
+							/>
 						</div>
-						<h1 className="mt-3 text-2xl font-semibold leading-tight tracking-tight text-foreground sm:text-3xl">
-							{safeCanonicalUrl ? (
-								<a
-									href={safeCanonicalUrl}
-									target="_blank"
-									rel="noopener noreferrer"
-									className="transition-colors hover:text-primary"
-								>
-									{article.title}
-								</a>
-							) : (
-								article.title
-							)}
-						</h1>
-						{article.author ? (
-							<p className="mt-2 text-sm text-muted-foreground">by {article.author}</p>
-						) : null}
+						<ReaderHeading article={article} safeCanonicalUrl={safeCanonicalUrl} />
 
 						<ReaderPrimaryActions
 							canonicalUrl={safeCanonicalUrl}
@@ -356,17 +355,36 @@ export const ReaderPane = memo(function ReaderPane({
 							typography={typography}
 						/>
 						<OfflineTextStatus articleId={article.id} />
+						<ResumeReading
+							key={article.id}
+							id={article.id}
+							scroller={mode === 'full' && hasContent ? scrollerRef : null}
+						/>
+						{updatePreferences.isError && <p role="alert">Could not save the reading mode.</p>}
 					</header>
 
-					{hasContent ? (
+					{mode === 'original' && safeCanonicalUrl ? (
+						<a
+							className="mt-5 block border-y border-border py-4 text-primary"
+							href={safeCanonicalUrl}
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							Open on {article.feedTitle} ↗
+						</a>
+					) : mode === 'excerpt' && article.excerpt ? (
+						<p className="mt-5 text-lg leading-8">{article.excerpt}</p>
+					) : hasContent ? (
 						<ReaderContentBody html={readerHtml} onClick={handleContentClick} />
-					) : article.excerpt ? (
+					) : article.contentText || article.excerpt ? (
 						<div className="motion-enter mt-5 max-w-[82ch] border-t border-border/70 pt-5 leading-8 text-foreground [font-size:var(--reader-text-size,1rem)]">
-							<p>{article.excerpt}</p>
+							<p className="whitespace-pre-line">
+								{article.contentText?.trim() || article.excerpt}
+							</p>
 						</div>
 					) : null}
 
-					<ReaderMediaPanel media={mediaToRender} />
+					{mode === 'full' && <ReaderMediaPanel media={mediaToRender} />}
 				</div>
 
 				{isWideViewport ? (

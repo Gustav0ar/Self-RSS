@@ -73,6 +73,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -112,14 +113,28 @@ fun ArticlesTab(
     state: ArticleTabState,
     actions: ArticleTabActions,
     pagedArticles: LazyPagingItems<ArticleListItem>,
+    presented: List<ArticleListItem>? = null,
+    sourceCounts: Map<String, Int> = emptyMap(),
+    expanded: Set<String> = emptySet(),
+    onToggleSources: (String) -> Unit = {},
+    queueHeader: (@Composable () -> Unit)? = null,
     listState: LazyListState = rememberLazyListState(),
     observeOfflineText: (String) -> Flow<Boolean> = { emptyFlow() },
 ) {
     val haptic = LocalHapticFeedback.current
     val pullToRefreshState = rememberPullToRefreshState()
     val refreshState = pagedArticles.loadState.refresh
-    val articleCount = pagedArticles.itemCount
-    val firstArticleId = pagedArticles.itemSnapshotList.items.firstOrNull()?.id
+    val snapshot = pagedArticles.itemSnapshotList.items
+    val visible = presented ?: snapshot
+    val indices = remember(snapshot, visible) {
+        if (snapshot === visible) null else snapshot.withIndex().associate { it.value.id to it.index }
+    }
+    val articleCount = visible.size
+    val firstArticleId = visible.firstOrNull()?.id
+    // Muted pages can have no visible row to send a Paging access hint.
+    LaunchedEffect(snapshot, visible) {
+        if (visible.isEmpty() && snapshot.isNotEmpty()) pagedArticles[snapshot.lastIndex]
+    }
     var refreshAnchorId by remember(state.queryKey) { mutableStateOf<String?>(null) }
     var settledEmpty by remember(state.queryKey) { mutableStateOf(false) }
     if ((refreshState is LoadState.NotLoading && !state.isManualRefreshInProgress) || articleCount > 0) {
@@ -291,6 +306,8 @@ fun ArticlesTab(
                 }
             }
 
+            if (queueHeader != null) item(key = "queue-header") { queueHeader() }
+
             if (isEmpty) {
                 item(key = "articles-empty") {
                     Box(
@@ -345,42 +362,38 @@ fun ArticlesTab(
             }
 
             items(
-                count = pagedArticles.itemCount,
-                // `peek` does not trigger a load on the paging source;
-                // calling `pagedArticles[index]` instead forces a load
-                // and is paid for twice (once here, once in the body).
-                key = { index -> pagedArticles.peek(index)?.id ?: "article-placeholder-$index" },
-                contentType = { index ->
-                    if (pagedArticles.peek(index) == null) "article-placeholder"
-                    else "article-row"
-                },
+                count = visible.size,
+                key = { visible[it].id },
+                contentType = { "article-row" },
             ) { index ->
-                val article = pagedArticles[index]
+                val rawIndex = indices?.get(visible[index].id) ?: index
+                if (index == visible.lastIndex && rawIndex != snapshot.lastIndex) pagedArticles[snapshot.lastIndex]
+                val article = pagedArticles[rawIndex]
                 if (article == null) {
                     ArticlePlaceholderRow()
                 } else {
                     val displayedArticle = article.withArticleFlags(state.articleStates[article.id])
-                    val onRowClick = remember(article.id, actions, pagedArticles) {
+                    val onRowClick = remember(article.id, actions, visible) {
                         {
                             actions.onOpenArticleFromQueue(
                                 article.id,
                                 readerQueueForTappedArticle(
-                                    snapshot = pagedArticles.itemSnapshotList.items,
+                                    snapshot = visible,
                                     tappedArticle = article,
                                 ),
                             )
                         }
                     }
-                    val onRowToggleRead = remember(article.id, actions, pagedArticles) {
+                    val onRowToggleRead = remember(article.id, actions, visible) {
                         { read: Boolean ->
-                            actions.onArticleSnapshot(pagedArticles.itemSnapshotList.items)
+                            actions.onArticleSnapshot(visible)
                             actions.onToggleRead(article.id, read)
                             if (shouldOfferUnreadUndo(read)) actions.onMarkedUnread(article.id)
                         }
                     }
-                    val onRowToggleSaved = remember(displayedArticle, actions, pagedArticles) {
+                    val onRowToggleSaved = remember(displayedArticle, actions, visible) {
                         {
-                            actions.onArticleSnapshot(pagedArticles.itemSnapshotList.items)
+                            actions.onArticleSnapshot(visible)
                             actions.onToggleSaved(displayedArticle, !displayedArticle.isSaved)
                         }
                     }
@@ -403,6 +416,14 @@ fun ArticlesTab(
                         onToggleSaved = onRowToggleSaved,
                         density = state.density,
                     )
+                    sourceCounts[article.id]?.let { count ->
+                        androidx.compose.material3.TextButton(onClick = { onToggleSources(article.id) }) {
+                            Text(pluralStringResource(
+                                if (article.id in expanded) R.plurals.reading_collapse else R.plurals.reading_sources,
+                                count, count,
+                            ))
+                        }
+                    }
                 }
             }
 

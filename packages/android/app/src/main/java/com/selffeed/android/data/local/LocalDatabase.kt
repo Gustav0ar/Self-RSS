@@ -22,7 +22,7 @@ import kotlinx.coroutines.flow.Flow
 /** Joined projection only. It does not add a persistent schema or decode reader bodies. */
 data class LocalArticleStateRow(val articleId: String, @Embedded val state: LocalArticleState)
 
-data class SavedArticleContentRow(val id: String, val payloadJson: String?)
+data class SavedArticleContentRow(val id: String, val textState: TextState?)
 
 data class ArticleSearchBodyRow(val articleId: String, val contentText: String)
 
@@ -152,6 +152,7 @@ data class ArticleEntity(
     val isSaved: Boolean = false,
     val contentStatus: String,
     val contentVersion: Int,
+    val canonicalUrl: String? = null,
 )
 
 /**
@@ -287,14 +288,21 @@ data class ArticleReadOverrideEntity(
 
 @Entity(
     tableName = LocalTables.ARTICLE_DETAILS,
-    indices = [Index("feedId"), Index("writtenAt")],
+    indices = [Index("feedId"), Index("writtenAt"), Index("payloadBytes"), Index("id", "textState")],
 )
 data class ArticleDetailEntity(
     @PrimaryKey val id: String,
     val feedId: String?,
     val payloadJson: String,
     val writtenAt: Long,
-)
+    @ColumnInfo(defaultValue = "0") val payloadBytes: Long = payloadJson.toByteArray().size.toLong(),
+    @ColumnInfo(defaultValue = "'MISSING'") val textState: TextState = storedTextState(payloadJson),
+) {
+    // Only read/saved flags change here. New article content always constructs a fresh row.
+    fun withPayload(payload: String) = copy(payloadJson = payload, payloadBytes = payload.toByteArray().size.toLong())
+}
+
+data class CachedBodySize(val id: String, val bytes: Long)
 
 data class SavedArticleSnapshot(val articleId: String, val savedRevision: Int?)
 
@@ -307,6 +315,15 @@ data class ScopedArticleState(
 
 /** Eviction ordering only; rowid is not a persistent timestamp or domain identity. */
 data class OrphanArticleStateRow(val articleId: String, val writeOrder: Long)
+
+// The primary key lookup would also visit each row containing the article payload.
+private const val SAVED_CONTENT_QUERY = """
+    SELECT articles.id, article_details.textState
+    FROM articles
+    LEFT JOIN article_details INDEXED BY index_article_details_id_textState
+        ON article_details.id = articles.id
+    WHERE articles.isSaved = 1
+"""
 
 @Dao
 interface LocalStoreDao {
@@ -410,8 +427,11 @@ interface LocalStoreDao {
     @Query("SELECT * FROM articles WHERE id IN (:articleIds)")
     suspend fun readArticlesByIds(articleIds: List<String>): List<ArticleEntity>
 
-    @Query("SELECT articles.id, article_details.payloadJson FROM articles LEFT JOIN article_details ON article_details.id = articles.id WHERE articles.isSaved = 1")
+    @Query(SAVED_CONTENT_QUERY)
     suspend fun readSavedArticleContent(): List<SavedArticleContentRow>
+
+    @Query(SAVED_CONTENT_QUERY)
+    fun observeSavedArticleContent(): Flow<List<SavedArticleContentRow>>
 
     @Query("""
         SELECT articles.id FROM articles
@@ -782,6 +802,20 @@ interface LocalStoreDao {
     @Query("SELECT * FROM article_details WHERE id IN (:articleIds)")
     suspend fun readArticleDetailsByIds(articleIds: List<String>): List<ArticleDetailEntity>
 
+    @Query("SELECT coalesce(sum(payloadBytes),0) FROM article_details")
+    suspend fun detailBytes(): Long
+
+    @Query("""
+        SELECT d.id AS id, d.payloadBytes AS bytes
+        FROM article_details d LEFT JOIN articles a ON d.id = a.id
+        WHERE coalesce(a.isSaved,0) = 0
+          AND d.id NOT IN (SELECT articleId FROM legacy_offline_articles)
+          AND d.id NOT IN (SELECT articleId FROM pending_saved_state_mutations)
+          AND d.id NOT IN (SELECT articleId FROM pending_read_state_mutations)
+        ORDER BY d.writtenAt, d.id
+    """)
+    suspend fun temporaryBodies(): List<CachedBodySize>
+
     @Query("SELECT writtenAt FROM article_details WHERE id = :articleId")
     suspend fun articleDetailWrittenAt(articleId: String): Long?
 
@@ -796,6 +830,9 @@ interface LocalStoreDao {
 
     @Query("SELECT * FROM preferences WHERE `key` = 'current' LIMIT 1")
     suspend fun readPreferences(): PreferencesEntity?
+
+    @Query("SELECT * FROM preferences WHERE `key` = 'current' LIMIT 1")
+    fun observePreferences(): Flow<PreferencesEntity?>
 
     @Query("DELETE FROM preferences")
     suspend fun clearPreferences()

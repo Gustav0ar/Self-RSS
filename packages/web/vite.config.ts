@@ -44,49 +44,46 @@ function offlineShellPlugin(): Plugin {
 	return {
 		name: 'self-feed-offline-shell',
 		apply: 'build',
-		generateBundle(_options, bundle) {
-			const digest = createHash('sha256');
-			for (const output of Object.values(bundle).sort((left, right) =>
-				left.fileName.localeCompare(right.fileName),
-			)) {
-				digest.update(output.fileName);
-				digest.update(output.type === 'asset' ? output.source : output.code);
-			}
-			const publicDirectory = resolve(import.meta.dirname, 'public');
-			for (const fileName of publicFiles(publicDirectory).sort()) {
-				digest.update(fileName);
-				digest.update(readFileSync(resolve(publicDirectory, fileName)));
-			}
-			const version = digest.digest('hex').slice(0, 16);
-			const shellUrls = Array.from(
-				new Set([
-					'/',
-					'/index.html',
-					'/site.webmanifest',
-					'/favicon.svg',
-					'/icon-192.png',
-					'/icon-512.png',
-					'/theme-init.js',
-					...Object.values(bundle).map((output) => `/${output.fileName}`),
-				]),
-			);
-			this.emitFile({
-				type: 'asset',
-				fileName: 'sw.js',
-				source: createServiceWorkerSource(version, shellUrls),
-			});
+		generateBundle: {
+			// Hash final HTML as well as chunks, after Vite has inserted asset URLs.
+			order: 'post',
+			handler(_options, bundle) {
+				const shell: Record<string, string> = {};
+				const addFile = (name: string, data: string | Uint8Array) => {
+					shell[`/${name}`] = `sha256-${createHash('sha256').update(data).digest('base64')}`;
+				};
+				for (const output of Object.values(bundle).sort((left, right) =>
+					left.fileName.localeCompare(right.fileName),
+				)) {
+					addFile(output.fileName, output.type === 'asset' ? output.source : output.code);
+				}
+				if (!shell['/index.html']) throw new Error('Missing index.html in offline shell');
+				const publicDirectory = resolve(import.meta.dirname, 'public');
+				for (const fileName of publicFiles(publicDirectory).sort()) {
+					addFile(fileName, readFileSync(resolve(publicDirectory, fileName)));
+				}
+				const version = createHash('sha256')
+					.update(JSON.stringify(shell))
+					.digest('hex')
+					.slice(0, 16);
+				this.emitFile({
+					type: 'asset',
+					fileName: 'sw.js',
+					source: createServiceWorkerSource(version, shell),
+				});
+			},
 		},
 	};
 }
 
-export function createServiceWorkerSource(version: string, shellUrls: string[]) {
-	return `const CACHE_NAME = 'self-feed-shell-${version}';
+export function createServiceWorkerSource(version: string, shell: Record<string, string>) {
+	return `const CACHE_NAME = 'self-feed-shell-v2-${version}';
 const MEDIA_CACHE_NAME = 'self-feed-article-media-v2';
 const OPAQUE_MEDIA_CACHE_NAME = 'self-feed-article-media-opaque-v2';
 const MAX_MEDIA_ENTRIES = 120;
 const MAX_OPAQUE_MEDIA_ENTRIES = 30;
 const MAX_MEDIA_BYTES = 2 * 1024 * 1024;
-const SHELL_URLS = ${JSON.stringify(shellUrls)};
+const SHELL = ${JSON.stringify(shell)};
 
 async function pruneCache(cache, maxEntries) {
 	const keys = await cache.keys();
@@ -104,7 +101,19 @@ async function touchMediaCache(cache, request, response) {
 }
 
 self.addEventListener('install', (event) => {
-	event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_URLS)));
+	// A deployment can change mid-install. Reject a mismatched file before committing the shell.
+    const requests = Object.entries(SHELL).map(([path, integrity]) =>
+        new Request(new URL(path, self.location.origin), { integrity, cache: 'reload' }),
+    );
+    event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(requests)));
+});
+
+// Only a safe, single-client handoff may replace an active release.
+self.addEventListener('message', (event) => {
+    if (event.data !== 'activate-ready' || !event.source) return;
+    event.waitUntil(self.clients.matchAll({type:'window',includeUncontrolled:true}).then((windows) => {
+        if (windows.length === 1 && windows[0].id === event.source.id) return self.skipWaiting();
+    }));
 });
 
 self.addEventListener('activate', (event) => {
@@ -117,7 +126,7 @@ self.addEventListener('activate', (event) => {
 				).map((key) => caches.delete(key)),
 			)),
 			'navigationPreload' in self.registration
-				? self.registration.navigationPreload.enable().catch(() => undefined)
+				? self.registration.navigationPreload.disable().catch(() => undefined)
 				: Promise.resolve(),
 			self.clients.claim(),
 		]),
@@ -171,64 +180,20 @@ self.addEventListener('fetch', (event) => {
 	}
 	if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
 
-	if (request.mode === 'navigate') {
-		const revalidateNavigation = async () => {
-			const controller = new AbortController();
-			let timeout;
-			const timeoutResponse = new Promise((resolve) => {
-				timeout = setTimeout(() => {
-					controller.abort();
-					resolve(undefined);
-				}, 5000);
-			});
-			try {
-				const preloaded = await Promise.race([
-					Promise.resolve(event.preloadResponse).catch(() => undefined),
-					timeoutResponse,
-				]);
-				const response = preloaded ?? await fetch(request, { signal: controller.signal });
-				if (!response.ok && response.status >= 500) {
-					return (await caches.match('/index.html')) ?? response;
-				}
-				if (response.ok) {
-					const contentType = response.headers.get('content-type') ?? '';
-					if (!contentType || contentType.includes('text/html')) {
-						try {
-							await (await caches.open(CACHE_NAME)).put('/index.html', response.clone());
-						} catch {
-							// The network response remains usable when storage quota is exhausted.
-						}
-					}
-				}
-				return response;
-			} catch {
-				return (await caches.match('/index.html')) ?? Response.error();
-			} finally {
-				clearTimeout(timeout);
-			}
-		};
-
-		event.respondWith(
-			(async () => {
-				const cachedShell = await caches.match('/index.html');
-				if (cachedShell) {
-					event.waitUntil(revalidateNavigation().catch(() => undefined));
-					return cachedShell;
-				}
-				return revalidateNavigation();
-			})(),
-		);
-		return;
-	}
-
+	// Install commits HTML and its hashed assets together. Never mix a newer
+	// navigation response into an active worker's still-running release.
 	event.respondWith(
 		(async () => {
-			const cached = await caches.match(request);
+			const shell = await caches.open(CACHE_NAME);
+			if (request.mode === 'navigate') {
+				return (await shell.match('/index.html')) ?? fetch(request);
+			}
+			const cached = await shell.match(request);
 			if (cached) return cached;
 			const response = await fetch(request);
 			if (response.ok) {
 				try {
-					await (await caches.open(CACHE_NAME)).put(request, response.clone());
+					if (url.pathname.startsWith('/assets/')) await shell.put(request, response.clone());
 				} catch {
 					// The network response remains usable when storage quota is exhausted.
 				}

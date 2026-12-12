@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { applyArticleReadState, applyArticleSavedState } from '@/hooks/queries/cache-utils';
 import { dismissOfflineRejections, subscribeOfflineChanges } from '@/lib/offline-changes';
+import { flushPositions } from '@/lib/offline-positions';
 import type { OfflineSnapshot } from '@/lib/offline-snapshot';
 import {
 	flushOfflineArticleMutations,
@@ -143,7 +144,10 @@ export function OfflineStatusProvider({
 			refreshScheduled = true;
 			queueMicrotask(() => void runRefresh());
 		}
-		const update = () => void refresh(true);
+		const update = () => {
+			refresh(true);
+			if (userId && navigator.onLine) void flushPositions().catch(() => undefined);
+		};
 		const updateOnVisible = () => {
 			if (document.visibilityState === 'visible') update();
 		};
@@ -173,6 +177,7 @@ export function OfflineStatusProvider({
 		setRetrying(true);
 		let latestSnapshot: OfflineSnapshot | null = null;
 		try {
+			void flushPositions().catch(() => undefined);
 			const results = await flushOfflineArticleMutations();
 			if (currentUser.current !== userId) return;
 			for (const result of results) {

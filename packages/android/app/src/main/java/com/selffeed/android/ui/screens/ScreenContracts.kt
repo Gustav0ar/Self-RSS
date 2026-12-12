@@ -115,6 +115,7 @@ data class SearchTabActions(
 
 data class SettingsTabState(
     val preferences: UserPreferences?,
+    val feeds: List<FeedWithCounts> = emptyList(),
     val preferencesLoading: Boolean = false,
     val preferencesLoadError: PresentationText? = null,
     val stats: StatsResponse?,

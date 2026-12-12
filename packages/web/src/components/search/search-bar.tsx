@@ -1,12 +1,19 @@
 import type { ArticleListItem } from '@self-feed/shared';
+import { defaultReadingSettings } from '@self-feed/shared';
 import { CalendarDays, Search as SearchIcon, X } from 'lucide-react';
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-
 import { dedupeArticlePages } from '@/components/articles/feed-view-model';
 import { QueryFailure } from '@/components/query-failure';
-import { usePreferences, usePrefetchArticle, useSearch } from '@/hooks/queries';
+import {
+	usePreferences,
+	usePrefetchArticle,
+	useSearch,
+	useUpdatePreferences,
+} from '@/hooks/queries';
 import { useDebouncedSearchTerm } from '@/hooks/search-queries';
+import { useActiveReading } from '@/hooks/use-reading-policy';
 import { canUseAppShortcut } from '@/lib/keyboard-shortcuts';
+import { filterStories } from '@/lib/reading';
 import { formatRelativeTime } from '@/lib/utils';
 import type { SearchScope } from '@/routes/article-route-search';
 
@@ -43,7 +50,17 @@ export const SearchBar = memo(function SearchBar({
 	const lastExternalQueryRef = useRef(controlledQuery);
 	const useBufferedControlledQuery = debounceQuerySyncMs > 0 && controlledQuery !== undefined;
 	const prefetchArticle = usePrefetchArticle();
-	const shortcutsEnabled = usePreferences().data?.keyboardShortcutsEnabled ?? true;
+	const prefs = usePreferences().data;
+	const shortcutsEnabled = prefs?.keyboardShortcutsEnabled ?? true;
+	const reading = prefs?.reading ?? defaultReadingSettings;
+	const activeReading = useActiveReading(reading);
+	const saved = reading.savedSearches;
+
+	const update = useUpdatePreferences();
+	function toggleSearch(term: string) {
+		const savedSearches = saved.includes(term) ? saved.filter((t) => t !== term) : [...saved, term];
+		update.mutate({ readingBase: reading, reading: { ...reading, savedSearches } });
+	}
 
 	useEffect(() => {
 		if (!useBufferedControlledQuery) return;
@@ -69,6 +86,7 @@ export const SearchBar = memo(function SearchBar({
 	const query = useBufferedControlledQuery
 		? uncontrolledQuery
 		: (controlledQuery ?? uncontrolledQuery);
+	const term = query.trim();
 	const debouncedQuery = useDebouncedSearchTerm(query);
 	const scope = controlledScope ?? uncontrolledScope;
 	const activeCategoryId = scope === 'category' ? categoryId : undefined;
@@ -148,8 +166,8 @@ export const SearchBar = memo(function SearchBar({
 	}, [shortcutsEnabled]);
 
 	const matches = useMemo(
-		() => (debouncedQuery ? dedupeArticlePages(results?.pages) : []),
-		[debouncedQuery, results?.pages],
+		() => (debouncedQuery ? filterStories(dedupeArticlePages(results?.pages), activeReading) : []),
+		[debouncedQuery, results?.pages, activeReading],
 	);
 	const renderedResults = useMemo(() => matches.slice(0, MAX_RENDERED_RESULTS), [matches]);
 	const reachedRenderLimit = matches.length >= MAX_RENDERED_RESULTS;
@@ -273,12 +291,50 @@ export const SearchBar = memo(function SearchBar({
 				) : null}
 			</div>
 
+			{isOpen && !term && saved.length > 0 && (
+				<div className="absolute top-full z-50 mt-2 max-h-[60vh] w-full overflow-y-auto border border-border bg-background p-3">
+					<h3 className="py-2 text-sm font-semibold">Saved searches</h3>
+					{saved.map((text) => (
+						<div key={text} className="flex items-center gap-2 border-t border-border">
+							<button
+								type="button"
+								className="min-w-0 flex-1 truncate py-3 text-left"
+								onClick={() => {
+									updateQuery(text, true);
+									inputRef.current?.focus();
+								}}
+							>
+								{text}
+							</button>
+							<button
+								type="button"
+								aria-label={`Remove saved search ${text}`}
+								disabled={update.isPending}
+								onClick={() => toggleSearch(text)}
+							>
+								<X className="size-4" />
+							</button>
+						</div>
+					))}
+				</div>
+			)}
 			{showDropdown ? (
 				<div className="surface-card motion-enter absolute left-1/2 top-full z-50 mt-3 max-h-[32rem] w-[min(56rem,calc(100vw-1rem))] -translate-x-1/2 overflow-auto rounded-[1.5rem] p-2 shadow-2xl sm:w-[min(56rem,calc(100vw-2rem))] lg:left-0 lg:w-[min(56rem,calc(100vw-20rem))] lg:translate-x-0 xl:w-[56rem]">
 					<div className="mb-2 flex items-center justify-between gap-3 px-3 pt-2">
 						<div className="text-[11px] font-medium uppercase tracking-[0.22em] text-muted-foreground">
 							Results
 						</div>
+						{term.length >= 2 && term.length <= 100 && (
+							<button
+								type="button"
+								className="text-sm text-primary"
+								disabled={update.isPending || (!saved.includes(term) && saved.length >= 100)}
+								onClick={() => toggleSearch(term)}
+							>
+								{saved.includes(term) ? 'Remove saved search' : 'Save search'}
+							</button>
+						)}
+						{update.isError && <span role="alert">Could not update saved searches.</span>}
 						{categoryId ? (
 							<div className="surface-muted inline-flex rounded-full p-0.5 text-[11px]">
 								<button

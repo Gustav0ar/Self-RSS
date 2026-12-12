@@ -1,17 +1,31 @@
+import { createHash } from 'node:crypto';
 import {
 	articleDetailBatchSchema,
 	articleDetailQuerySchema,
+	articleMutationBatchSchema,
 	articleQuerySchema,
 	articleStateLookupSchema,
 	markAllReadSchema,
 	markReadSchema,
+	olderReadSchema,
+	openArticleSchema,
+	readingPositionSchema,
 	saveArticleSchema,
 	searchQuerySchema,
+	undoReadSchema,
 } from '@self-feed/shared';
 import { type Context, Hono } from 'hono';
 import type { ArticleService } from '../services/article.service.js';
+import { applyArticleMutations } from '../services/article-mutations.js';
 import { enforceRateLimit, RATE_LIMITS, type RateLimiter } from '../utils/index.js';
 import { parseBody, parseQuery, parseUuidParam } from '../utils/validation.js';
+
+// Convert elapsed offline time to server time so two device clocks need not agree.
+function eventTime(recordedAt: number | undefined, sentAt: string | undefined) {
+	const sent = Number(sentAt);
+	if (!recordedAt || !Number.isSafeInteger(sent) || sent <= 0) return recordedAt;
+	return Math.max(1, Date.now() - Math.max(0, sent - recordedAt));
+}
 
 export function createArticleRoutes(articleService: ArticleService, rateLimiter: RateLimiter) {
 	const routes = new Hono();
@@ -55,6 +69,16 @@ export function createArticleRoutes(articleService: ArticleService, rateLimiter:
 		const userId = c.get('userId');
 		const query = parseQuery(c, articleQuerySchema);
 		const result = await articleService.getArticles(userId, query);
+		if (query.savedOnly) {
+			// Include ordering, cursor and revisions. An unchanged page needs no response body.
+			const json = JSON.stringify(result);
+			const tag = `"${createHash('sha256').update(userId).update(json).digest('hex')}"`;
+			c.header('Cache-Control', 'private, no-cache');
+			c.header('ETag', tag);
+			if (c.req.header('If-None-Match') === tag) return c.body(null, 304);
+			c.header('Content-Type', 'application/json; charset=UTF-8');
+			return c.body(json);
+		}
 		return c.json(result);
 	});
 
@@ -63,6 +87,21 @@ export function createArticleRoutes(articleService: ArticleService, rateLimiter:
 		const { articleIds } = await parseBody(c, articleStateLookupSchema);
 		const result = await articleService.getArticleStates(c.get('userId'), articleIds);
 		return c.json({ data: result }, 200, { 'Cache-Control': 'no-store' });
+	});
+
+	routes.patch('/states', async (c) => {
+		const { mutations } = await parseBody(c, articleMutationBatchSchema);
+		await enforceRateLimit(c, rateLimiter, 'articles-mutate', {
+			...RATE_LIMITS.articlesMutate,
+			cost: mutations.length,
+		});
+		const data = await applyArticleMutations(
+			articleService,
+			c.get('userId'),
+			mutations,
+			c.req.header('X-Self-Feed-Client-Id') ?? null,
+		);
+		return c.json({ data }, 200, { 'Cache-Control': 'no-store' });
 	});
 
 	routes.post('/details', async (c) => {
@@ -82,6 +121,33 @@ export function createArticleRoutes(articleService: ArticleService, rateLimiter:
 	});
 
 	// Backward compatibility for older clients and existing integrations.
+	routes.get('/history', async (c) => {
+		await enforceRateLimit(c, rateLimiter, 'articles-read', RATE_LIMITS.articlesRead);
+		return c.json({ data: articleService.readingHistory(c.get('userId')) }, 200, {
+			'Cache-Control': 'no-store',
+		});
+	});
+	routes.post('/open', async (c) => {
+		await enforceRateLimit(c, rateLimiter, 'articles-position', RATE_LIMITS.articlesMutate);
+		const { articleId, openedAt } = await parseBody(c, openArticleSchema);
+		const data = await articleService.readingPosition(
+			c.get('userId'),
+			articleId,
+			eventTime(openedAt, c.req.header('X-Self-Feed-Client-Time')) ?? openedAt,
+		);
+		return c.json({ data });
+	});
+	routes.patch('/undo-read', async (c) => {
+		await enforceRateLimit(c, rateLimiter, 'articles-mutate', RATE_LIMITS.articlesMutate);
+		const { undoId } = await parseBody(c, undoReadSchema);
+		const data = await articleService.undoRead(
+			c.get('userId'),
+			undoId,
+			c.req.header('X-Self-Feed-Client-Id') ?? null,
+		);
+		return c.json({ data });
+	});
+
 	routes.get('/:articleId', async (c) => {
 		await enforceRateLimit(c, rateLimiter, 'articles-read', RATE_LIMITS.articlesRead);
 		return getArticleDetail(c, parseUuidParam(c, 'articleId'));
@@ -125,6 +191,37 @@ export function createArticleRoutes(articleService: ArticleService, rateLimiter:
 		return c.json({ data: result });
 	});
 
+	routes.get('/:articleId/position', async (c) => {
+		await enforceRateLimit(c, rateLimiter, 'articles-read', RATE_LIMITS.articlesRead);
+		const data = await articleService.readingPosition(
+			c.get('userId'),
+			parseUuidParam(c, 'articleId'),
+		);
+		return c.json({ data }, 200, { 'Cache-Control': 'no-store' });
+	});
+	routes.patch('/:articleId/position', async (c) => {
+		await enforceRateLimit(c, rateLimiter, 'articles-position', RATE_LIMITS.articlesMutate);
+		const position = await parseBody(c, readingPositionSchema);
+		const data = await articleService.readingPosition(
+			c.get('userId'),
+			parseUuidParam(c, 'articleId'),
+			{
+				...position,
+				recordedAt: eventTime(position.recordedAt, c.req.header('X-Self-Feed-Client-Time')),
+			},
+		);
+		return c.json({ data });
+	});
+	routes.patch('/read-older', async (c) => {
+		await enforceRateLimit(c, rateLimiter, 'articles-mutate', RATE_LIMITS.articlesMutate);
+		const input = await parseBody(c, olderReadSchema);
+		const data = await articleService.markOlderRead(
+			c.get('userId'),
+			input,
+			c.req.header('X-Self-Feed-Client-Id') ?? null,
+		);
+		return c.json({ data });
+	});
 	routes.patch('/mark-all-read', async (c) => {
 		await enforceRateLimit(c, rateLimiter, 'articles-mutate', RATE_LIMITS.articlesMutate);
 		const userId = c.get('userId');

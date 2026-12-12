@@ -201,6 +201,7 @@ data class ArticleListItem(
     val savedRevision: Int? = null,
     val contentStatus: String = "feed_ready",
     val contentVersion: Int = 1,
+    val canonicalUrl: String? = null,
 )
 
 @Serializable
@@ -250,6 +251,7 @@ data class ArticleDetail(
 
 internal fun ArticleDetail.toArticleListItem(): ArticleListItem =
     ArticleListItem(
+        canonicalUrl = canonicalUrl,
         id = id,
         feedId = feedId,
         feedTitle = feedTitle,
@@ -293,6 +295,12 @@ data class ArticleSavedStateChangedEvent(
     val revision: Int? = null,
     override val clientId: String?,
     override val updatedAt: String,
+) : ReadStateSyncEvent
+
+data class ReadCoverageChangedEvent(
+    override val eventId: String,
+    override val updatedAt: String,
+    override val clientId: String?,
 ) : ReadStateSyncEvent
 
 data class ArticlesMarkedReadEvent(
@@ -392,6 +400,8 @@ data class ReadStateEventPayload(
             )
         }
 
+        "articles.read_changed" -> ReadCoverageChangedEvent(eventId ?: return null, updatedAt ?: return null, clientId)
+
         "articles.marked_read" -> {
             val validEventId = eventId ?: return null
             val validFeedIds = feedIds ?: return null
@@ -444,6 +454,38 @@ data class ReadStateEventPayload(
 }
 
 @Serializable
+data class ReadingSettings(
+    val olderDays: Int = 0,
+    val groupDuplicates: Boolean = true,
+    val readGroupedCopies: Boolean = false,
+    val muteUntil: Map<String, Long> = emptyMap(),
+    val cacheLimitMb: Int = 500,
+    val downloadPolicy: String = "any",
+    val mutedKeywords: List<String> = emptyList(),
+    val mutedAuthors: List<String> = emptyList(),
+    val savedSearches: List<String> = emptyList(),
+    val feedModes: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class ReadingPosition(val fraction: Double, val device: String, val paragraph: Int? = null, val recordedAt: Long? = null)
+
+@Serializable
+data class HistoryEntry(
+    val id: String, val title: String, val feedTitle: String, val openedAt: Long,
+    val position: ReadingPosition? = null, val author: String? = null, val excerpt: String? = null,
+)
+
+@Serializable
+data class UndoReadResult(val count: Int, val feedIds: List<String> = emptyList())
+
+@Serializable
+data class PositionResult(val position: ReadingPosition? = null)
+
+@Serializable
+data class OlderReadResult(val count: Int, val before: Long, val reviewId: String, val undoId: String? = null)
+
+@Serializable
 data class UserPreferences(
     val userId: String? = null,
     val theme: String,
@@ -455,6 +497,7 @@ data class UserPreferences(
     val keyboardShortcutsEnabled: Boolean,
     val autoMarkReadMode: String,
     val accentColor: String? = null,
+    val reading: ReadingSettings = ReadingSettings(),
     val createdAt: String? = null,
     val updatedAt: String? = null,
 )
@@ -566,6 +609,7 @@ data class MarkReadResponse(
 data class MarkAllReadResponse(
     val markedCount: Int,
     val feedIds: List<String> = emptyList(),
+    val undoId: String? = null,
 )
 
 @Serializable

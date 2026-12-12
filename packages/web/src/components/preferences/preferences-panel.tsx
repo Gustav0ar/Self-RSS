@@ -17,6 +17,7 @@ import { ACCENT_COLOR_OPTIONS, FONT_FAMILY_OPTIONS, normalizeAccentColor } from 
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/providers/auth';
 import { useTheme } from '@/providers/theme';
+import { ReadingSettingsPanel } from './reading-settings';
 
 export function PreferencesPanel({ initialOpen = false }: { initialOpen?: boolean } = {}) {
 	const {
@@ -344,6 +345,10 @@ export function PreferencesPanel({ initialOpen = false }: { initialOpen?: boolea
 					</select>
 				</section>
 
+				<ReadingSettingsPanel
+					settings={draftPrefs.reading}
+					onChange={(value) => handleChange('reading', value)}
+				/>
 				<section className="surface-muted rounded-[1.5rem] p-5">
 					<p className="block text-sm font-medium">Reading options</p>
 					<div className="mt-4 space-y-3">

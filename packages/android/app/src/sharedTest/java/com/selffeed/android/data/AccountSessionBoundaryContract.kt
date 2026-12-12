@@ -11,6 +11,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -149,6 +150,32 @@ abstract class AccountSessionBoundaryContract {
         late.join()
         assertTrue(late.isCancelled)
         assertFalse(dispatched)
+    }
+
+    @Test
+    fun cancelledReaderDuringHandoffDoesNotBlockNextReplacement() = runBlocking {
+        val owner = boundary.prepare()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val writer = async {
+            boundary.replace { entered.complete(Unit); release.await() }
+        }
+        entered.await()
+        // Resume inline so the first reader cancels the second between wakeups.
+        lateinit var second: Job
+        val first = async(Dispatchers.Unconfined) {
+            boundary.commit(owner) { second.cancel() }
+        }
+        second = async(Dispatchers.Unconfined) {
+            boundary.commit(owner) { error("Cancelled reader ran") }
+        }
+        release.complete(Unit)
+        writer.await()
+        first.await()
+        second.join()
+        assertTrue(second.isCancelled)
+        withTimeout(5_000) { boundary.replace { store.clear() } }
+        assertNotEquals(owner, boundary.prepare())
     }
 
     @Test

@@ -7,6 +7,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import com.selffeed.android.network.UpdatePreferencesRequest
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -280,6 +282,7 @@ private fun AuthenticatedAppRoute(
             launch { feedsViewModel.observeLibraryCounts() }
             launch { feedsViewModel.observeCountRefreshRequests { contentRefreshRequests.trySend(Unit) } }
             launch { settingsViewModel.observeLibraryCounts() }
+            launch { settingsViewModel.observePreferences() }
             launch { feedsViewModel.observeForeground() }
             // The Room observer requests initial reconciliation, including while delivery is pending.
             // Keep later requests buffered while a read is in flight so an event is not lost.
@@ -427,7 +430,9 @@ private fun AuthenticatedAppRoute(
                         else -> HomeTab.ARTICLES
                     }
                     if (origin == HomeTab.SEARCH) {
-                        articlesViewModel.openArticleFromQueue(it, searchViewModel.state.value.results)
+                        val results = searchViewModel.state.value.results
+                        val settings = settingsViewModel.state.value.preferences?.reading
+                        articlesViewModel.openArticleFromQueue(it, if (settings == null) results else results.withoutMuted(settings))
                     } else {
                         articlesViewModel.openArticle(it)
                     }
@@ -492,23 +497,44 @@ private fun AuthenticatedAppRoute(
             )
         }
 
-        SelfFeedApp(
-            state = SelfFeedAppState(
-                auth = authState.copy(
-                    loading = authState.loading || authState.isAuthenticated && !appViewModel.hasReadingSession(readingSessionKey),
+        val reading = settingsState.preferences?.reading
+        val latestReading by rememberUpdatedState(reading)
+        val controls = remember(reading != null, articlesViewModel, settingsViewModel) {
+            reading?.let {
+                ReadingControls(
+                    settings = it,
+                    update = { next -> settingsViewModel.updatePreferences(UpdatePreferencesRequest(reading = next, readingBase = latestReading)) },
+                    loadPosition = articlesViewModel::readingPosition,
+                    savePosition = articlesViewModel::savePosition,
+                    older = articlesViewModel::markOlder,
+                    coverage = articlesViewModel.savedCoverage(),
+                    retry = articlesViewModel::retrySavedDownloads,
+                    history = articlesViewModel::history,
+                    undo = articlesViewModel::undoRead,
+                    onGroups = articlesViewModel::setGroupedCopies,
+                )
+            }
+        }
+        if (controls != null && reading != null) androidx.compose.runtime.SideEffect { controls.settings = reading }
+        CompositionLocalProvider(LocalReadingControls provides controls) {
+            SelfFeedApp(
+                state = SelfFeedAppState(
+                    auth = authState.copy(
+                        loading = authState.loading || authState.isAuthenticated && !appViewModel.hasReadingSession(readingSessionKey),
+                    ),
+                    chrome = chromeState,
+                    feeds = feedsState,
+                    articles = articlesState,
+                    search = searchState,
+                    settings = settingsState,
+                    isOnline = isOnline,
                 ),
-                chrome = chromeState,
-                feeds = feedsState,
-                articles = articlesState,
-                search = searchState,
-                settings = settingsState,
-                isOnline = isOnline,
-            ),
-            pendingArticleChanges = articlesViewModel.pendingArticleChanges,
-            observeOfflineText = remember(articlesViewModel) { articlesViewModel::observeArticleTextAvailability },
-            onRetryPendingChanges = remember(articlesViewModel) { articlesViewModel::retryPendingArticleChanges },
-            actions = appActions,
-            articlePagingData = articlesViewModel.articlePagingData,
-        )
+                pendingArticleChanges = articlesViewModel.pendingArticleChanges,
+                observeOfflineText = remember(articlesViewModel) { articlesViewModel::observeArticleTextAvailability },
+                onRetryPendingChanges = remember(articlesViewModel) { articlesViewModel::retryPendingArticleChanges },
+                actions = appActions,
+                articlePagingData = articlesViewModel.articlePagingData,
+            )
+        }
     }
 }

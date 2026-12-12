@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { getProviderFromUrl } from '../../src/utils/html-sanitizer.js';
 import {
 	extractArticleContentFromPage,
 	extractExcerpt,
@@ -376,6 +377,17 @@ describe('extractArticleContentFromPage', () => {
 		expect(result).toContain('iframe');
 		expect(result).toContain('https://streamable.com/e/xyz123');
 		expect(result).not.toContain('ajax-loader.gif');
+	});
+
+	it('matches only recognized provider hosts when classifying links and loader placeholders', () => {
+		expect(getProviderFromUrl('https://WWW.X.com./post')).toBe('x');
+		expect(getProviderFromUrl('https://box.com/')).toBe('box.com');
+		const html = `<article><div class="entry-content">
+			<p><img src="/wp-content/plugins/load-video-on-click/assets/img/ajax-loader.gif">
+			<a href="https://notstreamable.com/?from=videopress.com">Unrelated link</a></p>
+			<p>Story text</p>
+		</div></article>`;
+		expect(extractArticleContentFromPage(html)).toBe('<p>Story text</p>');
 	});
 
 	it('removes orphaned video loader placeholders when no playable media survives', () => {

@@ -68,6 +68,13 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    // Reflect the background network refresh after the initial cache-first load.
+    suspend fun observePreferences() {
+        repository.observePreferences().collect { preferences ->
+            if (preferences != null) updateState { it.copy(preferences = preferences.withNormalizedTheme()) }
+        }
+    }
+
     fun loadPreferences() {
         if (_state.value.preferencesLoading) return
         updateState { it.copy(preferencesLoading = true, preferencesLoadError = null) }

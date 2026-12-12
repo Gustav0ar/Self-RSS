@@ -1,3 +1,4 @@
+import type { ReadingPosition } from '@self-feed/shared';
 import {
 	type AnySQLiteColumn,
 	index,
@@ -22,6 +23,8 @@ export function createArticleStateTables(users: ReferenceTable, articles: Refere
 			articleId: text('article_id')
 				.notNull()
 				.references(() => articles.id, { onDelete: 'cascade' }),
+			openedAt: integer('opened_at'),
+			position: text('position', { mode: 'json' }).$type<ReadingPosition>(),
 			readRevision: integer('read_revision').notNull().default(0),
 			savedRevision: integer('saved_revision').notNull().default(0),
 			updatedAt: integer('updated_at', { mode: 'timestamp' })
@@ -30,6 +33,7 @@ export function createArticleStateTables(users: ReferenceTable, articles: Refere
 		},
 		(t) => [
 			uniqueIndex('article_user_states_pk').on(t.userId, t.articleId),
+			index('article_user_states_history_idx').on(t.userId, t.openedAt),
 			index('article_user_states_article_id_idx').on(t.articleId),
 		],
 	);
