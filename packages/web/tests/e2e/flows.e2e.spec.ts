@@ -901,3 +901,67 @@ test('older read action is opt-in and requires confirmation of a nonempty previe
 		await patchUserPreferences(request, email, password, { reading: { olderDays: 0 } });
 	}
 });
+
+test('reader read-state survives another tab upgrading the offline database', async ({
+	page,
+	request,
+}) => {
+	const { data } = await loginThroughApi(request, 'reader@example.com', 'password123');
+	const headers = { Authorization: `Bearer ${data.tokens.accessToken}` };
+	const prefs = await request.patch(`${apiBaseUrl}/preferences`, {
+		headers,
+		data: { hideRead: false, defaultSort: 'latest', autoMarkReadMode: 'on_navigate' },
+	});
+	expect(prefs.ok()).toBeTruthy();
+	const list = await request.get(`${apiBaseUrl}/articles?unreadOnly=false`, { headers });
+	const { data: items }: { data: { id: string; title: string }[] } = await list.json();
+	const alpha = items.find((item) => item.title === 'Alpha Launch');
+	if (!alpha) throw new Error('Missing seed article');
+	const path = `/articles/${alpha.id}/read`;
+	const reset = await request.patch(apiBaseUrl + path, {
+		headers,
+		data: { read: false, source: 'manual' },
+	});
+	expect(reset.ok()).toBeTruthy();
+	try {
+		await loginThroughUi(page, 'reader@example.com', 'password123');
+
+		// An old tab loses its database connection when a new release upgrades the schema.
+		await page.evaluate(async () => {
+			const name = 'self-feed-offline';
+			const version = (await indexedDB.databases()).find((db) => db.name === name)?.version;
+			if (!version) throw new Error('Missing offline database');
+			await new Promise<void>((resolve, reject) => {
+				const upgrade = indexedDB.open(name, version + 1);
+				upgrade.onsuccess = () => {
+					upgrade.result.close();
+					resolve();
+				};
+				upgrade.onerror = () => reject(upgrade.error);
+			});
+		});
+		const assertRead = async (action: () => Promise<void>, read: boolean) => {
+			const write = page.waitForResponse(
+				(response) =>
+					response.request().method() === 'PATCH' &&
+					new URL(response.url()).pathname.endsWith(path),
+				{ timeout: 5000 },
+			);
+			await action();
+			const response = await write;
+			expect(response.ok()).toBe(true);
+			expect((await response.json()).data).toMatchObject({ read, applied: true });
+			await expect(
+				page.getByRole('button', { name: read ? 'Mark unread' : 'Mark read' }),
+			).toBeVisible();
+		};
+		await assertRead(() => page.getByRole('button', { name: /Alpha Launch/ }).click(), true);
+		await assertRead(() => page.getByRole('button', { name: 'Mark unread' }).click(), false);
+		await assertRead(() => page.getByRole('button', { name: 'Mark read' }).click(), true);
+	} finally {
+		await request.patch(`${apiBaseUrl}/preferences`, {
+			headers,
+			data: { autoMarkReadMode: 'on_open' },
+		});
+	}
+});

@@ -444,6 +444,8 @@ export async function clearOfflineState(
 	await Promise.all(keys);
 }
 
+export class OfflineWriteError extends Error {}
+
 export async function queueArticleStateMutation(
 	kind: OfflineArticleMutationKind,
 	articleId: string,
@@ -490,7 +492,7 @@ export async function queueArticleStateMutation(
 		if (!persisted) {
 			knownOutboxEntries.delete(userId);
 			knownRevisions.delete(userId);
-			throw new Error('Offline storage is unavailable or full');
+			throw new OfflineWriteError('Offline storage is unavailable or full');
 		}
 		if (bootstrapPreload?.storeEmpty) bootstrapPreload = null;
 		if (loadedRevisions) knownRevisions.set(userId, loadedRevisions);
@@ -499,6 +501,32 @@ export async function queueArticleStateMutation(
 		if (!mutation) throw new Error('Offline mutation could not be queued');
 		return mutation;
 	});
+}
+
+// A newer tab can upgrade IndexedDB beyond this bundle's version. Keep online
+// edits working without opening an unknown schema or claiming they were queued.
+export async function sendUnqueuedArticleMutation(
+	{ userId, signal }: NonNullable<ReturnType<typeof readingSession>>,
+	...args: Parameters<typeof queueArticleStateMutation>
+) {
+	const [kind, articleId] = args;
+	try {
+		return await withStoreLock(`flush:${userId}`, async () => {
+			signal.throwIfAborted();
+			if (navigator.onLine === false || (await hasPendingArticleStateMutation(articleId, kind))) {
+				throw new OfflineWriteError('Cannot deliver an unqueued change');
+			}
+			signal.throwIfAborted();
+			const { mutation } = buildQueuedOutbox(null, null, ...args);
+			const results = await sendOutboxBatch([mutation], signal);
+			signal.throwIfAborted();
+			if (results[0]?.status === 'discarded') reportOfflineRejection(userId);
+			return results;
+		});
+	} catch (error) {
+		if (!signal.aborted) reportOfflineRejection(userId);
+		throw error;
+	}
 }
 
 export async function hasPendingArticleStateMutation(

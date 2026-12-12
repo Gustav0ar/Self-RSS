@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReaderPane } from '../../src/components/articles/reader-pane';
 
@@ -207,17 +207,22 @@ describe('ReaderPane', () => {
 		expect(setSavedMutate).toHaveBeenCalledWith({ articleId: 'article-1', saved: true });
 	});
 
-	it('marks articles read on open when auto-mark is on open', async () => {
+	it('auto-marks once per opening even if the change rolls back', () => {
 		autoMarkReadMode = 'on_open';
+		markReadMutate.mockImplementationOnce((_, options?: { onError?: () => void }) =>
+			options?.onError?.(),
+		);
 
-		render(<ReaderPane articleId="article-1" />);
+		const { rerender } = render(<ReaderPane articleId="article-1" />);
+		expect(markReadMutate.mock.calls[0]?.[0]).toEqual({ articleId: 'article-1', read: true });
 
-		await waitFor(() => {
-			expect(markReadMutate).toHaveBeenCalledWith(
-				{ articleId: 'article-1', read: true },
-				expect.any(Object),
-			);
-		});
+		currentArticle = { ...articleWithEmbeddedHtml, isRead: false };
+		rerender(<ReaderPane articleId="article-1" articles={[]} />);
+		expect(markReadMutate).toHaveBeenCalledTimes(1);
+
+		rerender(<ReaderPane articleId={null} />);
+		rerender(<ReaderPane articleId="article-1" />);
+		expect(markReadMutate).toHaveBeenCalledTimes(2);
 	});
 
 	it.each(['feed_ready', 'enrichment_pending'])(

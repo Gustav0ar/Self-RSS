@@ -6,8 +6,11 @@ import { useMarkRead, useSetArticleSaved } from '../../src/hooks/queries';
 import {
 	clearOfflineState,
 	flushOfflineArticleMutations,
+	getPendingArticleStateMutation,
 	hasPendingArticleStateMutation,
 	persistQueryClient,
+	queueArticleStateMutation,
+	readOfflineSnapshot,
 	restoreQueryClient,
 	setOfflineSessionUser,
 } from '../../src/lib/offline-store';
@@ -17,6 +20,46 @@ afterEach(async () => {
 	await clearOfflineState('offline-reader');
 	setOfflineSessionUser(null);
 	vi.restoreAllMocks();
+});
+
+describe('article changes when the offline write fails', () => {
+	it.each(['offline', 'server unavailable', 'existing edit'] as const)(
+		'restores the last recorded read state and reports a rejection with %s',
+		async (failure) => {
+			setOfflineSessionUser('offline-reader');
+			await readOfflineSnapshot('offline-reader');
+			const pending =
+				failure === 'existing edit'
+					? await queueArticleStateMutation('read', 'article-1', false)
+					: null;
+			const open = indexedDB.open.bind(indexedDB);
+			vi.spyOn(indexedDB, 'open').mockImplementationOnce((name) => open(name, 1));
+			vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(failure !== 'offline');
+			const fetch = vi
+				.spyOn(globalThis, 'fetch')
+				.mockResolvedValue(new Response(null, { status: 503 }));
+			const client = new QueryClient();
+			const key = ['articles', 'cached'];
+			client.setQueryData(key, { data: [{ id: 'article-1', isRead: false }] });
+			const { result, unmount } = renderHook(() => useMarkRead(), {
+				wrapper: ({ children }) => (
+					<QueryClientProvider client={client}>{children}</QueryClientProvider>
+				),
+			});
+
+			await act(async () => {
+				await expect(
+					result.current.mutateAsync({ articleId: 'article-1', read: true }),
+				).rejects.toThrow();
+			});
+			expect(fetch).toHaveBeenCalledTimes(failure === 'server unavailable' ? 1 : 0);
+			expect(client.getQueryData(key)).toMatchObject({ data: [{ isRead: false }] });
+			expect(await getPendingArticleStateMutation('article-1', 'read')).toEqual(pending);
+			expect((await readOfflineSnapshot('offline-reader')).rejectedCount).toBe(1);
+			unmount();
+			client.clear();
+		},
+	);
 });
 
 describe('durable article mutations while the browser is offline', () => {

@@ -19,9 +19,13 @@ import { ApiClientError, apiFetch } from '@/lib/api';
 import { ARTICLE_LIMITS, REFRESH_INTERVALS } from '@/lib/constants';
 import {
 	flushOfflineArticleMutations,
+	getPendingArticleStateMutation,
 	hasPendingArticleStateMutation,
+	OfflineWriteError,
 	queueArticleStateMutation,
+	readingSession,
 	restoreOfflineArticle,
+	sendUnqueuedArticleMutation,
 } from '@/lib/offline-store';
 import {
 	beginArticleMutation,
@@ -453,18 +457,26 @@ export const GroupedCopies = createContext<ReadonlyMap<string, readonly string[]
 	undefined,
 );
 
+async function submitArticleState(...args: Parameters<typeof queueArticleStateMutation>) {
+	const session = readingSession();
+	try {
+		await queueArticleStateMutation(...args);
+	} catch (error) {
+		if (!session || !(error instanceof OfflineWriteError)) throw error;
+		return sendUnqueuedArticleMutation(session, ...args);
+	}
+	return flushOfflineArticleMutations();
+}
+
 export function useMarkRead(groups?: ReadonlyMap<string, readonly string[]>) {
 	const qc = useQueryClient();
 	const inherited = useContext(GroupedCopies);
 	const copies = useRef(groups ?? inherited);
 	copies.current = groups ?? inherited;
 	const mutation = useMutation({
-		// The mutation persists its own outbox before attempting network delivery.
 		networkMode: 'always',
-		mutationFn: async ({ articleId, read }: { articleId: string; read: boolean }) => {
-			await queueArticleStateMutation('read', articleId, read, 'manual');
-			return flushOfflineArticleMutations();
-		},
+		mutationFn: ({ articleId, read }: { articleId: string; read: boolean }) =>
+			submitArticleState('read', articleId, read, 'manual'),
 		onMutate: async ({ articleId, read }) => {
 			const activeArticlesKey = findActiveQueryKey(qc, ['articles']);
 			const cancelPromise = cancelIfFetching(qc, [
@@ -490,8 +502,9 @@ export function useMarkRead(groups?: ReadonlyMap<string, readonly string[]>) {
 			return baseline;
 		},
 		onError: async (_error, { articleId }, baseline) => {
-			if (await hasPendingArticleStateMutation(articleId, 'read')) return;
-			if (baseline?.state !== undefined) reconcileArticleReadState(qc, articleId, baseline.state);
+			const pending = await getPendingArticleStateMutation(articleId, 'read');
+			const state = pending?.desiredState ?? baseline?.state;
+			if (state !== undefined) reconcileArticleReadState(qc, articleId, state);
 		},
 		onSuccess: async (results, { articleId }, baseline) => {
 			const state = settledArticleState(results, articleId, 'read', baseline);
@@ -540,10 +553,8 @@ export function useSetArticleSaved() {
 	const qc = useQueryClient();
 	return useMutation({
 		networkMode: 'always',
-		mutationFn: async ({ articleId, saved }: { articleId: string; saved: boolean }) => {
-			await queueArticleStateMutation('saved', articleId, saved);
-			return flushOfflineArticleMutations();
-		},
+		mutationFn: ({ articleId, saved }: { articleId: string; saved: boolean }) =>
+			submitArticleState('saved', articleId, saved),
 		onMutate: async ({ articleId, saved }) => {
 			const cancelPromise = cancelIfFetching(qc, [
 				articleQueryKey(articleId),
@@ -572,9 +583,9 @@ export function useSetArticleSaved() {
 			return baseline;
 		},
 		onError: async (_error, { articleId }, baseline) => {
-			if (await hasPendingArticleStateMutation(articleId, 'saved')) return;
-			if (baseline?.state !== undefined)
-				applyArticleSavedState(qc, articleId, baseline.state, baseline.snapshot);
+			const pending = await getPendingArticleStateMutation(articleId, 'saved');
+			const state = pending?.desiredState ?? baseline?.state;
+			if (state !== undefined) applyArticleSavedState(qc, articleId, state, baseline?.snapshot);
 		},
 		onSuccess: async (results, { articleId }, baseline) => {
 			const state = settledArticleState(results, articleId, 'saved', baseline);

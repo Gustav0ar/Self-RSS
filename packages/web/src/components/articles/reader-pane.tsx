@@ -213,31 +213,14 @@ export const ReaderPane = memo(function ReaderPane({
 	}, [loadedArticleId, articleId]);
 
 	useEffect(() => {
-		if (!articleId) {
-			lastAutoMarkedId.current = null;
-			return;
-		}
-		if (article?.isRead) {
-			lastAutoMarkedId.current = articleId;
-			return;
-		}
-		if (
-			autoMarkReadMode === 'on_open' &&
-			article &&
-			!isRead &&
-			lastAutoMarkedId.current !== articleId
-		) {
-			lastAutoMarkedId.current = articleId;
-			markReadMutate(
-				{ articleId, read: true },
-				{
-					onError: () => {
-						lastAutoMarkedId.current = null;
-					},
-				},
-			);
-		}
-	}, [articleId, isRead, article, autoMarkReadMode, markReadMutate]);
+		if (lastAutoMarkedId.current !== articleId) lastAutoMarkedId.current = null;
+		if (!readerArticleId || lastAutoMarkedId.current === readerArticleId) return;
+		if (!isRead && autoMarkReadMode !== 'on_open') return;
+
+		// A rollback or a manual "Mark unread" is not a new opening.
+		lastAutoMarkedId.current = readerArticleId;
+		if (!isRead) markReadMutate({ articleId: readerArticleId, read: true });
+	}, [articleId, readerArticleId, isRead, autoMarkReadMode, markReadMutate]);
 
 	if (!articleId) {
 		return <ReaderEmptyState />;
