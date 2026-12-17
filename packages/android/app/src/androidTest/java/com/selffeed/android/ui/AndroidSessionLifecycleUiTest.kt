@@ -106,7 +106,9 @@ class AndroidSessionLifecycleUiTest {
         composeRule.onNodeWithText("Injected Article").performClick()
         val request = runBlocking { withTimeout(5_000) { gate.next() } }
         assertEquals("article-1", request.input)
+        composeRule.onNodeWithContentDescription("Mark as read").performClick()
         val read = runBlocking { withTimeout(5_000) { reads.next() } }
+        assertEquals("article-1" to true, read.input)
         composeRule.onNodeWithContentDescription("Back to list").performClick()
         composeRule.waitUntil(5_000) { request.response.isCancelled }
         assertFalse(request.response.complete(AppResult.Error("Old detail failed")))

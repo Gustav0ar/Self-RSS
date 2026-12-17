@@ -44,7 +44,7 @@ class ReadingControlsUiTest {
         composeRule.setContent {
             SelfFeedTheme {
                 Column {
-                    HistoryPanel(controls, controls.settings, true, null) { selected = it }
+                    HistoryPanel(controls, controls.settings, true, null, markRead = {}) { selected = it }
                     UndoLine(BulkReceipt("batch", 2)) { undone = it }
                 }
             }

@@ -448,7 +448,6 @@ private fun AuthenticatedAppRoute(
                         if (appViewModel.chrome.value.activeTab == HomeTab.SAVED) HomeTab.SAVED else HomeTab.ARTICLES,
                     )
                 },
-                onArticleDisplayed = articlesViewModel::onArticleDisplayed,
                 onArticleCompleted = articlesViewModel::onArticleCompleted,
                 onReaderPageChanged = articlesViewModel::onReaderPageChanged,
                 onCloseArticle = {
@@ -499,13 +498,14 @@ private fun AuthenticatedAppRoute(
 
         val reading = settingsState.preferences?.reading
         val latestReading by rememberUpdatedState(reading)
-        val controls = remember(reading != null, articlesViewModel, settingsViewModel) {
+        val controls = remember(readingSessionKey, reading != null, articlesViewModel, settingsViewModel) {
             reading?.let {
                 ReadingControls(
                     settings = it,
                     update = { next -> settingsViewModel.updatePreferences(UpdatePreferencesRequest(reading = next, readingBase = latestReading)) },
                     loadPosition = articlesViewModel::readingPosition,
                     savePosition = articlesViewModel::savePosition,
+                    onFinished = articlesViewModel::onReadingFinished,
                     older = articlesViewModel::markOlder,
                     coverage = articlesViewModel.savedCoverage(),
                     retry = articlesViewModel::retrySavedDownloads,

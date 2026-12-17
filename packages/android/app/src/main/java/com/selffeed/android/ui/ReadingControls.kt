@@ -53,10 +53,19 @@ internal class ReadingControls(
     val retry: () -> Unit,
     val history: suspend () -> AppResult<List<HistoryEntry>> = { AppResult.Success(emptyList()) },
     val undo: (String) -> Unit = {},
+    val onFinished: (String) -> Unit = {},
     val onGroups: (Map<String, List<String>>) -> Unit = {},
 ) {
     var settings by mutableStateOf(settings)
     var resumeTarget by mutableStateOf<HistoryEntry?>(null)
+    var historyEntries by mutableStateOf(emptyList<HistoryEntry>())
+    var finishedId by mutableStateOf<String?>(null)
+
+    fun finish(id: String) {
+        val completed = ReadingPosition(1.0, "android")
+        historyEntries = historyEntries.map { if (it.id == id) it.copy(position = completed) else it }
+        savePosition(id, completed)
+    }
 }
 
 internal val LocalReadingControls = staticCompositionLocalOf<ReadingControls?> { null }

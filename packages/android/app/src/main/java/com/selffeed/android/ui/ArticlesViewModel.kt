@@ -72,7 +72,7 @@ data class ArticlesUiState(
     val loading: Boolean = false,
     val sort: String? = null,
     val hideRead: Boolean = false,
-    val autoMarkReadMode: AutoMarkReadPreference = AutoMarkReadPreference.ON_NAVIGATE,
+    val autoMarkReadMode: AutoMarkReadPreference = AutoMarkReadPreference.WHEN_FINISHED,
     val statusMessage: PresentationText? = null,
     val errorMessage: PresentationText? = null,
     val articleLoadError: PresentationText? = null,
@@ -473,12 +473,6 @@ class ArticlesViewModel @Inject constructor(
             if (!optimisticArticle.contentHtml.isNullOrBlank() || !optimisticArticle.contentText.isNullOrBlank()) {
                 articleWarmingManager.warmAdjacentArticles(id, _state.value.readerQueue)
             }
-            if (
-                current.autoMarkReadMode == AutoMarkReadPreference.ON_NAVIGATE &&
-                !optimisticArticle.isRead
-            ) {
-                markReadAutomatically(id)
-            }
         }
 
         openArticleJob = viewModelScope.launch {
@@ -530,12 +524,12 @@ class ArticlesViewModel @Inject constructor(
         openArticle(id)
     }
 
-    fun onArticleDisplayed(articleId: String) {
-        val article = _state.value.selectedArticle?.takeIf { it.id == articleId } ?: return
-        when {
-            _state.value.autoMarkReadMode == AutoMarkReadPreference.ON_OPEN && !article.isRead -> {
-                markReadAutomatically(articleId)
-            }
+    fun onReadingFinished(articleId: String) {
+        val current = _state.value
+        if (current.autoMarkReadMode == AutoMarkReadPreference.DISABLED) return
+        val article = current.selectedArticle ?: return
+        if (article.id == articleId && !article.isRead) {
+            markReadInternal(articleId, read = true, source = ReadStateChangeSource.AutoOpen)
         }
     }
 
@@ -625,10 +619,6 @@ class ArticlesViewModel @Inject constructor(
         savedActions.remove(articleId)?.job?.cancel()
         savedActions[articleId] = SavedAction(job, saved, projection)
         job.start()
-    }
-
-    private fun markReadAutomatically(articleId: String) {
-        markReadInternal(articleId, read = true, source = ReadStateChangeSource.AutoOpen)
     }
 
     private var groupedCopies = emptyMap<String, List<String>>()

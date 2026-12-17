@@ -583,14 +583,13 @@ test('reader can toggle a read article back to unread', async ({ page, request }
 	});
 	await loginThroughUi(page, 'reader@example.com', 'password123');
 
-	// Open Alpha Launch — the seed auto-marks it read on open, so the
-	// button starts as "Mark unread".
 	const alphaButton = page.getByRole('button', { name: /Alpha Launch/ });
 	await expect(alphaButton).toBeVisible();
 	await alphaButton.click();
 	await expect(page.getByRole('heading', { name: 'Alpha Launch' })).toBeVisible();
 
-	// The article is auto-marked read. Click "Mark unread" to flip it back.
+	const markRead = page.getByRole('button', { name: 'Mark read', exact: true });
+	if (await markRead.isVisible()) await markRead.click();
 	const unreadWrite = page.waitForResponse(
 		(response) =>
 			response.request().method() === 'PATCH' &&
@@ -955,7 +954,8 @@ test('reader read-state survives another tab upgrading the offline database', as
 				page.getByRole('button', { name: read ? 'Mark unread' : 'Mark read' }),
 			).toBeVisible();
 		};
-		await assertRead(() => page.getByRole('button', { name: /Alpha Launch/ }).click(), true);
+		await page.getByRole('button', { name: /Alpha Launch/ }).click();
+		await assertRead(() => page.getByRole('button', { name: 'Mark read' }).click(), true);
 		await assertRead(() => page.getByRole('button', { name: 'Mark unread' }).click(), false);
 		await assertRead(() => page.getByRole('button', { name: 'Mark read' }).click(), true);
 	} finally {

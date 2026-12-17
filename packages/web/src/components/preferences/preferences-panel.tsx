@@ -376,8 +376,7 @@ export function PreferencesPanel({ initialOpen = false }: { initialOpen?: boolea
 						className="input-surface mt-3 h-12 w-full rounded-2xl px-4 text-sm outline-none"
 					>
 						<option value="disabled">Disabled</option>
-						<option value="on_navigate">On Navigate</option>
-						<option value="on_open">On Open</option>
+						<option value="on_open">When finished</option>
 					</select>
 				</section>
 

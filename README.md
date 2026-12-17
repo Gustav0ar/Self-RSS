@@ -23,7 +23,7 @@ A self-hosted, Feedly-like RSS reader built with **Bun**, **Hono**, **React**, *
 - **Article reader** — renders HTML content safely with embedded media (YouTube, Vimeo, Streamable)
 - **Keyboard navigation** — `j`/`k` to move, `m` to toggle read, `v` to open original
 - **Full-text search** — search across all articles or within a category
-- **Read tracking** — auto-mark-read on open, mark-all-read per category or globally
+- **Read tracking** — optionally mark articles read at the end or after five seconds if the full article fits on screen, mark all read per category or globally
 - **Saved articles** — durable per-user saves with a dedicated collection and retention protection
 - **User preferences** — font family, text size, display density, theme (light/dark/system)
 - **Stats dashboard** — unread counts, daily read metrics, per-feed breakdowns

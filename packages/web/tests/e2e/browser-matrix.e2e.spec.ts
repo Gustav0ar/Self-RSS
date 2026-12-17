@@ -4,6 +4,7 @@ import type {
 	ArticleListItem,
 	CategoryWithCounts,
 	FeedWithCounts,
+	ReadingPosition,
 } from '@self-feed/shared';
 
 const techCategoryId = '11111111-1111-4111-8111-111111111111';
@@ -246,7 +247,142 @@ async function selectBunFeed(page: Page) {
 	await expect(page.getByRole('heading', { name: 'Bun Blog' })).toBeVisible();
 }
 
+async function readingFixture(page: Page, initial: ReadingPosition | null, long = false) {
+	await installStableReaderFixture(page);
+	if (long) {
+		const contentHtml = '<p>A long paragraph of text.</p>'.repeat(80);
+		await page.route(`**/api/v1/articles/detail?id=${alphaArticleId}`, (route) =>
+			route.fulfill({ json: { data: { ...articleDetail(alphaArticle), contentHtml } } }),
+		);
+	}
+	let position = initial;
+	await page.route('**/api/v1/articles/history', (route) =>
+		route.fulfill({
+			json: { data: position ? [{ ...alphaArticle, openedAt: Date.now(), position }] : [] },
+		}),
+	);
+	await page.route('**/api/v1/articles/open', (route) =>
+		route.fulfill({
+			json: {
+				data: {
+					position: route.request().postDataJSON().articleId === alphaArticleId ? position : null,
+				},
+			},
+		}),
+	);
+	await page.route(`**/api/v1/articles/${alphaArticleId}/position`, (route) => {
+		position = route.request().postDataJSON();
+		return route.fulfill({ json: { data: { position } } });
+	});
+	const loaded = page.waitForResponse('**/api/v1/articles/history');
+	await loginThroughUi(page);
+	await loaded;
+	const next = page.getByRole('button', { name: /Continue reading.*Alpha Launch/ });
+	return { next, progress: () => position?.fraction };
+}
+
 test.describe('bounded browser matrix', () => {
+	test('clears unfinished progress when the entire article fits in the reader', async ({
+		page,
+	}) => {
+		const { next, progress } = await readingFixture(page, { fraction: 0.56, device: 'web' });
+		await next.click();
+		await expect(page.locator('.reader-content')).toBeVisible();
+		const reader = page.locator('.article-reader-pane > div.overflow-auto');
+		expect(await reader.evaluate((node) => node.scrollHeight - node.clientHeight)).toBe(0);
+		await expect(page.getByRole('button', { name: 'Mark read', exact: true })).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Mark unread' })).toBeVisible({ timeout: 8000 });
+		await expect.poll(progress).toBe(1);
+		await expect(page.getByRole('button', { name: /From start|Resume at/ })).toHaveCount(0);
+		await page.goBack();
+		await expect(page.getByText('Reading queue', { exact: true })).toBeVisible();
+		await expect(next).toHaveCount(0);
+	});
+
+	test('manually marking a long article read clears unfinished progress before sync', async ({
+		page,
+	}) => {
+		const { next, progress } = await readingFixture(page, { fraction: 0.56, device: 'web' }, true);
+		await page.getByRole('button', { name: /Bun Blog.*Alpha Launch/ }).click();
+		await expect(page.getByRole('button', { name: /Resume at/ })).toBeAttached();
+		expect(progress()).toBe(0.56);
+		await expect(page.getByRole('button', { name: 'Mark read', exact: true })).toBeVisible();
+		await page.locator('.article-reader-pane > div.overflow-auto').evaluate(async (node) => {
+			node.scrollTop = 100;
+			await new Promise((resolve) => node.addEventListener('scroll', resolve, { once: true }));
+		});
+		const path = `**/api/v1/articles/${alphaArticleId}/position`;
+		const release = Promise.withResolvers<void>();
+		await page.route(path, async (route) => {
+			await release.promise;
+			await route.fallback();
+		});
+		const saving = page.waitForRequest(path);
+		await page.getByRole('button', { name: 'Mark read', exact: true }).click();
+		expect((await saving).postDataJSON()).toMatchObject({ fraction: 1 });
+		await page.goBack();
+		const refresh = page.waitForResponse('**/api/v1/articles/history');
+		await page.getByRole('button', { name: 'History', exact: true }).click();
+		await refresh;
+		const dialog = page.getByRole('dialog', { name: 'Reading history' });
+		await expect(dialog.getByText('100%')).toBeVisible();
+		await dialog.getByRole('button', { name: 'Unfinished' }).click();
+		await expect(dialog.getByText('No unfinished articles.')).toBeVisible();
+		release.resolve();
+		await expect.poll(progress).toBe(1);
+		await dialog.getByRole('button', { name: 'Close history' }).click();
+		await expect(next).toHaveCount(0);
+	});
+
+	test('keeps a partially scrolled article unread until the suggestion is marked read', async ({
+		page,
+	}) => {
+		await page.setViewportSize({ width: 1280, height: 720 });
+		const { next, progress } = await readingFixture(page, null, true);
+		await page.getByRole('button', { name: /Alpha Launch/ }).click();
+		await expect(page.getByRole('button', { name: 'Mark read', exact: true })).toBeVisible();
+		await page.locator('.article-reader-pane > div.overflow-auto').evaluate(async (node) => {
+			node.scrollTop = (node.scrollHeight - node.clientHeight) / 2;
+			await new Promise((resolve) => node.addEventListener('scroll', resolve, { once: true }));
+		});
+		await page.keyboard.press('j');
+		await expect(page.getByRole('heading', { name: 'Beta Update' })).toBeVisible();
+		await expect(next).toContainText('50%');
+		await expect.poll(progress).toBeCloseTo(0.5);
+		const read = page.waitForRequest((request) =>
+			request.url().endsWith(`/${alphaArticleId}/read`),
+		);
+		await page.getByRole('button', { name: 'Mark Alpha Launch read' }).click();
+		expect((await read).postDataJSON()).toMatchObject({ source: 'manual', read: true });
+		await expect(next).toHaveCount(0);
+		await expect.poll(progress).toBe(1);
+		await expect(page.getByRole('heading', { name: 'Beta Update' })).toBeVisible();
+	});
+
+	test('only marks a scrollable article read when the reader reaches the end', async ({ page }) => {
+		const { progress } = await readingFixture(page, null, true);
+		const reads: boolean[] = [];
+		page.on('request', (request) => {
+			if (request.url().endsWith(`/${alphaArticleId}/read`))
+				reads.push(request.postDataJSON().read);
+		});
+		await page.getByRole('button', { name: /Alpha Launch/ }).click();
+		const reader = page.locator('.article-reader-pane > div.overflow-auto');
+		await reader.evaluate((node) => {
+			node.scrollTop = (node.scrollHeight - node.clientHeight) * 0.95;
+		});
+		await expect.poll(progress).toBeCloseTo(0.95);
+		expect(reads).toEqual([]);
+		await reader.evaluate((node) => {
+			node.scrollTop = node.scrollHeight;
+		});
+		await expect.poll(progress).toBe(1);
+		await expect.poll(() => reads).toEqual([true]);
+		await page.keyboard.press('m');
+		await expect.poll(() => reads).toEqual([true, false]);
+		await expect(page.getByRole('button', { name: 'Mark read', exact: true })).toBeVisible();
+	});
+
 	test('resumes an Android paragraph across a different layout and records web progress', async ({
 		page,
 	}) => {
@@ -285,6 +421,7 @@ test.describe('bounded browser matrix', () => {
 			...alphaArticle,
 			id: '88888888-8888-4888-8888-888888888888',
 			title: 'Night train',
+			isRead: true, // Older clients marked articles read as soon as they opened.
 			openedAt: Date.now(),
 			position: { fraction: 0.25, paragraph: 7, device: 'android' },
 		};

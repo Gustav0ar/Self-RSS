@@ -166,8 +166,7 @@
     <string name="settings_auto_mark_read">Auto-mark as read</string>
     <string name="settings_auto_mark_read_detail">Choose when reading should change an article\'s state.</string>
     <string name="settings_auto_mark_disabled">Disabled</string>
-    <string name="settings_auto_mark_navigate">When navigating</string>
-    <string name="settings_auto_mark_open">When content opens</string>
+    <string name="settings_auto_mark_finished">When finished</string>
     <string name="settings_activity">Activity</string>
     <string name="stats_unread">Unread</string>
     <string name="stats_read">Read</string>

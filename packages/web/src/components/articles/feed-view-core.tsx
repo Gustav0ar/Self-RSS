@@ -39,8 +39,8 @@ import { useFeedRefresh } from '@/hooks/use-feed-refresh';
 import { useKeyboardNav } from '@/hooks/use-keyboard-nav';
 import { useActiveReading, useBackgroundDownloads } from '@/hooks/use-reading-policy';
 import { useSilentArticleRefresh } from '@/hooks/use-silent-article-refresh';
+import { readingSession } from '@/lib/offline-store';
 import {
-	normalizeAutoMarkReadPreference,
 	normalizeDensityPreference,
 	normalizeSortPreference,
 	readArticleListPrefHint,
@@ -51,13 +51,21 @@ import { useFeedSyncState } from '@/providers/app-state';
 import { useAuth } from '@/providers/auth';
 import { useOfflineArticleIds } from '@/providers/offline-status';
 import { OlderRead } from './older-read';
-import { type BulkReceipt, ReadingHistory, ReadingTarget, UndoRead } from './reading-history';
+import {
+	type BulkReceipt,
+	ReadingHistory,
+	ReadingTarget,
+	recordProgress,
+	UndoRead,
+} from './reading-history';
 import { SavedDownloads } from './saved-downloads';
 
 export interface ReaderSlotProps {
 	articleId: string | null;
 	articles: ReaderArticleSummary[];
 	onSelectArticle: (id: string) => void;
+	onManualRead: (id: string, read: boolean) => void;
+	manualRead: boolean | undefined;
 	focusTargetRef: RefObject<HTMLDivElement | null>;
 }
 
@@ -234,6 +242,18 @@ export function FeedViewCore({
 		[searchData?.pages, reading],
 	);
 	const markReadMutate = useMarkRead(searchTerm ? undefined : copies).mutate;
+	const [manualRead, setManualRead] = useState<{ id: string; read: boolean } | null>(null);
+	useEffect(() => {
+		if (manualRead && manualRead.id !== selectedArticleId) setManualRead(null);
+	}, [manualRead, selectedArticleId]);
+	const handleManualRead = useCallback(
+		(id: string, read: boolean) => {
+			markReadMutate({ articleId: id, read });
+			if (id === selectedArticleId) setManualRead({ id, read });
+			if (read) recordProgress(qc, readingSession(), id, { fraction: 1, device: 'web' });
+		},
+		[markReadMutate, qc, selectedArticleId],
+	);
 	const readingQueue = searchTerm && searchArticles.length > 0 ? searchArticles : articles;
 	const prevArticleIdsRef = useRef<string[]>([]);
 	const articleIds = useMemo(() => {
@@ -289,7 +309,6 @@ export function FeedViewCore({
 	);
 	const density = normalizeDensityPreference(prefs?.density);
 	const keyboardShortcutsEnabled = prefs?.keyboardShortcutsEnabled ?? true;
-	const autoMarkReadMode = normalizeAutoMarkReadPreference(prefs?.autoMarkReadMode);
 	const handleLoadMore = useCallback(() => void fetchNextPage(), [fetchNextPage]);
 	const handleToggleSaved = useCallback(
 		(articleId: string, saved: boolean) => setArticleSavedMutate({ articleId, saved }),
@@ -334,32 +353,13 @@ export function FeedViewCore({
 		}
 	}, [fetchedArticles, retainReadArticle, selectedArticleId, unreadOnly]);
 
-	const selectionCtx = {
-		autoMarkReadMode,
-		selectedArticleId,
-		readingQueue,
-		queueIndexById,
-		retainReadArticle,
-		markReadMutate,
-		onSelectArticle,
-		onWarmReaderChunk,
-	};
-	const selectionRef = useRef(selectionCtx);
-	selectionRef.current = selectionCtx;
-
-	const handleSelectArticle = useCallback((id: string) => {
-		const ctx = selectionRef.current;
-		ctx.onWarmReaderChunk?.();
-		if (ctx.autoMarkReadMode === 'on_navigate' && ctx.selectedArticleId !== id) {
-			const idx = ctx.queueIndexById.get(id) ?? -1;
-			const nextArticle = idx >= 0 ? ctx.readingQueue[idx] : null;
-			if (nextArticle && !nextArticle.isRead) {
-				ctx.retainReadArticle(nextArticle, idx);
-				ctx.markReadMutate({ articleId: nextArticle.id, read: true });
-			}
-		}
-		ctx.onSelectArticle(id);
-	}, []);
+	const handleSelectArticle = useCallback(
+		(id: string) => {
+			onWarmReaderChunk?.();
+			onSelectArticle(id);
+		},
+		[onWarmReaderChunk, onSelectArticle],
+	);
 
 	const handleRefresh = useCallback(() => {
 		if (refreshActionBlocked) return;
@@ -380,7 +380,7 @@ export function FeedViewCore({
 		onSelect: handleSelectArticle,
 		onToggleRead: (id) => {
 			const article = findActiveArticle(id);
-			if (article) markReadMutate({ articleId: id, read: !article.isRead });
+			if (article) handleManualRead(id, !article.isRead);
 		},
 		onToggleSaved: (id) => {
 			const article = findActiveArticle(id);
@@ -501,6 +501,7 @@ export function FeedViewCore({
 							reading={reading}
 							offline={isOffline}
 							selected={selectedArticleId}
+							onMarkRead={handleManualRead}
 							onOpen={(entry) => {
 								setHistoryTarget(entry);
 								handleSelectArticle(entry.id);
@@ -571,6 +572,8 @@ export function FeedViewCore({
 							articleId: effectiveArticleId,
 							articles: readingQueue,
 							onSelectArticle: handleSelectArticle,
+							onManualRead: handleManualRead,
+							manualRead: manualRead?.id === effectiveArticleId ? manualRead.read : undefined,
 							focusTargetRef: readerFocusRef,
 						})}
 					</ReadingTarget.Provider>

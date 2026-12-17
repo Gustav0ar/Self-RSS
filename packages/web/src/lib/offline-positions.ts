@@ -1,4 +1,4 @@
-import type { ApiResponse, ReadingPosition } from '@self-feed/shared';
+import type { ApiResponse, ReadingHistoryEntry, ReadingPosition } from '@self-feed/shared';
 import { ApiClientError, apiFetch } from './api';
 import {
 	offlineOpensKey,
@@ -14,6 +14,15 @@ type Entry = { position: ReadingPosition; pending: boolean };
 type Journal = Record<string, Entry>;
 const path = (id: string) => `/articles/${encodeURIComponent(id)}/position`;
 const online = () => typeof navigator === 'undefined' || navigator.onLine !== false;
+
+// A history refresh can race the delivery of a queued scroll or completion.
+export async function withPendingPositions(userId: string, entries: ReadingHistoryEntry[]) {
+	const rows = await readOfflineValue<Journal>(offlinePositionsKey(userId));
+	return entries.map((entry) => {
+		const local = rows?.[entry.id];
+		return local?.pending ? { ...entry, position: local.position } : entry;
+	});
+}
 
 async function store(session: NonNullable<Session>, id: string, entry: Entry | null, ack?: number) {
 	return updateOfflineValue<Journal>(

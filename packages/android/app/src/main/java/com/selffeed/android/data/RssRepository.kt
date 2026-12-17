@@ -1216,11 +1216,15 @@ class RssRepository @Inject constructor(
     }
 
     override suspend fun readingHistory() = safeReadCall { session ->
-        if (!networkMonitor.online.value) return@safeReadCall account.commit(session) { historyCache }
-        val entries = articleRemote.readingHistory(session)
+        val remote = if (networkMonitor.online.value) articleRemote.readingHistory(session) else null
         account.commit(session) {
-            historyCache = entries
-            entries
+            // A refresh can finish before the background worker delivers a completion.
+            val positions = sessionStore.readingPositions()
+            historyCache = (remote ?: historyCache).map { entry ->
+                val local = positions[entry.id]
+                if (local?.pending == true) entry.copy(position = local.position) else entry
+            }
+            historyCache
         }
     }
 

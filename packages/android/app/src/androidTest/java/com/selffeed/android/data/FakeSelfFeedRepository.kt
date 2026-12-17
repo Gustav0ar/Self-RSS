@@ -214,6 +214,9 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
             contentHtml = contentHtml,
             contentText = contentText,
             media = media,
+            fetchedAt = "2026-06-21T00:00:00.000Z",
+            contentStatus = "full_ready",
+            isEnriched = true,
         )
     }
 
@@ -647,7 +650,7 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
             defaultSort = "newest",
             hideRead = false,
             keyboardShortcutsEnabled = true,
-            autoMarkReadMode = "off",
+            autoMarkReadMode = "on_open",
         )
     }
 }

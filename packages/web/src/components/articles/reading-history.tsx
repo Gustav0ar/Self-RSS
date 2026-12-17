@@ -1,11 +1,53 @@
-import type { ApiResponse, ReadingHistoryEntry, ReadingSettings } from '@self-feed/shared';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type {
+	ApiResponse,
+	ArticleDetail,
+	ReadingHistoryEntry,
+	ReadingPosition,
+	ReadingSettings,
+} from '@self-feed/shared';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Check } from 'lucide-react';
 import { createContext, useEffect, useRef, useState } from 'react';
-import { invalidateReaderQueries } from '@/hooks/queries/cache-query-helpers';
+import { articleQueryKey, invalidateReaderQueries } from '@/hooks/queries/cache-query-helpers';
 import { apiFetch } from '@/lib/api';
+import { savePosition, withPendingPositions } from '@/lib/offline-positions';
+import type { readingSession } from '@/lib/offline-store';
 import { filterStories } from '@/lib/reading';
 
 export const ReadingTarget = createContext<ReadingHistoryEntry | null>(null);
+
+const historyKey = (userId: string) => ['reading-history', userId] as const;
+
+// Navigation can reveal the previous article before a history request completes.
+export function updateHistoryPosition(
+	qc: QueryClient,
+	userId: string,
+	id: string,
+	position: ReadingPosition,
+) {
+	qc.setQueryData<ReadingHistoryEntry[]>(historyKey(userId), (entries) => {
+		if (!entries) return;
+		const article =
+			entries.find((entry) => entry.id === id) ??
+			qc.getQueryData<ArticleDetail>(articleQueryKey(id));
+		if (!article) return entries;
+		const { title, feedTitle, author, excerpt } = article;
+		const latest = { id, title, feedTitle, author, excerpt, position, openedAt: Date.now() };
+		return [latest, ...entries.filter((entry) => entry.id !== id)].slice(0, 50);
+	});
+}
+
+export function recordProgress(
+	qc: QueryClient,
+	session: ReturnType<typeof readingSession>,
+	id: string,
+	position: ReadingPosition,
+) {
+	if (!session || session.signal.aborted) return;
+	updateHistoryPosition(qc, session.userId, id, position);
+	void savePosition(session, id, position).catch(() => undefined);
+}
+
 export type BulkReceipt = { count: number; undoId?: string };
 export function UndoRead({ receipt, close }: { receipt: BulkReceipt; close: () => void }) {
 	const qc = useQueryClient();
@@ -47,8 +89,10 @@ export function UndoRead({ receipt, close }: { receipt: BulkReceipt; close: () =
 	);
 }
 
-function unfinished({ position }: ReadingHistoryEntry) {
-	return position && position.fraction >= 0.02 && position.fraction < 0.99;
+export const FINISHED_FRACTION = 0.99;
+
+export function isUnfinished(position: ReadingPosition | null) {
+	return !!position && position.fraction >= 0.02 && position.fraction < FINISHED_FRACTION;
 }
 export function ReadingHistory({
 	userId,
@@ -56,12 +100,14 @@ export function ReadingHistory({
 	offline,
 	selected,
 	onOpen,
+	onMarkRead,
 }: {
 	userId: string;
 	reading?: ReadingSettings;
 	offline: boolean;
 	selected: string | null;
 	onOpen: (entry: ReadingHistoryEntry) => void;
+	onMarkRead: (id: string, read: boolean) => void;
 }) {
 	const dialog = useRef<HTMLDialogElement>(null);
 	const [open, show] = useState(false);
@@ -77,14 +123,14 @@ export function ReadingHistory({
 		isError,
 		refetch,
 	} = useQuery({
-		queryKey: ['reading-history', userId],
+		queryKey: historyKey(userId),
 		enabled: !offline && (ready || open),
 		queryFn: async ({ signal }) => {
 			const { data } = await apiFetch<ApiResponse<ReadingHistoryEntry[]>>('/articles/history', {
 				signal,
 			});
 			if (!Array.isArray(data)) throw new Error('Invalid reading history');
-			return data;
+			return withPendingPositions(userId, data);
 		},
 		staleTime: 15000,
 		refetchOnWindowFocus: 'always',
@@ -103,9 +149,9 @@ export function ReadingHistory({
 		}
 	}, [selected, offline, ready, refetch]);
 	const next = filterStories(data, reading).find(
-		(item) => item.id !== selected && unfinished(item),
+		(item) => item.id !== selected && isUnfinished(item.position),
 	);
-	const entries = partial ? data.filter(unfinished) : data;
+	const entries = partial ? data.filter((entry) => isUnfinished(entry.position)) : data;
 	const pick = (entry: ReadingHistoryEntry) => {
 		show(false);
 		onOpen(entry);
@@ -132,6 +178,17 @@ export function ReadingHistory({
 						</span>
 					</button>
 				) : null}
+				{next && (
+					<button
+						type="button"
+						className="p-2 text-muted-foreground hover:text-foreground"
+						aria-label={`Mark ${next.title} read`}
+						title="Mark read"
+						onClick={() => onMarkRead(next.id, true)}
+					>
+						<Check className="h-4 w-4" />
+					</button>
+				)}
 				<button
 					type="button"
 					className="ml-auto py-2 text-primary"
