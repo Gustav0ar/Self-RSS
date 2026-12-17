@@ -8,7 +8,7 @@ import { defaultReadingSettings } from '@self-feed/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
-import { writeArticleListPrefHint } from '@/lib/preferences';
+import { normalizeAutoMarkReadPreference, writeArticleListPrefHint } from '@/lib/preferences';
 
 // --- Preferences ---
 
@@ -34,7 +34,11 @@ export function normalizeThemePreference(theme: string): WebTheme {
 }
 
 function normalizePreferences(prefs: Preferences): Preferences {
-	return { ...prefs, theme: normalizeThemePreference(prefs.theme) };
+	return {
+		...prefs,
+		theme: normalizeThemePreference(prefs.theme),
+		autoMarkReadMode: normalizeAutoMarkReadPreference(prefs.autoMarkReadMode),
+	};
 }
 
 export function usePreferences() {

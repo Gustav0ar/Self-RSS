@@ -119,6 +119,13 @@ describe('PreferencesPanel', () => {
 		cleanup();
 	});
 
+	it('shows the legacy navigation setting as When finished without saving a change', () => {
+		render(<PreferencesPanel initialOpen />);
+		expect(screen.getByRole('option', { name: 'When finished', selected: true })).toBeTruthy();
+		act(() => vi.advanceTimersByTime(500));
+		expect(mutateAsyncMock).not.toHaveBeenCalled();
+	});
+
 	it('keeps the editing snapshot when another device changes a list during a pending save', async () => {
 		const save = deferred<typeof defaultPreferences & { reading: typeof defaultReadingSettings }>();
 		const remote = { ...defaultReadingSettings, mutedAuthors: ['Lee'] };
