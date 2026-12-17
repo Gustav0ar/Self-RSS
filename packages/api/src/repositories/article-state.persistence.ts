@@ -1,6 +1,6 @@
 import type { Database as BunDatabase } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import type { OlderReadInput, ReadingPosition } from '@self-feed/shared';
+import type { OlderReadInput } from '@self-feed/shared';
 import { and, eq, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import {
@@ -566,35 +566,4 @@ function mutationResult(
 	conflict: boolean,
 ): ArticleStateMutationResult {
 	return { state, revision, applied: !conflict, changed, conflict, duplicate: false };
-}
-
-export function articleReadingPosition(
-	db: Database,
-	userId: string,
-	articleId: string,
-	position?: ReadingPosition,
-) {
-	if (position) {
-		const recordedAt = Math.min(Date.now(), position.recordedAt ?? Date.now());
-		position = { ...position, recordedAt };
-		db.insert(articleUserStates)
-			.values({ userId, articleId, position, openedAt: recordedAt })
-			.onConflictDoUpdate({
-				target: [articleUserStates.userId, articleUserStates.articleId],
-				set: {
-					position,
-					openedAt: sql`max(coalesce(${articleUserStates.openedAt},0),${recordedAt})`,
-					updatedAt: new Date(),
-				},
-				setWhere: sql`coalesce(json_extract(${articleUserStates.position}, '$.recordedAt'),0) <= ${recordedAt}`,
-			})
-			.run();
-	}
-	return (
-		db
-			.select({ position: articleUserStates.position })
-			.from(articleUserStates)
-			.where(and(eq(articleUserStates.userId, userId), eq(articleUserStates.articleId, articleId)))
-			.get()?.position ?? null
-	);
 }

@@ -7,13 +7,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.selffeed.android.data.AppResult
 import com.selffeed.android.data.repository.SavedCoverage
 import com.selffeed.android.network.HistoryEntry
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.network.OlderReadResult
 import com.selffeed.android.network.ReadingSettings
@@ -32,32 +30,28 @@ class ReadingControlsUiTest {
     private val coverage = MutableStateFlow(SavedCoverage(setOf("a", "b"), 3))
 
     @Test
-    fun historyOpensAnUnfinishedArticleAndUndoUsesItsReceipt() {
-        val entry = HistoryEntry("article", "Night train", "Signal Box", 100L, ReadingPosition(0.42, "web"))
+    fun historyOpensAnArticleAndUndoUsesItsReceipt() {
+        val entry = HistoryEntry("article", "Night train", "Signal Box", 100L)
         var selected: String? = null
         var undone: String? = null
         val controls = ReadingControls(
-            settings = settings.value, update = {}, loadPosition = { null }, savePosition = { _, _ -> },
+            settings = settings.value, update = {}, recordOpen = {},
             older = { AppResult.Error("unused") }, coverage = coverage, retry = {},
             history = { AppResult.Success(listOf(entry)) },
         )
         composeRule.setContent {
             SelfFeedTheme {
                 Column {
-                    HistoryPanel(controls, controls.settings, true, null, markRead = {}) { selected = it }
+                    HistoryPanel(controls, true) { selected = it }
                     UndoLine(BulkReceipt("batch", 2)) { undone = it }
                 }
             }
         }
-        composeRule.mainClock.advanceTimeBy(650)
-        composeRule.onNodeWithText("Continue reading · 42% · Web").assertIsDisplayed()
         composeRule.onNodeWithText("History").performClick()
-        composeRule.onNodeWithText("Unfinished").performClick()
-        composeRule.onAllNodesWithText("Night train")[1].performClick()
+        composeRule.onNodeWithText("Night train").performClick()
         composeRule.onNodeWithText("Undo").performClick()
         composeRule.runOnIdle {
             assertEquals(entry.id, selected)
-            assertEquals(entry, controls.resumeTarget)
             assertEquals("batch", undone)
         }
     }
@@ -67,8 +61,7 @@ class ReadingControlsUiTest {
             val controls = ReadingControls(
                 settings = settings.value,
                 update = { settings.value = it },
-                loadPosition = { null },
-                savePosition = { _, _ -> },
+                recordOpen = {},
                 older = {
                     requests.add(it)
                     AppResult.Success(OlderReadResult(3, 1234L, "review"))

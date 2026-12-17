@@ -30,7 +30,7 @@ class ArticleStateSyncWorker @AssistedInject constructor(
 ) : CoroutineWorker(appContext, workerParams) {
     override suspend fun doWork(): Result = try {
         repository.withAuthenticatedAccount {
-            val complete = if (inputData.getBoolean(POSITIONS, false)) {
+            val complete = if (inputData.getBoolean(OPENS, false)) {
                 repository.flushReadingActivity()
             } else if (inputData.getBoolean(DOWNLOAD_SAVED, false)) {
                 repository.downloadMissingSavedArticles(retryFailed = inputData.getBoolean(RETRY_FAILED, false))
@@ -43,19 +43,19 @@ class ArticleStateSyncWorker @AssistedInject constructor(
 
     companion object {
         private const val RETRY_FAILED = "manual-retry"
-        private const val POSITIONS = "reading-activity"
+        private const val OPENS = "reading-activity"
         private const val WORK_NAME = "article-state-outbox"
         internal const val DOWNLOAD_SAVED = "download-saved-text"
         private val scheduling = Mutex()
 
         /** Coalesce pending attempts and retain one successor when delivery is already running. */
-        suspend fun kickOnce(context: Context, downloadSaved: Boolean = false, retryFailed: Boolean = false, positions: Boolean = false) = scheduling.withLock {
+        suspend fun kickOnce(context: Context, downloadSaved: Boolean = false, retryFailed: Boolean = false, opens: Boolean = false) = scheduling.withLock {
             if (downloadSaved && retryFailed) {
                 enqueue(context, ExistingWorkPolicy.REPLACE, downloadSaved = true, retryFailed = true).await()
                 return@withLock
             }
             val workManager = WorkManager.getInstance(context)
-            val query = WorkQuery.Builder.fromUniqueWorkNames(listOf(workName(downloadSaved, positions)))
+            val query = WorkQuery.Builder.fromUniqueWorkNames(listOf(workName(downloadSaved, opens)))
                 .addStates(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED))
                 .build()
             val unfinished = workManager.getWorkInfosFlow(query).first()
@@ -65,21 +65,21 @@ class ArticleStateSyncWorker @AssistedInject constructor(
                 return@withLock
             }
             val policy = if (unfinished.isEmpty()) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE
-            enqueue(context, policy, downloadSaved, positions = positions).await()
+            enqueue(context, policy, downloadSaved, opens = opens).await()
         }
 
         /** Restore durable work on process start without resetting retry backoff. */
-        fun ensureScheduled(context: Context, downloadSaved: Boolean = false, positions: Boolean = false) = enqueue(context, ExistingWorkPolicy.KEEP, downloadSaved, positions = positions)
+        fun ensureScheduled(context: Context, downloadSaved: Boolean = false, opens: Boolean = false) = enqueue(context, ExistingWorkPolicy.KEEP, downloadSaved, opens = opens)
 
-        private fun workName(downloadSaved: Boolean, positions: Boolean) = when {
-            positions -> POSITIONS
+        private fun workName(downloadSaved: Boolean, opens: Boolean) = when {
+            opens -> OPENS
             downloadSaved -> DOWNLOAD_SAVED
             else -> WORK_NAME
         }
 
-        private fun enqueue(context: Context, policy: ExistingWorkPolicy, downloadSaved: Boolean, retryFailed: Boolean = false, positions: Boolean = false): androidx.work.Operation {
+        private fun enqueue(context: Context, policy: ExistingWorkPolicy, downloadSaved: Boolean, retryFailed: Boolean = false, opens: Boolean = false): androidx.work.Operation {
             val request = OneTimeWorkRequestBuilder<ArticleStateSyncWorker>()
-                .setInputData(workDataOf(DOWNLOAD_SAVED to downloadSaved, RETRY_FAILED to retryFailed, POSITIONS to positions))
+                .setInputData(workDataOf(DOWNLOAD_SAVED to downloadSaved, RETRY_FAILED to retryFailed, OPENS to opens))
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -88,7 +88,7 @@ class ArticleStateSyncWorker @AssistedInject constructor(
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .build()
             return WorkManager.getInstance(context).enqueueUniqueWork(
-                workName(downloadSaved, positions),
+                workName(downloadSaved, opens),
                 policy,
                 request,
             )

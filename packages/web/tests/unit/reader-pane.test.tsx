@@ -43,7 +43,6 @@ const articleWithEmbeddedHtml = {
 	],
 };
 
-const queryClient = {};
 const markReadMutate = vi.fn();
 const enrichMutate = vi.fn();
 const updatePrefsMutate = vi.fn();
@@ -61,7 +60,6 @@ vi.mock('../../src/routes/history-router', () => ({
 }));
 
 vi.mock('../../src/hooks/queries', () => ({
-	useQueryClient: () => queryClient,
 	useArticle: () => ({
 		data: currentArticle,
 		isLoading: articleIsLoading,
@@ -195,35 +193,10 @@ describe('ReaderPane', () => {
 		expect(mediaPanel?.querySelectorAll('iframe')).toHaveLength(0);
 	});
 
-	it('does not start the timer on a feed preview or count time in a hidden tab', () => {
-		vi.useFakeTimers();
-		vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(600);
-		vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(600);
-		const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
-		currentArticle = {
-			...articleWithEmbeddedHtml,
-			contentHtml: '<p>Preview</p>',
-			media: [],
-			contentStatus: 'feed_ready',
-		};
-		const { rerender } = render(<ReaderPane articleId="article-1" />);
-		act(() => vi.advanceTimersByTime(6_000));
+	it('does not mark articles read on open when auto-mark is on navigate', () => {
+		render(<ReaderPane articleId="article-1" />);
+
 		expect(markReadMutate).not.toHaveBeenCalled();
-		currentArticle = {
-			...currentArticle,
-			contentStatus: 'full_ready',
-			contentHtml: '<p>Full text</p>',
-		};
-		rerender(<ReaderPane articleId="article-1" articles={[]} />);
-		act(() => vi.advanceTimersByTime(4_000));
-		hidden.mockReturnValue(true);
-		fireEvent(document, new Event('visibilitychange'));
-		act(() => vi.advanceTimersByTime(6_000));
-		expect(markReadMutate).not.toHaveBeenCalled();
-		hidden.mockReturnValue(false);
-		fireEvent(document, new Event('visibilitychange'));
-		act(() => vi.advanceTimersByTime(5_000));
-		expect(markReadMutate).toHaveBeenCalledOnce();
 	});
 
 	it('saves the selected article from the reader toolbar', () => {
@@ -234,32 +207,27 @@ describe('ReaderPane', () => {
 		expect(setSavedMutate).toHaveBeenCalledWith({ articleId: 'article-1', saved: true });
 	});
 
-	it.each(['on_open', 'on_navigate', 'disabled'])(
-		'waits for five continuous seconds of fitting content in %s mode',
-		(mode) => {
-			vi.useFakeTimers();
-			autoMarkReadMode = mode;
-			vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(600);
-			vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(600);
-			currentArticle = { ...articleWithEmbeddedHtml, contentHtml: '<p>Body</p>', media: [] };
-			const { rerender } = render(<ReaderPane articleId="article-1" />);
-			act(() => vi.advanceTimersByTime(4_999));
-			rerender(<ReaderPane articleId={null} />);
-			rerender(<ReaderPane articleId="article-1" />);
-			act(() => vi.advanceTimersByTime(4_999));
-			expect(markReadMutate).not.toHaveBeenCalled();
-			act(() => vi.advanceTimersByTime(1));
-			if (mode === 'disabled') {
-				expect(markReadMutate).not.toHaveBeenCalled();
-			} else {
-				expect(markReadMutate).toHaveBeenCalledExactlyOnceWith({
-					articleId: 'article-1',
-					read: true,
-					source: 'auto_open',
-				});
-			}
-		},
-	);
+	it('auto-marks once per opening even if the change rolls back', () => {
+		autoMarkReadMode = 'on_open';
+		markReadMutate.mockImplementationOnce((_, options?: { onError?: () => void }) =>
+			options?.onError?.(),
+		);
+
+		const { rerender } = render(<ReaderPane articleId="article-1" />);
+		expect(markReadMutate.mock.calls[0]?.[0]).toEqual({
+			articleId: 'article-1',
+			read: true,
+			source: 'auto_open',
+		});
+
+		currentArticle = { ...articleWithEmbeddedHtml, isRead: false };
+		rerender(<ReaderPane articleId="article-1" articles={[]} />);
+		expect(markReadMutate).toHaveBeenCalledTimes(1);
+
+		rerender(<ReaderPane articleId={null} />);
+		rerender(<ReaderPane articleId="article-1" />);
+		expect(markReadMutate).toHaveBeenCalledTimes(2);
+	});
 
 	it.each(['feed_ready', 'enrichment_pending'])(
 		'requests canonical enrichment for selected %s content',

@@ -1,7 +1,7 @@
 import { defaultReadingSettings } from '@self-feed/shared';
 import { ArrowLeft, ArrowRight, RefreshCw } from 'lucide-react';
 import type { MouseEvent, RefObject } from 'react';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	useArticle,
 	useMarkRead,
@@ -10,6 +10,7 @@ import {
 	useUpdatePreferences,
 } from '@/hooks/queries';
 import { registerArticleHtmlPrewarmer } from '@/hooks/queries/article-hooks';
+import { recordArticleOpen } from '@/lib/offline-opens';
 import { normalizeAutoMarkReadPreference } from '@/lib/preferences';
 import { trackArticleCompletion } from '@/lib/product-analytics';
 import { sanitizeArticleHtml } from '@/lib/sanitize-article';
@@ -36,7 +37,6 @@ import {
 } from './reader-effects';
 import { ReaderEmptyState } from './reader-empty-state';
 import { getReaderPanelMedia, ReaderMediaPanel } from './reader-media-panel';
-import { ResumeReading } from './reading-position';
 
 // Register client-side HTML sanitizer for idle warming once the reader chunk loads.
 registerArticleHtmlPrewarmer(sanitizeArticleHtml);
@@ -45,8 +45,6 @@ export interface ReaderPaneProps {
 	articleId: string | null;
 	articles?: ReaderArticleSummary[];
 	onSelectArticle?: (id: string) => void;
-	onManualRead?: (id: string, read: boolean) => void;
-	manualRead?: boolean;
 	focusTargetRef?: RefObject<HTMLDivElement | null>;
 }
 
@@ -68,8 +66,6 @@ export const ReaderPane = memo(function ReaderPane({
 	articleId,
 	articles = [],
 	onSelectArticle,
-	onManualRead,
-	manualRead,
 	focusTargetRef,
 }: ReaderPaneProps) {
 	const { data: article, isLoading, isError, isFetching, refetch } = useArticle(articleId);
@@ -85,6 +81,7 @@ export const ReaderPane = memo(function ReaderPane({
 	const setArticleSavedMutate = setArticleSaved.mutate;
 	const isWideViewport = useIsWideReaderViewport();
 	const router = useRouter();
+	const lastAutoMarkedId = useRef<string | null>(null);
 	const [lightboxImage, setLightboxImage] = useState<{
 		articleId: string | null;
 		src: string;
@@ -98,6 +95,15 @@ export const ReaderPane = memo(function ReaderPane({
 		trackArticleCompletion,
 	);
 	useTwitterEmbedResize(scrollerRef);
+	useEffect(() => {
+		if (!readerArticleId) return;
+		// Skip transient selections during keyboard navigation.
+		const timer = setTimeout(
+			() => void recordArticleOpen(readerArticleId).catch(() => undefined),
+			350,
+		);
+		return () => clearTimeout(timer);
+	}, [readerArticleId]);
 	useSelectedArticleEnrichment(articleId, article);
 
 	const isRead = article?.isRead;
@@ -176,9 +182,8 @@ export const ReaderPane = memo(function ReaderPane({
 	const isArticleSaved = article?.isSaved;
 	const toggleRead = useCallback(() => {
 		if (!articleId) return;
-		if (onManualRead) onManualRead(articleId, !isRead);
-		else markReadMutate({ articleId, read: !isRead });
-	}, [articleId, isRead, onManualRead, markReadMutate]);
+		markReadMutate({ articleId, read: !isRead });
+	}, [articleId, isRead, markReadMutate]);
 	const toggleSaved = useCallback(() => {
 		if (!articleId) return;
 		setArticleSavedMutate({ articleId, saved: !isArticleSaved });
@@ -215,6 +220,16 @@ export const ReaderPane = memo(function ReaderPane({
 			// The start mark may have been evicted; telemetry must never affect reading.
 		}
 	}, [loadedArticleId, articleId]);
+
+	useEffect(() => {
+		if (lastAutoMarkedId.current !== articleId) lastAutoMarkedId.current = null;
+		if (!readerArticleId || lastAutoMarkedId.current === readerArticleId) return;
+		if (!isRead && autoMarkReadMode !== 'on_open') return;
+
+		// A rollback or a manual "Mark unread" is not a new opening.
+		lastAutoMarkedId.current = readerArticleId;
+		if (!isRead) markReadMutate({ articleId: readerArticleId, read: true, source: 'auto_open' });
+	}, [articleId, readerArticleId, isRead, autoMarkReadMode, markReadMutate]);
 
 	if (!articleId) {
 		return <ReaderEmptyState />;
@@ -286,7 +301,7 @@ export const ReaderPane = memo(function ReaderPane({
 				aria-hidden="true"
 			/>
 			{mobileBar}
-			<article className="grid gap-5 px-4 py-4 sm:px-5 lg:px-6 2xl:grid-cols-[minmax(0,1fr)_20rem]">
+			<article className="grid min-h-full gap-5 px-4 py-4 sm:px-5 lg:px-6 2xl:grid-cols-[minmax(0,1fr)_20rem]">
 				<div className="min-w-0">
 					<header className="motion-enter max-w-[82ch]">
 						<div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -332,25 +347,6 @@ export const ReaderPane = memo(function ReaderPane({
 							typography={typography}
 						/>
 						<OfflineTextStatus articleId={article.id} />
-						<ResumeReading
-							key={article.id}
-							id={article.id}
-							scroller={
-								mode === 'full' && (hasContent || article.contentText?.trim()) ? scrollerRef : null
-							}
-							isRead={article.isRead}
-							manualRead={manualRead}
-							onFinish={() => {
-								if (autoMarkReadMode !== 'disabled' && manualRead === undefined && !article.isRead)
-									markReadMutate({ articleId: article.id, read: true, source: 'auto_open' });
-							}}
-							contentReady={
-								!!prefs &&
-								!isFetching &&
-								(article.contentStatus === 'full_ready' ||
-									(article.contentStatus === 'feed_ready' && !article.canonicalUrl))
-							}
-						/>
 						{updatePreferences.isError && <p role="alert">Could not save the reading mode.</p>}
 					</header>
 

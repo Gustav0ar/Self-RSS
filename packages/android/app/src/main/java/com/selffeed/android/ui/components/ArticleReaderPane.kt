@@ -94,7 +94,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInParent
 import com.selffeed.android.ui.LocalReadingControls
 import com.selffeed.android.ui.ReaderModePicker
 import androidx.compose.ui.platform.LocalContext
@@ -458,7 +457,6 @@ private fun ArticleDetailView(
         else -> "full"
     }
     val richHtml = retainedContent.html?.takeIf { mode == "full" && preferHtml && allowRenderer }
-    val anchors = remember(article.id, richHtml) { ParagraphAnchors() }
     val bodyKind = when {
         mode != "full" -> ReaderBodyKind.Summary
         richHtml != null -> ReaderBodyKind.Rich
@@ -509,6 +507,13 @@ private fun ArticleDetailView(
 
     LaunchedEffect(article.id, isActive) {
         if (isActive) onDisplayed()
+    }
+
+    LaunchedEffect(article.id, isActive, controls) {
+        if (controls != null && isActive) {
+            delay(350)
+            controls.recordOpen(article.id)
+        }
     }
 
     LaunchedEffect(article.id, isActive, scrollState, bodyLaidOut, mode) {
@@ -604,24 +609,6 @@ private fun ArticleDetailView(
         ) {
             OfflineTextStatus(article.id, observeOfflineText)
             ReaderModePicker(article.feedId)
-            if (controls != null && isActive && mode == "full" && bodyLaidOut) {
-                ResumePosition(
-                    article.id, scrollState, anchors, controls,
-                    isRead = article.isRead,
-                    // Optimistic queue rows can have the final status but only contain an excerpt.
-                    contentReady = loadError == null && article.fetchedAt != null &&
-                        (richHtml != null || !retainedContent.text.isNullOrBlank()) &&
-                        (article.contentStatus == "full_ready" ||
-                            (article.contentStatus == "feed_ready" && article.canonicalUrl.isNullOrBlank())),
-                )
-            } else if (controls != null && isActive && mode != "full") {
-                LaunchedEffect(article.id) {
-                    delay(350)
-                    controls.loadPosition(article.id)
-                    if (controls.resumeTarget?.id == article.id) controls.resumeTarget = null
-                }
-            }
-
             if (mode == "full" && retainedContent.html != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
@@ -638,9 +625,7 @@ private fun ArticleDetailView(
             }
         }
 
-        val topPadding = with(androidx.compose.ui.platform.LocalDensity.current) { 8.dp.roundToPx() }
         Box(modifier = Modifier.fillMaxWidth().onGloballyPositioned {
-            anchors.bodyTop = it.positionInParent().y.toInt() + topPadding
             // Preparation/Chromium callbacks do not prove the scroll container
             // has remeasured. Release restoration only after the body is placed.
             if (bodyPrepared && placedBody == 0) placedBody = 1
@@ -654,7 +639,6 @@ private fun ArticleDetailView(
                 }
             } else if (richHtml != null) {
                 ReaderHtmlContent(
-                    onParagraphs = if (controls != null) { offsets -> anchors.tops = offsets } else null,
                     documentId = article.id,
                     articleTitle = article.title,
                     html = richHtml,
@@ -878,7 +862,6 @@ internal fun ReaderHtmlContent(
     documentBaseUrl: String,
     isActive: Boolean = true,
     fixedHeightDp: Int? = null,
-    onParagraphs: ((IntArray) -> Unit)? = null,
     onFullscreen: (ReaderFullscreenMedia?) -> Unit = { it?.close() },
     onImageTap: (String) -> Unit = {},
     onReady: () -> Unit = {},
@@ -929,20 +912,6 @@ internal fun ReaderHtmlContent(
     key(documentId, failures) {
         var hasMeasuredHeight by remember(document) { mutableStateOf(false) }
         var visualReady by remember(document) { mutableStateOf(false) }
-        val density = androidx.compose.ui.platform.LocalDensity.current.density
-        val sendOffsets by rememberUpdatedState(onParagraphs)
-        LaunchedEffect(view, isActive, visualReady, webViewHeightDp, density, onParagraphs != null) {
-            if (isActive && visualReady && hasMeasuredHeight && sendOffsets != null) {
-                val renderer = view ?: return@LaunchedEffect
-                renderer.evaluateJavascript(
-                    "Array.from(document.querySelectorAll('p'), p => Math.round(p.getBoundingClientRect().top + window.scrollY))",
-                ) { raw ->
-                    if (renderer !== view) return@evaluateJavascript
-                    val array = runCatching { org.json.JSONArray(raw) }.getOrNull() ?: return@evaluateJavascript
-                    sendOffsets?.invoke(IntArray(array.length()) { (array.optInt(it) * density).toInt() })
-                }
-            }
-        }
         LaunchedEffect(document) {
             snapshotFlow { hasMeasuredHeight && visualReady }.first { it }
             ready()

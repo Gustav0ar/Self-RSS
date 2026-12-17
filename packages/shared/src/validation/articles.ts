@@ -62,14 +62,6 @@ export const openArticleSchema = z.object({
 	articleId: z.string().uuid(),
 	openedAt: z.number().int().positive().safe(),
 });
-export const readingPositionSchema = z.object({
-	fraction: z.number().min(0).max(1),
-	recordedAt: z.number().int().positive().safe().optional(),
-	paragraph: z.number().int().min(0).max(100000).optional(),
-	device: z.enum(['web', 'android']),
-});
-export type ReadingPosition = z.infer<typeof readingPositionSchema>;
-
 export interface ReadingHistoryEntry {
 	id: string;
 	title: string;
@@ -77,7 +69,6 @@ export interface ReadingHistoryEntry {
 	author: string | null;
 	excerpt: string | null;
 	openedAt: number;
-	position: ReadingPosition | null;
 }
 
 export const articleQuerySchema = z.object({

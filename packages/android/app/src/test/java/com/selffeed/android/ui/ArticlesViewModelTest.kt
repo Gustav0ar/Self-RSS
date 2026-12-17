@@ -278,7 +278,6 @@ class ArticlesViewModelTest {
         val viewModel = createViewModel()
         viewModel.updateArticleQueueSnapshot(listOf(sampleArticle("a1"), sampleArticle("a2")))
         viewModel.openArticle("a1")
-        viewModel.onReadingFinished("a1")
         navigate(viewModel)
 
         response.complete(AppResult.Error("Read failed"))
@@ -372,35 +371,32 @@ class ArticlesViewModelTest {
     }
 
     @Test
-    fun `opening leaves an article unread until that article is finished`() = runTest {
+    fun `openArticle marks unread article when auto-mark is set to navigate`() = runTest {
         val viewModel = createViewModel()
         primeArticleQueue(viewModel)
         viewModel.openArticle("a1")
-        runCurrent()
-        viewModel.onReadingFinished("a2")
-        assertEquals(false, viewModel.state.value.selectedArticle?.isRead)
-        coVerify(exactly = 0) { repository.markRead(any(), any(), any()) }
-
-        viewModel.onReadingFinished("a1")
-        runCurrent()
-        assertEquals(true, viewModel.state.value.articleStates["a1"]?.isRead)
-        assertEquals(true, viewModel.state.value.selectedArticle?.isRead)
-        coVerify(exactly = 1) { repository.markRead("a1", true, "auto_open") }
+        val s = viewModel.state.value
+        assertNotNull(s.selectedArticle)
+        assertEquals(true, s.articleStates["a1"]?.isRead)
+        coVerify { repository.article("a1", false) }
+        coVerify { repository.markRead("a1", true, "auto_navigate") }
     }
 
     @Test
-    fun `manual mode keeps a finished article unread until explicitly marked`() = runTest {
+    fun `onArticleDisplayed marks selected unread article only in on-open mode`() = runTest {
         val viewModel = createViewModel()
-        viewModel.setAutoMarkReadMode("disabled")
+        viewModel.setAutoMarkReadMode(AutoMarkReadPreference.ON_OPEN.apiValue)
         primeArticleQueue(viewModel)
         viewModel.openArticle("a1")
-        viewModel.onReadingFinished("a1")
         runCurrent()
-        assertEquals(false, viewModel.state.value.selectedArticle?.isRead)
-        coVerify(exactly = 0) { repository.markRead(any(), any(), any()) }
-        viewModel.markRead("a1", true)
+
+        viewModel.onArticleDisplayed("a1")
         runCurrent()
-        coVerify { repository.markRead("a1", true, "manual") }
+
+        val s = viewModel.state.value
+        assertEquals(true, s.articleStates["a1"]?.isRead)
+        assertEquals(true, s.selectedArticle?.isRead)
+        coVerify { repository.markRead("a1", true, "auto_open") }
     }
 
     @Test
@@ -420,7 +416,7 @@ class ArticlesViewModelTest {
 
         assertEquals("a2", viewModel.state.value.selectedArticle?.id)
         assertEquals("Second Article", viewModel.state.value.selectedArticle?.title)
-        coVerify(exactly = 0) { repository.markRead("a2", true, "auto_open") }
+        coVerify { repository.markRead("a2", true, "auto_navigate") }
 
         detailResult.complete(
             AppResult.Success(
@@ -434,7 +430,7 @@ class ArticlesViewModelTest {
 
         assertEquals("a2", viewModel.state.value.selectedArticle?.id)
         assertEquals("Fetched Second Article", viewModel.state.value.selectedArticle?.title)
-        coVerify(exactly = 0) { repository.markRead("a2", true, "auto_open") }
+        coVerify { repository.markRead("a2", true, "auto_navigate") }
     }
 
     @Test
@@ -710,7 +706,6 @@ class ArticlesViewModelTest {
         primeArticleQueue(viewModel)
 
         viewModel.openArticle("a1")
-        viewModel.onReadingFinished("a1")
         viewModel.closeArticle()
         runCurrent()
 
@@ -777,12 +772,10 @@ class ArticlesViewModelTest {
             ),
         )
 
+        // Open and navigate across multiple articles in reader under unread-only filter.
         viewModel.openArticle("a1")
         runCurrent()
-        viewModel.onReadingFinished("a1")
         viewModel.openAdjacentArticle(1)
-        runCurrent()
-        viewModel.onReadingFinished("a2")
         runCurrent()
         viewModel.closeArticle()
         runCurrent()
@@ -803,17 +796,18 @@ class ArticlesViewModelTest {
     @Test
     fun `manual unread is preserved when opening the article again`() = runTest {
         val viewModel = createViewModel()
+        viewModel.setAutoMarkReadMode(AutoMarkReadPreference.DISABLED.apiValue)
         primeArticleQueue(viewModel)
 
         viewModel.markRead("a1", false)
         runCurrent()
         viewModel.openArticle("a1")
-        viewModel.onReadingFinished("a1")
+        viewModel.onArticleDisplayed("a1")
         runCurrent()
 
         assertEquals(false, viewModel.state.value.selectedArticle?.isRead)
         assertEquals(false, viewModel.state.value.articleStates["a1"]?.isRead)
-        coVerify(exactly = 0) { repository.markRead("a1", true, "auto_open") }
+        coVerify(exactly = 0) { repository.markRead("a1", true, any()) }
     }
 
     @Test
@@ -904,7 +898,7 @@ class ArticlesViewModelTest {
         // Bootstrap preferences with hideRead=false must not override the shortcut destination.
         viewModel.applyPreferences(defaultSort = "latest", hideRead = false, autoMarkReadMode = "on_open")
         assertEquals(true, viewModel.state.value.hideRead)
-        assertEquals(AutoMarkReadPreference.WHEN_FINISHED, viewModel.state.value.autoMarkReadMode)
+        assertEquals(AutoMarkReadPreference.ON_OPEN, viewModel.state.value.autoMarkReadMode)
 
         // Subsequent explicit preference updates from Settings still apply normally.
         viewModel.applyPreferences(defaultSort = "oldest", hideRead = false, autoMarkReadMode = "disabled")
@@ -1628,7 +1622,7 @@ class ArticlesViewModelTest {
         viewModel.warmVisibleArticles(listOf(sampleArticle("a1")))
         viewModel.openArticle("a1")
         runCurrent()
-        coVerify(exactly = 0) { repository.markRead("a1", true, "auto_open") }
+        coVerify(exactly = 0) { repository.markRead("a1", true, any()) }
         assertEquals(false, viewModel.state.value.selectedArticle?.isRead)
     }
 

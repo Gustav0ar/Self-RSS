@@ -170,16 +170,10 @@ interface RssApi {
     suspend fun readingHistory(@Tag session: ApiSession? = null): ApiEnvelope<List<HistoryEntry>>
 
     @POST("articles/open")
-    suspend fun openArticle(@Body request: OpenArticleRequest, @Tag session: ApiSession? = null, @retrofit2.http.Header("X-Self-Feed-Client-Time") sentAt: Long = System.currentTimeMillis()): ApiEnvelope<PositionResult>
+    suspend fun openArticle(@Body request: OpenArticleRequest, @Tag session: ApiSession? = null, @retrofit2.http.Header("X-Self-Feed-Client-Time") sentAt: Long = System.currentTimeMillis()): Unit
 
     @PATCH("articles/undo-read")
     suspend fun undoRead(@Body request: UndoReadRequest, @Tag session: ApiSession? = null): ApiEnvelope<UndoReadResult>
-
-    @GET("articles/{id}/position")
-    suspend fun readingPosition(@Path("id") id: String, @Tag session: ApiSession? = null): ApiEnvelope<PositionResult>
-
-    @PATCH("articles/{id}/position")
-    suspend fun saveReadingPosition(@Path("id") id: String, @Body position: ReadingPosition, @Tag session: ApiSession? = null, @retrofit2.http.Header("X-Self-Feed-Client-Time") sentAt: Long = System.currentTimeMillis()): ApiEnvelope<PositionResult>
 
     @PATCH("articles/read-older")
     suspend fun olderRead(@Body request: OlderReadRequest, @Tag session: ApiSession? = null): ApiEnvelope<OlderReadResult>

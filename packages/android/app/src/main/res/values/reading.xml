@@ -39,17 +39,13 @@
         <item quantity="one">Collapse %1$d source ▴</item>
         <item quantity="other">Collapse %1$d sources ▴</item>
     </plurals>
-    <string name="reading_resume">Resume at %1$d%% from %2$s</string>
     <string name="reading_by_feed">Reading mode by feed</string>
     <string name="reading_show_saved">Show all saved</string>
     <string name="reading_offline_only">Offline only</string>
-    <string name="reading_from_start">From start</string>
     <string name="reading_history">History</string>
-    <string name="history_all">Show all</string>
-    <string name="history_unfinished">Unfinished</string>
+    <string name="history_loading">Loading history…</string>
     <string name="history_empty">No recent articles</string>
     <string name="reading_undo">Undo</string>
-    <string name="continue_reading_progress">Continue reading · %1$d%% · %2$s</string>
     <string name="mute_duration">Duration</string>
     <string name="mute_permanent">Until I unmute</string>
     <string name="mute_day">24 hours</string>

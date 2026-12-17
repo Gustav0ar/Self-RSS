@@ -601,7 +601,7 @@ export class ArticleRepository {
 		});
 	}
 
-	// Preserve unfinished progress and use the last open as a fresh retention window.
+	// Keep the retention window from the last open and protect legacy bookmarks from cleanup.
 	private expiredArticles(days: number) {
 		const cutoff = sql`unixepoch('now', '-' || ${days} || ' days')`;
 		return and(

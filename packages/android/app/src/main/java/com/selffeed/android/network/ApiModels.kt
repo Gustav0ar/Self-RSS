@@ -468,19 +468,12 @@ data class ReadingSettings(
 )
 
 @Serializable
-data class ReadingPosition(val fraction: Double, val device: String, val paragraph: Int? = null, val recordedAt: Long? = null)
-
-@Serializable
 data class HistoryEntry(
     val id: String, val title: String, val feedTitle: String, val openedAt: Long,
-    val position: ReadingPosition? = null, val author: String? = null, val excerpt: String? = null,
 )
 
 @Serializable
 data class UndoReadResult(val count: Int, val feedIds: List<String> = emptyList())
-
-@Serializable
-data class PositionResult(val position: ReadingPosition? = null)
 
 @Serializable
 data class OlderReadResult(val count: Int, val before: Long, val reviewId: String, val undoId: String? = null)

@@ -119,9 +119,9 @@ describe('PreferencesPanel', () => {
 		cleanup();
 	});
 
-	it('shows the legacy navigation setting as When finished without saving a change', () => {
+	it('shows the stored navigation setting without saving a change', () => {
 		render(<PreferencesPanel initialOpen />);
-		expect(screen.getByRole('option', { name: 'When finished', selected: true })).toBeTruthy();
+		expect(screen.getByRole('option', { name: 'On Navigate', selected: true })).toBeTruthy();
 		act(() => vi.advanceTimersByTime(500));
 		expect(mutateAsyncMock).not.toHaveBeenCalled();
 	});

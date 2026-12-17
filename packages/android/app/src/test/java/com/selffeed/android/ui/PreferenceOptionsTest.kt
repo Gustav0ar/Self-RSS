@@ -38,10 +38,9 @@ class PreferenceOptionsTest {
     }
 
     @Test
-    fun autoMarkReadPreference_mapsBothAutomaticModesToCompletion() {
-        assertEquals(AutoMarkReadPreference.WHEN_FINISHED, AutoMarkReadPreference.fromApiValue("on_open"))
-        assertEquals(AutoMarkReadPreference.WHEN_FINISHED, AutoMarkReadPreference.fromApiValue("on_navigate"))
+    fun autoMarkReadPreference_defaultsToNavigation() {
+        assertEquals(AutoMarkReadPreference.ON_OPEN, AutoMarkReadPreference.fromApiValue("on_open"))
         assertEquals(AutoMarkReadPreference.DISABLED, AutoMarkReadPreference.fromApiValue("disabled"))
-        assertEquals(AutoMarkReadPreference.WHEN_FINISHED, AutoMarkReadPreference.fromApiValue("unknown"))
+        assertEquals(AutoMarkReadPreference.ON_NAVIGATE, AutoMarkReadPreference.fromApiValue("unknown"))
     }
 }

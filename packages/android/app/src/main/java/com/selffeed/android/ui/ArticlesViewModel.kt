@@ -10,7 +10,6 @@ import com.selffeed.android.data.ArticlePageQuery
 import com.selffeed.android.data.repository.ArticleRepository
 import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.network.OlderReadResult
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.ArticleDetail
 import com.selffeed.android.network.ArticleListItem
 import com.selffeed.android.network.EnrichArticleResponse
@@ -72,7 +71,7 @@ data class ArticlesUiState(
     val loading: Boolean = false,
     val sort: String? = null,
     val hideRead: Boolean = false,
-    val autoMarkReadMode: AutoMarkReadPreference = AutoMarkReadPreference.WHEN_FINISHED,
+    val autoMarkReadMode: AutoMarkReadPreference = AutoMarkReadPreference.ON_NAVIGATE,
     val statusMessage: PresentationText? = null,
     val errorMessage: PresentationText? = null,
     val articleLoadError: PresentationText? = null,
@@ -400,10 +399,8 @@ class ArticlesViewModel @Inject constructor(
     fun savedCoverage() = repository.savedCoverage()
     fun retrySavedDownloads() = repository.retrySavedDownloads()
 
-    suspend fun readingPosition(id: String) = (repository.position(id) as? AppResult.Success)?.data?.position
-
-    fun savePosition(id: String, position: ReadingPosition) {
-        viewModelScope.launch { repository.position(id, position) }
+    fun recordArticleOpen(id: String) {
+        viewModelScope.launch { repository.recordArticleOpen(id) }
     }
 
     suspend fun markOlder(request: OlderReadRequest): AppResult<OlderReadResult> {
@@ -473,6 +470,12 @@ class ArticlesViewModel @Inject constructor(
             if (!optimisticArticle.contentHtml.isNullOrBlank() || !optimisticArticle.contentText.isNullOrBlank()) {
                 articleWarmingManager.warmAdjacentArticles(id, _state.value.readerQueue)
             }
+            if (
+                current.autoMarkReadMode == AutoMarkReadPreference.ON_NAVIGATE &&
+                !optimisticArticle.isRead
+            ) {
+                markReadInternal(id, read = true, source = ReadStateChangeSource.AutoNavigate)
+            }
         }
 
         openArticleJob = viewModelScope.launch {
@@ -524,11 +527,9 @@ class ArticlesViewModel @Inject constructor(
         openArticle(id)
     }
 
-    fun onReadingFinished(articleId: String) {
-        val current = _state.value
-        if (current.autoMarkReadMode == AutoMarkReadPreference.DISABLED) return
-        val article = current.selectedArticle ?: return
-        if (article.id == articleId && !article.isRead) {
+    fun onArticleDisplayed(articleId: String) {
+        val article = _state.value.selectedArticle?.takeIf { it.id == articleId } ?: return
+        if (_state.value.autoMarkReadMode == AutoMarkReadPreference.ON_OPEN && !article.isRead) {
             markReadInternal(articleId, read = true, source = ReadStateChangeSource.AutoOpen)
         }
     }

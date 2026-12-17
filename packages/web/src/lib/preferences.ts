@@ -19,7 +19,7 @@ const GENERIC_FONT_FAMILIES = new Set([
 
 export type DisplayDensityPreference = 'comfortable' | 'compact';
 export type SortPreference = 'latest' | 'oldest';
-export type AutoMarkReadPreference = 'disabled' | 'on_open';
+export type AutoMarkReadPreference = 'disabled' | 'on_navigate' | 'on_open';
 
 export const ACCENT_COLOR_OPTIONS = [
 	{ value: 'indigo', light: '#4f46e5', dark: '#8b5cf6' },
@@ -49,8 +49,10 @@ export function normalizeSortPreference(value?: string | null): SortPreference {
 }
 
 export function normalizeAutoMarkReadPreference(value?: string | null): AutoMarkReadPreference {
-	// Both legacy automatic modes now wait for completion. Keep the existing wire value.
-	return value === 'disabled' ? 'disabled' : 'on_open';
+	if (value === 'disabled' || value === 'on_open') {
+		return value;
+	}
+	return 'on_navigate';
 }
 
 export function fontFamilyCss(value?: string | null) {

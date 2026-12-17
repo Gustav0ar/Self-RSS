@@ -1,6 +1,5 @@
 package com.selffeed.android.data.repository
 
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.network.CategoryOrderUpdate
 import androidx.paging.PagingData
@@ -198,8 +197,8 @@ class ArticleRepositoryImpl @Inject constructor(
     override fun savedStateRejections(): Flow<SavedStateRejection> = access.observe { delegate.savedStateRejections() }
     override fun readStateRejections(): Flow<ReadStateRejection> = access.observe { delegate.readStateRejections() }
 
-    override suspend fun position(id: String, position: ReadingPosition?) =
-        access.withAccount { delegate.position(id, position) }
+    override suspend fun recordArticleOpen(id: String) =
+        access.withAccount { delegate.recordArticleOpen(id) }
     override suspend fun readingHistory() = access.withAccount { delegate.readingHistory() }
     override suspend fun undoRead(id: String) = access.withAccount { delegate.undoRead(id) }
     override suspend fun olderRead(request: OlderReadRequest) = access.withAccount { delegate.olderRead(request) }

@@ -1019,7 +1019,7 @@ describe('API integration', () => {
 		}
 	});
 
-	it('isolates positions and only marks old unread articles after an enabled, scoped review', async () => {
+	it('isolates history and only marks old unread articles after an enabled, scoped review', async () => {
 		const owner = await registerUser('reader-settings@example.com');
 		const token = owner.body.data.tokens.accessToken;
 		const other = (await registerUser('reader-other@example.com')).body.data.tokens.accessToken;
@@ -1056,29 +1056,17 @@ describe('API integration', () => {
 		}
 		const patch = (path: string, body: unknown, access = token) =>
 			authedRequest(`/api/v1/${path}`, access, { method: 'PATCH', body: JSON.stringify(body) });
-		const path = `articles/${id}/position`;
-		const position = { fraction: 0.42, paragraph: 4, device: 'web', recordedAt: Date.now() - 1000 };
-		expect((await patch(path, position)).body.data.position).toEqual(position);
-		expect((await patch(path, position, other)).response.status).toBe(404);
-		const offline = {
-			...position,
-			device: 'android',
-			fraction: 0.22,
-			recordedAt: position.recordedAt - 10000,
-		};
-		expect((await patch(path, offline)).body.data.position).toEqual(position);
 		const openArticle = (access: string) =>
 			authedRequest('/api/v1/articles/open', access, {
 				method: 'POST',
 				body: JSON.stringify({ articleId: id, openedAt: Date.now() }),
 			});
 		expect((await openArticle(other)).response.status).toBe(404);
-		expect((await openArticle(token)).body.data.position).toEqual(position);
+		expect((await openArticle(token)).body.data.success).toBe(true);
 		expect((await authedRequest('/api/v1/articles/history', token)).body.data).toMatchObject([
-			{ id, title: 'News', position },
+			{ id, title: 'News', openedAt: expect.any(Number) },
 		]);
 		expect((await authedRequest('/api/v1/articles/history', other)).body.data).toEqual([]);
-		expect((await patch(path, { ...position, fraction: 2 })).response.status).toBe(400);
 		const action = 'articles/read-older',
 			preview = { feedId, days: 7, preview: true };
 		expect((await patch(action, preview)).response.status).toBe(409);
@@ -1156,17 +1144,16 @@ describe('API integration', () => {
 		await patch(`articles/${later}/read`, { read: true });
 		expect((await patch(undo, { undoId: all.undoId })).body.data.count).toBe(1);
 		expect((await patch(action, preview)).body.data.count).toBe(0);
-		expect((await authedRequest(`/api/v1/${path}`, token)).body.data.position).toEqual(position);
-		const stamped = (await patch(path, { device: 'web', fraction: 0.75 })).body.data.position;
-		expect(stamped.recordedAt).toBeGreaterThan(offline.recordedAt);
-		expect((await patch(path, offline)).body.data.position).toEqual(stamped);
 		const sentAt = Date.now() - 86400000;
-		const corrected = await authedRequest(`/api/v1/${path}`, token, {
-			method: 'PATCH',
+		const openedAt = Date.now();
+		await authedRequest('/api/v1/articles/open', token, {
+			method: 'POST',
 			headers: { 'X-Self-Feed-Client-Time': String(sentAt) },
-			body: JSON.stringify({ device: 'android', fraction: 0.9, recordedAt: sentAt }),
+			body: JSON.stringify({ articleId: fresh, openedAt: sentAt }),
 		});
-		expect(corrected.body.data.position.fraction).toBe(0.9);
+		const history = (await authedRequest('/api/v1/articles/history', token)).body.data;
+		expect(history[0].id).toBe(fresh);
+		expect(history[0].openedAt).toBeGreaterThanOrEqual(openedAt);
 		const again = (await patch('articles/mark-all-read', { feedId })).body.data;
 		expect(again.markedCount).toBe(1);
 		await patch(`articles/${fresh}/read`, { read: true, source: 'manual' });
@@ -1744,7 +1731,7 @@ describe('API integration', () => {
 		expect(forbidden.response.status).toBe(403);
 	});
 
-	it('protects saved articles from retention cleanup', async () => {
+	it('protects saved articles and legacy bookmarks from retention cleanup', async () => {
 		const registered = await registerUser('saved-retention@example.com');
 		const userId = registered.body.data.user.id as string;
 		const token = registered.body.data.tokens.accessToken as string;
@@ -1785,16 +1772,13 @@ describe('API integration', () => {
 			body: JSON.stringify({ saved: false }),
 		});
 		expect(await deps.repos.article.countOlderThan(90)).toBe(1);
-		await authedRequest(`/api/v1/articles/${article!.id}/position`, token, {
-			method: 'PATCH',
-			body: JSON.stringify({ device: 'web', fraction: 0.44, recordedAt: Date.parse('2021-01-01') }),
-		});
+		// Reproduce a bookmark written before position sync was retired.
+		db.run(sql`UPDATE article_user_states SET position = '{"device":"web","fraction":0.44}'
+			WHERE article_id = ${article!.id} AND user_id = ${userId}`);
 		expect(await deps.repos.article.countOlderThan(90)).toBe(0);
 		expect(await deps.repos.article.deleteOlderThan(90)).toBe(0);
-		await authedRequest(`/api/v1/articles/${article!.id}/position`, token, {
-			method: 'PATCH',
-			body: JSON.stringify({ device: 'web', fraction: 1, recordedAt: Date.parse('2022-01-01') }),
-		});
+		db.run(sql`UPDATE article_user_states SET position = NULL
+			WHERE article_id = ${article!.id} AND user_id = ${userId}`);
 		expect(await deps.repos.article.deleteOlderThan(90)).toBe(1);
 		expect(await db.select().from(articles).where(eq(articles.id, article!.id))).toHaveLength(0);
 	});

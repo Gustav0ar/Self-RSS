@@ -258,7 +258,7 @@ async function installApiMocks(
 			return json({ data: [] });
 		}
 		if (path === '/api/v1/articles/open' && method === 'POST') {
-			return json({ data: { position: null } });
+			return json({ data: { success: true } });
 		}
 		if (path === '/api/v1/articles/detail') {
 			const id = url.searchParams.get('id') ?? '';
@@ -429,7 +429,7 @@ test('runs comprehensive real-browser web benchmarks', async ({ browser }) => {
 		const afterPerf = await getCdpPerf(cdp);
 
 		const requests = reqCount;
-		// Include visible-row warming, 1.5 s history and 2 s saved-text sync.
+		// Include visible-row warming and 2 s saved-text sync.
 		await page.waitForTimeout(2250);
 		if (run >= 1) {
 			if (run === 1) console.log('[web-bench] Startup endpoints', bootstrapPaths.join(', '));
