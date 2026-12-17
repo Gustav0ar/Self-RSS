@@ -124,7 +124,15 @@ test('new user can register, add a first feed immediately, and sign out', async 
 
 test('seeded user can browse articles, search, use keyboard navigation, and persist preferences', async ({
 	page,
+	request,
 }) => {
+	// A serial retry reuses the account and its saved filters. Beta starts out read.
+	const login = await loginThroughApi(request, 'reader@example.com', 'password123');
+	const reset = await request.patch(`${apiBaseUrl}/preferences`, {
+		headers: { Authorization: `Bearer ${login.data.tokens.accessToken}` },
+		data: { hideRead: false, theme: 'system', fontFamily: 'Inter' },
+	});
+	expect(reset.ok()).toBeTruthy();
 	await loginThroughUi(page, 'reader@example.com', 'password123');
 
 	await expect(page.getByRole('button', { name: unreadBadgeName('Tech') })).toBeVisible();
@@ -497,6 +505,9 @@ test('user sees unread badges, respects publisher cooldown, and loads older arti
 
 	await page.getByRole('button', { name: articleTitleName('Infinite Story 35') }).click();
 	await expect(page.getByRole('heading', { name: 'Infinite Story 35', level: 1 })).toBeVisible();
+	await expect(feedButton).toContainText('35');
+	await expect(page.getByRole('button', { name: /All Feeds/ })).toContainText('35');
+	await page.getByRole('button', { name: 'Mark read', exact: true }).click();
 	await expect(feedButton).toContainText('34');
 	await expect(page.getByRole('button', { name: /All Feeds/ })).toContainText('34');
 
