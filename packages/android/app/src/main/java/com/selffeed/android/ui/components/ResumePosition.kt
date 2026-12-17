@@ -1,8 +1,7 @@
 package com.selffeed.android.ui.components
 
-import androidx.compose.foundation.interaction.DragInteraction
-import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -17,9 +16,12 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.res.stringResource
 import com.selffeed.android.R
 import com.selffeed.android.network.ReadingPosition
+import com.selffeed.android.ui.FINISHED_FRACTION
 import com.selffeed.android.ui.ReadingControls
+import com.selffeed.android.ui.unfinished
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -39,39 +41,81 @@ internal class ParagraphAnchors {
 }
 
 @Composable
-internal fun ResumePosition(id: String, scroll: ScrollState, anchors: ParagraphAnchors, controls: ReadingControls) {
+internal fun ResumePosition(
+    id: String,
+    scroll: ScrollState,
+    anchors: ParagraphAnchors,
+    controls: ReadingControls,
+    contentReady: Boolean,
+    isRead: Boolean = false,
+) {
+    if (controls.finishedId == id) return
+    // Older clients marked articles read on open, even when history has a valid position.
+    val resuming = remember(id) { controls.resumeTarget?.let { it.id == id && it.unfinished() } == true }
+    val finished = isRead && !resuming
     var resume by remember(id) { mutableStateOf<ReadingPosition?>(null) }
     var resumed by remember(id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(id, scroll) {
-        val target = controls.resumeTarget
-        if (target?.id != id) delay(350)
-        val stored = controls.loadPosition(id)
-        if (target?.id == id) {
-            val position = stored ?: target.position
-            if (position != null && position.fraction >= 0.02 && position.fraction < 0.99 && scroll.value == 0) {
-                val max = snapshotFlow { scroll.maxValue }.first { it < Int.MAX_VALUE }
-                if (max > 0) {
-                    resume = position
-                    scroll.scrollTo(anchors.offset(position, max))
-                    resumed = true
-                }
-            }
-            controls.resumeTarget = null
-            return@LaunchedEffect
-        }
-        val position = stored ?: return@LaunchedEffect
-        if (scroll.value == 0 && position.fraction >= 0.02 && position.fraction < 0.99) resume = position
+    var restoredOffset by remember(id) { mutableStateOf<Int?>(null) }
+    suspend fun restore(position: ReadingPosition) {
+        val offset = anchors.offset(position, scroll.maxValue)
+        restoredOffset = offset
+        scroll.scrollTo(offset)
     }
+    LaunchedEffect(id, scroll, contentReady) {
+        val target = controls.resumeTarget?.takeIf { it.id == id }
+        if (target == null) delay(350)
+        val stored = controls.loadPosition(id)
+        val position = stored ?: target?.position
+        val max = snapshotFlow { scroll.maxValue }.first { it < Int.MAX_VALUE }
+        if (max == 0 && !contentReady) return@LaunchedEffect
+        if (target != null) controls.resumeTarget = null
+        if (finished || max == 0 || scroll.value != 0 || position == null ||
+            position.fraction < 0.02 || position.fraction >= FINISHED_FRACTION
+        ) return@LaunchedEffect
+        resume = position
+        if (target != null) {
+            restore(position)
+            resumed = true
+        }
+    }
+    if (finished) return
     // Only publish user scrolls. Reflow, measurement and paging through an
     // adjacent document must not overwrite a position from another device.
     val pending = remember(id, anchors) { mutableStateOf(false) }
+    fun finish() {
+        if (controls.finishedId == id) return
+        controls.finishedId = id
+        pending.value = false
+        controls.finish(id)
+        controls.onFinished(id)
+    }
+    LaunchedEffect(id, scroll, contentReady) {
+        if (!contentReady) return@LaunchedEffect
+        snapshotFlow { scroll.maxValue == 0 }.collectLatest { fits ->
+            if (fits) {
+                delay(5_000)
+                finish()
+            } else {
+                // Accessibility scrolls can start and finish between frames. A restored
+                // offset or a layout clamping the scroll position is not a forward scroll.
+                var previous = scroll.value
+                snapshotFlow { scroll.value }.first { offset ->
+                    val forward = offset > previous && offset != restoredOffset
+                    previous = offset
+                    restoredOffset = null
+                    forward && offset >= scroll.maxValue * FINISHED_FRACTION
+                }
+                finish()
+            }
+        }
+    }
     fun flush() {
-        if (!pending.value) return
+        if (!pending.value || controls.finishedId == id) return
         pending.value = false
         if (scroll.maxValue in 1 until Int.MAX_VALUE) {
             val position = if (scroll.value == 0) ReadingPosition(0.0, "android") else anchors.position(scroll.value, scroll.maxValue)
-            controls.savePosition(id, position)
+            if (position.fraction < FINISHED_FRACTION) controls.savePosition(id, position)
         }
     }
     DisposableEffect(id, anchors) { onDispose { flush() } }
@@ -94,7 +138,7 @@ internal fun ResumePosition(id: String, scroll: ScrollState, anchors: ParagraphA
                     scroll.scrollTo(0)
                     controls.savePosition(id, ReadingPosition(0.0, "android"))
                 } else {
-                    scroll.scrollTo(anchors.offset(position, scroll.maxValue))
+                    restore(position)
                 }
                 resumed = !resumed
             }

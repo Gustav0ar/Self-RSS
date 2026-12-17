@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,7 +22,9 @@ import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
 
-private fun HistoryEntry.unfinished(): Boolean = position?.fraction?.let { it >= 0.02 && it < 0.99 } == true
+internal const val FINISHED_FRACTION = 0.99
+
+internal fun HistoryEntry.unfinished(): Boolean = position?.fraction?.let { it >= 0.02 && it < FINISHED_FRACTION } == true
 
 @Composable
 internal fun HistoryPanel(
@@ -28,9 +32,10 @@ internal fun HistoryPanel(
     reading: ReadingSettings,
     online: Boolean,
     selected: String?,
+    markRead: (String) -> Unit,
     open: (String) -> Unit,
 ) {
-    var entries by remember(controls) { mutableStateOf(emptyList<HistoryEntry>()) }
+    val entries = controls.historyEntries
     var show by remember { mutableStateOf(false) }
     var unfinished by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -39,7 +44,7 @@ internal fun HistoryPanel(
         if (!show) delay(450)
         error = null
         when (val result = controls.history()) {
-            is AppResult.Success -> entries = result.data
+            is AppResult.Success -> controls.historyEntries = result.data
             is AppResult.Error -> error = result.message
         }
     }
@@ -64,6 +69,12 @@ internal fun HistoryPanel(
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 Text(next.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                 LinearProgressIndicator(progress = { progress.fraction.toFloat() }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+            }
+            IconButton(onClick = {
+                markRead(next.id)
+                controls.finish(next.id)
+            }) {
+                Icon(Icons.Default.Check, contentDescription = stringResource(R.string.article_mark_read))
             }
         } else Spacer(Modifier.weight(1f))
         TextButton(onClick = { show = true }) { Text(stringResource(R.string.reading_history)) }

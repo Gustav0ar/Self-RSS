@@ -329,8 +329,7 @@ fun SettingsTab(state: SettingsTabState, actions: SettingsTabActions) {
                                 Text(
                                     when (option) {
                                         AutoMarkReadPreference.DISABLED -> R.string.settings_auto_mark_disabled
-                                        AutoMarkReadPreference.ON_NAVIGATE -> R.string.settings_auto_mark_navigate
-                                        AutoMarkReadPreference.ON_OPEN -> R.string.settings_auto_mark_open
+                                        AutoMarkReadPreference.WHEN_FINISHED -> R.string.settings_auto_mark_finished
                                     }.let { stringResource(it) },
                                 )
                             },

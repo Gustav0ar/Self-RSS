@@ -51,13 +51,12 @@ enum class DensityPreference(val apiValue: String) {
 
 enum class AutoMarkReadPreference(val apiValue: String) {
     DISABLED("disabled"),
-    ON_NAVIGATE("on_navigate"),
-    ON_OPEN("on_open"),
+    WHEN_FINISHED("on_open"),
     ;
 
     companion object {
         fun fromApiValue(value: String?): AutoMarkReadPreference =
-            entries.firstOrNull { it.apiValue == value } ?: ON_NAVIGATE
+            if (value == DISABLED.apiValue) DISABLED else WHEN_FINISHED
     }
 }
 

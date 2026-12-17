@@ -297,7 +297,7 @@ describe('FeedView refresh', () => {
 			data: {
 				pages: [
 					{
-						data: [{ id: 'article-7', feedId: 'feed-42', isRead: false }],
+						data: [{ id: 'article-7', feedId: 'feed-42', isRead: true }],
 					},
 				],
 			},
@@ -308,10 +308,9 @@ describe('FeedView refresh', () => {
 			hasNextPage: false,
 		});
 		const view = render(
-			<FeedView feedId="feed-42" selectedArticleId={null} onSelectArticle={() => {}} />,
+			<FeedView feedId="feed-42" selectedArticleId="article-7" onSelectArticle={() => {}} />,
 		);
 
-		articleListProps?.onSelect('article-7');
 		useInfiniteArticlesMock.mockReturnValue({
 			data: { pages: [{ data: [] }] },
 			isFetching: false,
@@ -561,49 +560,42 @@ describe('FeedView refresh', () => {
 		expect(useKeyboardNavMock).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
 	});
 
-	it('marks the destination article read when navigating in on-navigate mode', () => {
-		const onSelectArticle = vi.fn();
-		useKeyboardNavMock.mockImplementation((options: { onSelect: (id: string) => void }) => {
-			options.onSelect('article-8');
-		});
+	it.each(['on_navigate', 'on_open', 'disabled'])(
+		'keeps the destination unread on navigation with %s',
+		(mode) => {
+			const onSelectArticle = vi.fn();
+			autoMarkReadMode = mode;
+			useKeyboardNavMock.mockImplementation((options: { onSelect: (id: string) => void }) => {
+				options.onSelect('article-8');
+			});
 
-		render(<FeedView selectedArticleId="article-7" onSelectArticle={onSelectArticle} />);
+			render(<FeedView selectedArticleId="article-7" onSelectArticle={onSelectArticle} />);
 
-		expect(markReadMutate).toHaveBeenCalledWith({ articleId: 'article-8', read: true });
-		expect(onSelectArticle).toHaveBeenCalledWith('article-8');
-	});
-
-	it('does not mark articles read from navigation when auto-mark is disabled', () => {
-		const onSelectArticle = vi.fn();
-		autoMarkReadMode = 'disabled';
-		useKeyboardNavMock.mockImplementation((options: { onSelect: (id: string) => void }) => {
-			options.onSelect('article-8');
-		});
-
-		render(<FeedView selectedArticleId="article-7" onSelectArticle={onSelectArticle} />);
-
-		expect(markReadMutate).not.toHaveBeenCalled();
-		expect(onSelectArticle).toHaveBeenCalledWith('article-8');
-	});
+			expect(markReadMutate).not.toHaveBeenCalled();
+			expect(onSelectArticle).toHaveBeenCalledWith('article-8');
+		},
+	);
 
 	it('keeps a locally read selected article visible in unread-only view until manual refresh', async () => {
 		const onSelectArticle = vi.fn();
 		hideReadPreference = true;
-		useInfiniteArticlesMock.mockReturnValue({
-			data: {
-				pages: [
-					{
-						data: [{ id: 'article-7', feedId: 'feed-42', isRead: false }],
-					},
-				],
-			},
-			isFetching: false,
-			isFetchingNextPage: false,
-			isLoading: false,
-			fetchNextPage: vi.fn(),
-			hasNextPage: false,
-		});
+		const queue = (isRead: boolean) =>
+			useInfiniteArticlesMock.mockReturnValue({
+				data: {
+					pages: [
+						{
+							data: [{ id: 'article-7', feedId: 'feed-42', isRead }],
+						},
+					],
+				},
+				isFetching: false,
+				isFetchingNextPage: false,
+				isLoading: false,
+				fetchNextPage: vi.fn(),
+				hasNextPage: false,
+			});
 
+		queue(false);
 		const { rerender } = render(
 			<FeedView selectedArticleId={null} onSelectArticle={onSelectArticle} />,
 		);
@@ -617,8 +609,10 @@ describe('FeedView refresh', () => {
 
 		articleListProps?.onSelect('article-7');
 
-		expect(markReadMutate).toHaveBeenCalledWith({ articleId: 'article-7', read: true });
+		expect(markReadMutate).not.toHaveBeenCalled();
 		expect(onSelectArticle).toHaveBeenCalledWith('article-7');
+		queue(true);
+		rerender(<FeedView selectedArticleId="article-7" onSelectArticle={onSelectArticle} />);
 
 		useInfiniteArticlesMock.mockReturnValue({
 			data: { pages: [{ data: [] }] },
@@ -641,19 +635,6 @@ describe('FeedView refresh', () => {
 		await waitFor(() => {
 			expect(articleListProps?.articles).toEqual([]);
 		});
-	});
-
-	it('leaves on-open auto-marking to the reader pane', () => {
-		const onSelectArticle = vi.fn();
-		autoMarkReadMode = 'on_open';
-		useKeyboardNavMock.mockImplementation((options: { onSelect: (id: string) => void }) => {
-			options.onSelect('article-8');
-		});
-
-		render(<FeedView selectedArticleId="article-7" onSelectArticle={onSelectArticle} />);
-
-		expect(markReadMutate).not.toHaveBeenCalled();
-		expect(onSelectArticle).toHaveBeenCalledWith('article-8');
 	});
 
 	it('warms the next five articles after the current selection', async () => {

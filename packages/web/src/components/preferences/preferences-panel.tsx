@@ -13,7 +13,12 @@ import {
 	normalizeThemePreference,
 	usePreferenceSaveQueue,
 } from '@/hooks/queries/preferences-hooks';
-import { ACCENT_COLOR_OPTIONS, FONT_FAMILY_OPTIONS, normalizeAccentColor } from '@/lib/preferences';
+import {
+	ACCENT_COLOR_OPTIONS,
+	FONT_FAMILY_OPTIONS,
+	normalizeAccentColor,
+	normalizeAutoMarkReadPreference,
+} from '@/lib/preferences';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/providers/auth';
 import { useTheme } from '@/providers/theme';
@@ -371,13 +376,12 @@ export function PreferencesPanel({ initialOpen = false }: { initialOpen?: boolea
 					</label>
 					<select
 						id="pref-auto-mark"
-						value={draftPrefs.autoMarkReadMode}
+						value={normalizeAutoMarkReadPreference(draftPrefs.autoMarkReadMode)}
 						onChange={(e) => handleChange('autoMarkReadMode', e.target.value)}
 						className="input-surface mt-3 h-12 w-full rounded-2xl px-4 text-sm outline-none"
 					>
 						<option value="disabled">Disabled</option>
-						<option value="on_navigate">On Navigate</option>
-						<option value="on_open">On Open</option>
+						<option value="on_open">When finished</option>
 					</select>
 				</section>
 

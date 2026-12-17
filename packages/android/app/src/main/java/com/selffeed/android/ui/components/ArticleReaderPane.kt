@@ -605,7 +605,15 @@ private fun ArticleDetailView(
             OfflineTextStatus(article.id, observeOfflineText)
             ReaderModePicker(article.feedId)
             if (controls != null && isActive && mode == "full" && bodyLaidOut) {
-                ResumePosition(article.id, scrollState, anchors, controls)
+                ResumePosition(
+                    article.id, scrollState, anchors, controls,
+                    isRead = article.isRead,
+                    // Optimistic queue rows can have the final status but only contain an excerpt.
+                    contentReady = loadError == null && article.fetchedAt != null &&
+                        (richHtml != null || !retainedContent.text.isNullOrBlank()) &&
+                        (article.contentStatus == "full_ready" ||
+                            (article.contentStatus == "feed_ready" && article.canonicalUrl.isNullOrBlank())),
+                )
             } else if (controls != null && isActive && mode != "full") {
                 LaunchedEffect(article.id) {
                     delay(350)

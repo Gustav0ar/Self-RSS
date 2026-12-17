@@ -4,6 +4,7 @@ import type {
 	ArticleDetail,
 	ArticleDetailBatchResponse,
 	ArticleListItem,
+	ArticleMutationBatch,
 } from '@self-feed/shared';
 import {
 	type InfiniteData,
@@ -468,6 +469,12 @@ async function submitArticleState(...args: Parameters<typeof queueArticleStateMu
 	return flushOfflineArticleMutations();
 }
 
+type MarkReadInput = {
+	articleId: string;
+	read: boolean;
+	source?: ArticleMutationBatch['mutations'][number]['source'];
+};
+
 export function useMarkRead(groups?: ReadonlyMap<string, readonly string[]>) {
 	const qc = useQueryClient();
 	const inherited = useContext(GroupedCopies);
@@ -475,8 +482,8 @@ export function useMarkRead(groups?: ReadonlyMap<string, readonly string[]>) {
 	copies.current = groups ?? inherited;
 	const mutation = useMutation({
 		networkMode: 'always',
-		mutationFn: ({ articleId, read }: { articleId: string; read: boolean }) =>
-			submitArticleState('read', articleId, read, 'manual'),
+		mutationFn: ({ articleId, read, source = 'manual' }: MarkReadInput) =>
+			submitArticleState('read', articleId, read, source),
 		onMutate: async ({ articleId, read }) => {
 			const activeArticlesKey = findActiveQueryKey(qc, ['articles']);
 			const cancelPromise = cancelIfFetching(qc, [
@@ -542,7 +549,7 @@ export function useMarkRead(groups?: ReadonlyMap<string, readonly string[]>) {
 			send(input, options);
 			if (input.read)
 				for (const articleId of copies.current?.get(input.articleId) ?? [])
-					send({ articleId, read: true });
+					send({ ...input, articleId });
 		},
 		[send],
 	);
