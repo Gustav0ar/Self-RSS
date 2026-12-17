@@ -25,7 +25,6 @@
 					"id",
 					"title",
 					"feedTitle",
-					"position",
 					"openedAt"
 				],
 				"properties": {
@@ -54,16 +53,6 @@
 					"openedAt": {
 						"type": "integer",
 						"format": "int64"
-					},
-					"position": {
-						"oneOf": [
-							{
-								"$ref": "#/components/schemas/ReadingPosition"
-							},
-							{
-								"type": "null"
-							}
-						]
 					}
 				}
 			},
@@ -83,54 +72,6 @@
 							"type": "string",
 							"format": "uuid"
 						}
-					}
-				}
-			},
-			"ReadingPosition": {
-				"type": "object",
-				"required": [
-					"fraction",
-					"device"
-				],
-				"properties": {
-					"fraction": {
-						"type": "number",
-						"minimum": 0,
-						"maximum": 1
-					},
-					"recordedAt": {
-						"type": "integer",
-						"description": "Time of the scroll in Unix milliseconds. Older deliveries cannot rewind a newer position."
-					},
-					"paragraph": {
-						"type": "integer",
-						"minimum": 0,
-						"maximum": 100000
-					},
-					"device": {
-						"type": "string",
-						"enum": [
-							"web",
-							"android"
-						]
-					}
-				}
-			},
-			"ReadingPositionResult": {
-				"type": "object",
-				"required": [
-					"position"
-				],
-				"properties": {
-					"position": {
-						"oneOf": [
-							{
-								"$ref": "#/components/schemas/ReadingPosition"
-							},
-							{
-								"type": "null"
-							}
-						]
 					}
 				}
 			},
@@ -2414,18 +2355,21 @@
 						}
 					}
 				],
+				"summary": "Record an article open in reading history",
 				"responses": {
 					"200": {
 						"content": {
 							"application/json": {
 								"schema": {
 									"type": "object",
-									"required": [
-										"data"
-									],
 									"properties": {
 										"data": {
-											"$ref": "#/components/schemas/ReadingPositionResult"
+											"type": "object",
+											"properties": {
+												"success": {
+													"type": "boolean"
+												}
+											}
 										}
 									}
 								}
@@ -2433,7 +2377,6 @@
 						}
 					}
 				},
-				"summary": "Record an explicit open and return the reading position",
 				"requestBody": {
 					"required": true,
 					"content": {
@@ -2505,110 +2448,6 @@
 										}
 									}
 								}
-							}
-						}
-					}
-				}
-			}
-		},
-		"/articles/{articleId}/position": {
-			"get": {
-				"tags": [
-					"Articles"
-				],
-				"security": [
-					{
-						"bearerAuth": []
-					}
-				],
-				"parameters": [
-					{
-						"in": "path",
-						"name": "articleId",
-						"required": true,
-						"schema": {
-							"type": "string",
-							"format": "uuid"
-						}
-					}
-				],
-				"responses": {
-					"200": {
-						"content": {
-							"application/json": {
-								"schema": {
-									"type": "object",
-									"required": [
-										"data"
-									],
-									"properties": {
-										"data": {
-											"$ref": "#/components/schemas/ReadingPositionResult"
-										}
-									}
-								}
-							}
-						}
-					}
-				},
-				"summary": "Get the reader position for this account"
-			},
-			"patch": {
-				"tags": [
-					"Articles"
-				],
-				"security": [
-					{
-						"bearerAuth": []
-					}
-				],
-				"parameters": [
-					{
-						"in": "path",
-						"name": "articleId",
-						"required": true,
-						"schema": {
-							"type": "string",
-							"format": "uuid"
-						}
-					},
-					{
-						"in": "header",
-						"name": "X-Self-Feed-Client-Time",
-						"required": false,
-						"description": "Device time at dispatch in Unix milliseconds for correcting clock skew.",
-						"schema": {
-							"type": "integer",
-							"format": "int64"
-						}
-					}
-				],
-				"responses": {
-					"200": {
-						"content": {
-							"application/json": {
-								"schema": {
-									"type": "object",
-									"required": [
-										"data"
-									],
-									"properties": {
-										"data": {
-											"$ref": "#/components/schemas/ReadingPositionResult"
-										}
-									}
-								}
-							}
-						}
-					}
-				},
-				"summary": "Save the reader position",
-				"requestBody": {
-					"required": true,
-					"content": {
-						"application/json": {
-							"schema": {
-								"$ref": "#/components/schemas/ReadingPosition"
 							}
 						}
 					}

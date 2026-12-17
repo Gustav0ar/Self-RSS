@@ -1,11 +1,9 @@
 package com.selffeed.android.data
 
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.HistoryEntry
 import com.selffeed.android.network.UndoReadResult
 import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.network.OlderReadResult
-import com.selffeed.android.network.PositionResult
 import com.selffeed.android.data.repository.ArticleMutationReceipt
 import com.selffeed.android.data.repository.LocalArticleState
 import kotlinx.coroutines.flow.map
@@ -214,9 +212,6 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
             contentHtml = contentHtml,
             contentText = contentText,
             media = media,
-            fetchedAt = "2026-06-21T00:00:00.000Z",
-            contentStatus = "full_ready",
-            isEnriched = true,
         )
     }
 
@@ -442,7 +437,7 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
         }
     }
 
-    override suspend fun position(id: String, position: ReadingPosition?) = AppResult.Success(PositionResult(position))
+    override suspend fun recordArticleOpen(id: String) = AppResult.Success(Unit)
     override suspend fun readingHistory() = AppResult.Success(emptyList<HistoryEntry>())
     override suspend fun undoRead(id: String) = AppResult.Success(UndoReadResult(0))
     override suspend fun olderRead(request: OlderReadRequest) = AppResult.Success(OlderReadResult(0, 1, "review"))
@@ -650,7 +645,7 @@ class FakeSelfFeedRepository @Inject constructor() : SelfFeedRepository {
             defaultSort = "newest",
             hideRead = false,
             keyboardShortcutsEnabled = true,
-            autoMarkReadMode = "on_open",
+            autoMarkReadMode = "on_navigate",
         )
     }
 }

@@ -64,7 +64,7 @@ class SessionOwnerMigrationTest {
     }
 
     @Test
-    fun `version one keeps its owner and queue and positions survive restarts and late acknowledgements`() = runTest {
+    fun `version one keeps its owner and queue`() = runTest {
         val prefs = preferences()
         val events = stringPreferencesKey("product_analytics_events")
         prefs.edit { it[versionKey] = 1L; it[ownerKey] = "owner"; it[events] = "retained" }
@@ -74,21 +74,6 @@ class SessionOwnerMigrationTest {
         assertEquals("owner", prefs.data.first()[ownerKey])
         assertEquals("retained", prefs.data.first()[events])
         assertEquals(3L, prefs.data.first()[versionKey])
-        val first = com.selffeed.android.network.ReadingPosition(0.2, "android", 2, 100L)
-        val second = first.copy(fraction = 0.6, recordedAt = 200L)
-        original.storePosition("a", first, true)
-        original.storePosition("a", second, true)
-        val restored = store()
-        restored.preload()
-        restored.storePosition("a", first, false, expected = 100L)
-        assertEquals(SessionStore.Bookmark(second, true), restored.readingPositions()["a"])
-        restored.storePosition("a", second, false, expected = 200L)
-        assertEquals(SessionStore.Bookmark(second, false), restored.readingPositions()["a"])
-        val laterOnSlowPhone = second.copy(fraction = 0.9, recordedAt = 150L)
-        restored.storePosition("a", laterOnSlowPhone, true)
-        assertEquals(SessionStore.Bookmark(laterOnSlowPhone, true), restored.readingPositions()["a"])
-        restored.beginAuthentication()
-        assertTrue(restored.readingPositions().isEmpty())
     }
 
     @Test

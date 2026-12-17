@@ -38,7 +38,6 @@ import com.selffeed.android.data.repository.SavedCoverage
 import com.selffeed.android.network.HistoryEntry
 import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.network.OlderReadResult
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.ReadingSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -46,26 +45,15 @@ import kotlinx.coroutines.launch
 internal class ReadingControls(
     settings: ReadingSettings,
     val update: (ReadingSettings) -> Unit,
-    val loadPosition: suspend (String) -> ReadingPosition?,
-    val savePosition: (String, ReadingPosition) -> Unit,
+    val recordOpen: (String) -> Unit,
     val older: suspend (OlderReadRequest) -> AppResult<OlderReadResult>,
     val coverage: Flow<SavedCoverage>,
     val retry: () -> Unit,
     val history: suspend () -> AppResult<List<HistoryEntry>> = { AppResult.Success(emptyList()) },
     val undo: (String) -> Unit = {},
-    val onFinished: (String) -> Unit = {},
     val onGroups: (Map<String, List<String>>) -> Unit = {},
 ) {
     var settings by mutableStateOf(settings)
-    var resumeTarget by mutableStateOf<HistoryEntry?>(null)
-    var historyEntries by mutableStateOf(emptyList<HistoryEntry>())
-    var finishedId by mutableStateOf<String?>(null)
-
-    fun finish(id: String) {
-        val completed = ReadingPosition(1.0, "android")
-        historyEntries = historyEntries.map { if (it.id == id) it.copy(position = completed) else it }
-        savePosition(id, completed)
-    }
 }
 
 internal val LocalReadingControls = staticCompositionLocalOf<ReadingControls?> { null }

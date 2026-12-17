@@ -220,23 +220,13 @@ class MainActivityHiltUiTest {
     }
 
     @Test
-    fun shortArticleStaysUnreadUntilTheFullBodyHasBeenVisibleForFiveSeconds() {
+    fun readerAutoMarksReadAndRemovesRowFromUnreadOnlyList() {
         repository.reset(authenticated = true, hideRead = true)
-        val body = "Rendered from the Hilt test repository. This is the full story."
-        repository.overrideArticleDetail(
-            articleId = "article-1",
-            contentHtml = null,
-            contentText = body,
-            media = emptyList(),
-        )
         launchActivity()
 
         waitForText("Injected Article")
         composeRule.onNodeWithText("Injected Article").performClick()
 
-        waitForText(body)
-        composeRule.onNodeWithContentDescription("Mark as read").assertIsDisplayed()
-        composeRule.mainClock.advanceTimeBy(5_000)
         waitForContentDescription("Mark as unread")
         composeRule.onNodeWithContentDescription("Mark as unread").assertIsDisplayed()
 
@@ -254,8 +244,6 @@ class MainActivityHiltUiTest {
         launchActivity()
         waitForText("Injected Article")
         composeRule.onNodeWithText("Injected Article").performClick()
-        waitForContentDescription("Mark as read")
-        composeRule.onNodeWithContentDescription("Mark as read").performClick()
         waitForContentDescription("Mark as unread")
         composeRule.onNodeWithContentDescription("Mark as unread").performClick()
         waitForContentDescription("Mark as read")

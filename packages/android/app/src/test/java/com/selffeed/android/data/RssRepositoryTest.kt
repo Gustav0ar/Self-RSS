@@ -29,7 +29,6 @@ import com.selffeed.android.network.HistoryEntry
 import com.selffeed.android.network.MarkAllReadResponse
 import com.selffeed.android.network.MarkReadResponse
 import com.selffeed.android.network.NetworkMonitor
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.RssApi
 import com.selffeed.android.network.SessionRefreshCoordinator
 import com.selffeed.android.network.SessionRefreshResult
@@ -174,13 +173,11 @@ class RssRepositoryTest {
     }
 
     @Test
-    fun `history respects an undelivered completion even after refreshing or going offline`() = runTest {
+    fun `history remains available when going offline`() = runTest {
         repository.prepareSession()
-        val entry = HistoryEntry("a", "News", "Feed", 1, ReadingPosition(0.56, "web"))
-        val completed = ReadingPosition(1.0, "android")
-        coEvery { api.readingHistory(any()) } returns ApiEnvelope(listOf(entry))
-        coEvery { sessionStore.readingPositions() } returns mapOf("a" to SessionStore.Bookmark(completed, true))
-        val expected = AppResult.Success(listOf(entry.copy(position = completed)))
+        val entries = listOf(HistoryEntry("a", "News", "Feed", 1))
+        coEvery { api.readingHistory(any()) } returns ApiEnvelope(entries)
+        val expected = AppResult.Success(entries)
         assertEquals(expected, repository.readingHistory())
         onlineState.value = false
         assertEquals(expected, repository.readingHistory())

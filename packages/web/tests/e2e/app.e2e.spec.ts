@@ -505,9 +505,6 @@ test('user sees unread badges, respects publisher cooldown, and loads older arti
 
 	await page.getByRole('button', { name: articleTitleName('Infinite Story 35') }).click();
 	await expect(page.getByRole('heading', { name: 'Infinite Story 35', level: 1 })).toBeVisible();
-	await expect(feedButton).toContainText('35');
-	await expect(page.getByRole('button', { name: /All Feeds/ })).toContainText('35');
-	await page.getByRole('button', { name: 'Mark read', exact: true }).click();
 	await expect(feedButton).toContainText('34');
 	await expect(page.getByRole('button', { name: /All Feeds/ })).toContainText('34');
 

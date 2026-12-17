@@ -1,15 +1,10 @@
-import type { ReadingHistoryEntry, ReadingPosition } from '@self-feed/shared';
+import type { ReadingHistoryEntry } from '@self-feed/shared';
 import { and, desc, eq, isNotNull, sql } from 'drizzle-orm';
 import type { Database } from '../db/client.js';
 import { articles, feeds, articleUserStates as state } from '../db/schema.js';
-import { articleReadingPosition } from './article-state.persistence.js';
 
 export class ArticleActivity {
 	constructor(private db: Database) {}
-
-	readingPosition(userId: string, articleId: string, position?: ReadingPosition) {
-		return articleReadingPosition(this.db, userId, articleId, position);
-	}
 
 	recent(userId: string): ReadingHistoryEntry[] {
 		return this.db
@@ -19,7 +14,6 @@ export class ArticleActivity {
 				author: articles.author,
 				excerpt: articles.excerpt,
 				feedTitle: feeds.title,
-				position: state.position,
 				openedAt: sql<number>`${state.openedAt}`,
 			})
 			.from(state)
@@ -33,15 +27,14 @@ export class ArticleActivity {
 
 	opened(userId: string, articleId: string, at: number) {
 		const openedAt = Math.min(Date.now(), at);
-		return this.db
+		this.db
 			.insert(state)
 			.values({ userId, articleId, openedAt })
 			.onConflictDoUpdate({
 				target: [state.userId, state.articleId],
 				set: { openedAt: sql`max(coalesce(${state.openedAt},0),${openedAt})` },
 			})
-			.returning({ position: state.position })
-			.get();
+			.run();
 	}
 
 	undo(userId: string, undoId: string) {

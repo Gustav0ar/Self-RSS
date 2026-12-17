@@ -4,8 +4,6 @@ package com.selffeed.android.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.selffeed.android.network.ReadingPosition
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -575,12 +573,6 @@ class SessionStore internal constructor(
 
     private fun defaultApiBaseUrl(): String = normalizeApiServerHost(BuildConfig.API_BASE_URL)
 
-    @Serializable
-    internal data class Bookmark(val position: ReadingPosition, val pending: Boolean)
-
-    private fun positions(prefs: Preferences): Map<String, Bookmark> =
-        Json.decodeFromString(prefs[KEY_READING_POSITIONS] ?: "{}")
-
     internal suspend fun pendingOpens(): Map<String, Long> =
         Json.decodeFromString(dataStore.data.first()[KEY_PENDING_OPENS] ?: "{}")
 
@@ -597,34 +589,6 @@ class SessionStore internal constructor(
             }
             prefs[KEY_PENDING_OPENS] = Json.encodeToString(rows)
         }
-    }
-
-    internal suspend fun readingPositions() = withContext(ioDispatcher) {
-        positions(dataStore.data.first())
-    }
-
-    internal suspend fun storePosition(
-        id: String,
-        position: ReadingPosition?,
-        pending: Boolean,
-        expected: Long? = null,
-    ) = withContext(ioDispatcher) {
-        dataStore.edit { prefs ->
-            val rows = positions(prefs).toMutableMap()
-            val current = rows[id]
-            if (expected != null && current?.position?.recordedAt != expected) return@edit
-            if (expected == null && !pending && current?.pending == true) return@edit
-            // Acknowledgements use server time. Only compare edits from the same clock.
-            if (expected == null && position != null && current?.pending == pending &&
-                (current.position.recordedAt ?: 0) > (position.recordedAt ?: 0)
-            ) return@edit
-            rows.remove(id)
-            if (position != null) rows[id] = Bookmark(position, pending)
-            val synced = rows.filterValues { !it.pending }.keys
-            for (old in synced.take((synced.size - 500).coerceAtLeast(0))) rows.remove(old)
-            prefs[KEY_READING_POSITIONS] = Json.encodeToString(rows)
-        }
-        Unit
     }
 
     private fun decodeProductAnalyticsEvents(value: String?): List<ProductAnalyticsEvent> =

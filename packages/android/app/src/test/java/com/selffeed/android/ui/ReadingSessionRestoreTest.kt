@@ -98,7 +98,7 @@ class ReadingSessionRestoreTest {
             val next = articles(recreated)
             next.restoreReadingSession(session)
             next.setAutoMarkReadMode("on_open")
-            next.onReadingFinished(detail.id)
+            next.onArticleDisplayed(detail.id)
             runCurrent()
             assertFalse("Restoring the reader must respect the manual unread choice", stored.isRead)
             next.closeArticle()
@@ -109,10 +109,8 @@ class ReadingSessionRestoreTest {
             )))
             next.openArticle(detail.id)
             runCurrent()
-            next.onReadingFinished(detail.id)
-            runCurrent()
             assertFalse("Reopening the article must also preserve the restored choice", stored.isRead)
-            coVerify(exactly = 0) { repository.markRead(detail.id, true, "auto_open") }
+            coVerify(exactly = 0) { repository.markRead(detail.id, true, any()) }
         } finally {
             recreated.destroy()
         }

@@ -209,7 +209,7 @@ data class SelfFeedAppActions(
         )
     },
     val onReaderPageChanged: (String) -> Unit = {},
-    val onArticleDisplayed: (String) -> Unit = {},
+    val onArticleDisplayed: (String) -> Unit,
     val onArticleCompleted: (String) -> Unit = {},
     val onCloseArticle: () -> Unit,
     val onToggleRead: (String, Boolean) -> Unit,
@@ -257,7 +257,6 @@ fun SelfFeedApp(
     val context = androidx.compose.ui.platform.LocalContext.current
     val customTabsPrewarmer = LocalCustomTabsPrewarmer.current
     val activeTab = state.chrome.activeTab
-    val controls = LocalReadingControls.current
     val selectedArticle = state.articles.selectedArticle
     val readerVisible = selectedArticle != null && activeTab in setOf(HomeTab.ARTICLES, HomeTab.SAVED)
     val selectedFeedId = state.articles.selectedFeedId
@@ -266,7 +265,6 @@ fun SelfFeedApp(
     var confirmMarkAllRead by rememberSaveable { mutableStateOf(false) }
     var showReaderTypographySheet by remember { mutableStateOf(false) }
     LaunchedEffect(selectedArticle?.id) {
-        controls?.finishedId = null
         if (selectedArticle == null) showReaderTypographySheet = false
     }
     val markedUnreadMessage = stringResource(R.string.article_marked_unread)
@@ -294,11 +292,9 @@ fun SelfFeedApp(
             }
         }
     }
-    val toggleReadWithUndo: (String, Boolean) -> Unit = remember(actions, offerUnreadUndo, controls) {
+    val toggleReadWithUndo: (String, Boolean) -> Unit = remember(actions, offerUnreadUndo) {
         { articleId, read ->
             actions.onToggleRead(articleId, read)
-            controls?.finishedId = articleId.takeIf { read }
-            if (read) controls?.finish(articleId)
             if (shouldOfferUnreadUndo(read)) offerUnreadUndo(articleId)
         }
     }
@@ -373,6 +369,7 @@ fun SelfFeedApp(
     var expanded by remember(selectedFeedId, selectedCategoryId, state.articles.savedOnly) {
         mutableStateOf(emptySet<String>())
     }
+    val controls = LocalReadingControls.current
     val coverage = if (state.articles.savedOnly && controls != null) {
         controls.coverage.collectAsStateWithLifecycle(initialValue = SavedCoverage(emptySet(), 0)).value
     } else null
@@ -395,8 +392,7 @@ fun SelfFeedApp(
             {
                 Column {
                     if (selectedFeedId == null && selectedCategoryId == null) {
-                        HistoryPanel(controls, reading, state.isOnline, selectedArticle?.id,
-                            markRead = { actions.onToggleRead(it, true) }, open = actions.onOpenArticle)
+                        HistoryPanel(controls, state.isOnline, actions.onOpenArticle)
                     }
                     if (state.isOnline && reading.olderDays > 0) OlderReadButton(selectedFeedId, selectedCategoryId)
                 }
@@ -596,16 +592,12 @@ fun SelfFeedApp(
             onRetryFeedSync = actions.onRetryFeedSync,
         )
     }
-    val articleActions = remember(actions, offerUnreadUndo, controls) {
+    val articleActions = remember(actions, offerUnreadUndo) {
         ArticleTabActions(
             onRefresh = actions.onRefreshArticles,
             onOpenArticle = actions.onOpenArticle,
             onOpenArticleFromQueue = actions.onOpenArticleFromQueue,
-            onToggleRead = { id, read ->
-                actions.onToggleRead(id, read)
-                // A list swipe must not add an unopened story to reading history.
-                if (read && controls != null && controls.historyEntries.any { it.id == id }) controls.finish(id)
-            },
+            onToggleRead = actions.onToggleRead,
             onToggleSaved = actions.onToggleSaved,
             onMarkedUnread = offerUnreadUndo,
             onArticleSnapshot = actions.onArticleSnapshot,

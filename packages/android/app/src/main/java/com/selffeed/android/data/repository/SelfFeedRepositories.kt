@@ -1,9 +1,7 @@
 package com.selffeed.android.data.repository
 
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.network.OlderReadResult
-import com.selffeed.android.network.PositionResult
 import com.selffeed.android.network.CategoryOrderUpdate
 import androidx.paging.PagingData
 import com.selffeed.android.data.AppResult
@@ -143,7 +141,7 @@ data class SavedCoverage(val availableIds: Set<String>, val total: Int) {
 }
 
 interface ArticleRepository {
-    suspend fun position(id: String, position: ReadingPosition? = null): AppResult<PositionResult>
+    suspend fun recordArticleOpen(id: String): AppResult<Unit>
     suspend fun readingHistory(): AppResult<List<HistoryEntry>>
     suspend fun undoRead(id: String): AppResult<UndoReadResult>
     suspend fun olderRead(request: OlderReadRequest): AppResult<OlderReadResult>

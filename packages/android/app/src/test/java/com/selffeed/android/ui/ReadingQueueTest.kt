@@ -1,9 +1,7 @@
 package com.selffeed.android.ui
 
 import com.selffeed.android.network.ArticleListItem
-import com.selffeed.android.network.ReadingPosition
 import com.selffeed.android.network.ReadingSettings
-import com.selffeed.android.ui.components.ParagraphAnchors
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -53,16 +51,5 @@ class ReadingQueueTest {
         assertEquals(listOf("Ada"), settings.activeAt(100).mutedAuthors)
         assertEquals(emptyList<String>(), settings.activeAt(105).mutedAuthors)
         assertEquals(emptyMap<String, Long>(), settings.activeAt(105).muteUntil)
-    }
-
-    @Test
-    fun `paragraph anchors survive reflow with fraction fallback for text only`() {
-        val layout = ParagraphAnchors().apply { bodyTop = 100; tops = intArrayOf(0, 120, 250) }
-        val saved = layout.position(250, 500)
-        assertEquals(ReadingPosition(0.5, "android", 1), saved)
-        layout.tops = intArrayOf(0, 350, 600)
-        assertEquals(450, layout.offset(saved, 1200))
-        layout.tops = intArrayOf()
-        assertEquals(600, layout.offset(saved, 1200))
     }
 }

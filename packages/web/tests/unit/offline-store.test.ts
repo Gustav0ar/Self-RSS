@@ -4,8 +4,8 @@ import { QueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearTokens, setTokens } from '../../src/lib/api';
 import { offlineRevisionsKey, putOfflineValue, readOfflineValue } from '../../src/lib/offline-idb';
+import { flushArticleOpens, recordArticleOpen } from '../../src/lib/offline-opens';
 import { REVISION_HISTORY_LIMIT } from '../../src/lib/offline-outbox';
-import { flushPositions, loadPosition, savePosition } from '../../src/lib/offline-positions';
 import {
 	clearOfflineState,
 	flushOfflineArticleMutations,
@@ -16,7 +16,6 @@ import {
 	loadOfflineUser,
 	persistQueryClient,
 	queueArticleStateMutation,
-	readingSession,
 	readOfflineSnapshot,
 	restoreOfflineArticle,
 	restoreQueryClient,
@@ -74,62 +73,27 @@ afterEach(async () => {
 	await clearDatabase();
 });
 
-it('resumes the latest offline position and only syncs it for its owner, even with clock skew', async () => {
+it('syncs offline opens once and only for the account that opened the article', async () => {
 	const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
 	const fetchMock = vi
 		.spyOn(globalThis, 'fetch')
-		.mockResolvedValueOnce(
-			Response.json({ data: { position: { fraction: 0.7, device: 'web', recordedAt: 180 } } }),
-		);
+		.mockResolvedValue(Response.json({ data: { success: true } }));
 	setOfflineSessionUser('reader');
-	await savePosition(readingSession(), 'article', {
-		fraction: 0.2,
-		device: 'web',
-		recordedAt: 100,
-	});
-	const latest = { fraction: 0.7, device: 'web' as const, recordedAt: 200 };
-	await savePosition(readingSession(), 'article', latest);
-	expect(await loadPosition(readingSession(), 'article', new AbortController().signal)).toEqual(
-		latest,
-	);
+	await recordArticleOpen('article');
+	await recordArticleOpen('article');
 	setOfflineSessionUser('other');
 	online.mockReturnValue(true);
-	await flushPositions();
+	await flushArticleOpens();
 	expect(fetchMock).not.toHaveBeenCalled();
 	setOfflineSessionUser('reader');
-	fetchMock.mockResolvedValueOnce(Response.json({ data: { position: null } }));
-	await flushPositions();
-	await flushPositions();
-	expect(fetchMock).toHaveBeenCalledTimes(2);
-	expect(String(fetchMock.mock.calls[1]?.[0])).toContain('/articles/open');
-	expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
-		method: 'PATCH',
-		body: JSON.stringify(latest),
+	await flushArticleOpens();
+	await flushArticleOpens();
+	expect(fetchMock).toHaveBeenCalledTimes(1);
+	expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/articles/open');
+	expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+		articleId: 'article',
+		openedAt: expect.any(Number),
 	});
-	online.mockReturnValue(false);
-	const slowClock = { ...latest, fraction: 0.9, recordedAt: 150 };
-	await savePosition(readingSession(), 'article', slowClock);
-	expect(await loadPosition(readingSession(), 'article', new AbortController().signal)).toEqual(
-		slowClock,
-	);
-});
-
-it('isolates rejected progress and preserves a 404 from a server without position routes', async () => {
-	setOfflineSessionUser('reader');
-	const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
-	for (const id of ['old-server', 'invalid', 'good'])
-		await savePosition(readingSession(), id, { device: 'web', fraction: 0.5 });
-	const requests = vi
-		.spyOn(globalThis, 'fetch')
-		.mockResolvedValueOnce(Response.json({ error: { code: 'NOT_FOUND' } }, { status: 404 }))
-		.mockResolvedValueOnce(Response.json({ error: { code: 'BAD_REQUEST' } }, { status: 400 }))
-		.mockResolvedValue(Response.json({ data: { position: null } }));
-	online.mockReturnValue(true);
-	await flushPositions();
-	expect(requests).toHaveBeenCalledTimes(3);
-	await flushPositions();
-	expect(requests).toHaveBeenCalledTimes(4);
-	expect(String(requests.mock.calls[3]?.[0])).toContain('/old-server/position');
 });
 
 describe('offline article mutation outbox', () => {

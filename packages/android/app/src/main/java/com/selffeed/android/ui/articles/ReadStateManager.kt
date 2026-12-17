@@ -221,6 +221,6 @@ class ReadStateManager @Inject constructor(private val repository: ArticleReposi
 }
 
 enum class ReadStateChangeSource(val apiValue: String) {
-    Manual("manual"), AutoOpen("auto_open");
+    Manual("manual"), AutoNavigate("auto_navigate"), AutoOpen("auto_open");
     val isAutomatic: Boolean get() = this != Manual
 }

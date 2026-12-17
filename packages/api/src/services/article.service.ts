@@ -1,8 +1,4 @@
-import type {
-	ArticleStateLookupResponse,
-	OlderReadInput,
-	ReadingPosition,
-} from '@self-feed/shared';
+import type { ArticleStateLookupResponse, OlderReadInput } from '@self-feed/shared';
 import type Redis from 'ioredis';
 import { CacheKeys, CacheTTL } from '../db/redis.js';
 import { AppError } from '../middleware/errors.js';
@@ -442,12 +438,10 @@ export class ArticleService {
 		return { count, feedIds };
 	}
 
-	async readingPosition(userId: string, articleId: string, position?: ReadingPosition | number) {
+	async recordOpen(userId: string, articleId: string, openedAt: number) {
 		if (!(await this.articleRepo.findRefForUser(userId, articleId)))
 			throw new AppError('ARTICLE_NOT_FOUND', 'Article not found', 404);
-		if (typeof position === 'number')
-			return this.articleRepo.activity.opened(userId, articleId, position);
-		return { position: this.articleRepo.activity.readingPosition(userId, articleId, position) };
+		this.articleRepo.activity.opened(userId, articleId, openedAt);
 	}
 
 	async markOlderRead(userId: string, input: OlderReadInput, clientId: string | null) {

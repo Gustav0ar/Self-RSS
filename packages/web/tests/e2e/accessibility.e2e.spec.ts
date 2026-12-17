@@ -99,12 +99,7 @@ test('populated reader has no serious or critical axe violations', async ({ page
 	await loginThroughUi(page);
 	await page.getByRole('button', { name: /Alpha Launch/ }).click();
 	await expect(page.getByRole('heading', { name: 'Alpha Launch' })).toBeVisible();
-	const markRead = page.getByRole('button', { name: 'Mark read', exact: true });
-	await expect(markRead).toBeVisible();
-	expect(readStateWrites).toBe(0);
-	await markRead.click();
 	await expect.poll(() => readStateWrites).toBe(1);
-	await expect(page.getByRole('button', { name: 'Mark unread', exact: true })).toBeVisible();
 	await expectNoSeriousAccessibilityViolations(page, testInfo, 'populated-reader');
 });
 

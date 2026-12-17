@@ -1,4 +1,3 @@
-import type { ReadingPosition } from '@self-feed/shared';
 import {
 	type AnySQLiteColumn,
 	index,
@@ -24,7 +23,8 @@ export function createArticleStateTables(users: ReferenceTable, articles: Refere
 				.notNull()
 				.references(() => articles.id, { onDelete: 'cascade' }),
 			openedAt: integer('opened_at'),
-			position: text('position', { mode: 'json' }).$type<ReadingPosition>(),
+			// Legacy values stay in place for existing accounts. New opens only set openedAt.
+			position: text('position', { mode: 'json' }),
 			readRevision: integer('read_revision').notNull().default(0),
 			savedRevision: integer('saved_revision').notNull().default(0),
 			updatedAt: integer('updated_at', { mode: 'timestamp' })

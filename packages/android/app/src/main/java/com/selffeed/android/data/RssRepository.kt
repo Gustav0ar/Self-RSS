@@ -3,8 +3,6 @@ package com.selffeed.android.data
 import com.selffeed.android.network.HistoryEntry
 import com.selffeed.android.network.UndoReadResult
 import com.selffeed.android.network.ReadingSettings
-import com.selffeed.android.network.ReadingPosition
-import com.selffeed.android.network.PositionResult
 import com.selffeed.android.network.OlderReadRequest
 import com.selffeed.android.data.repository.ArticleMutationReceipt
 import com.selffeed.android.data.repository.LocalArticleState
@@ -1147,30 +1145,19 @@ class RssRepository @Inject constructor(
     suspend fun markRead(articleId: String, read: Boolean): AppResult<ArticleMutationReceipt> =
         markRead(articleId, read, source = "manual")
 
-    override suspend fun position(id: String, position: ReadingPosition?) = safeCall { session ->
-        if (position != null) {
-            val stamped = position.copy(recordedAt = System.currentTimeMillis())
-            account.commit(session) { sessionStore.storePosition(id, stamped, pending = true) }
-            scheduleArticleStateDelivery(positions = true)
-            PositionResult(stamped)
-        } else {
-            val cached = account.commit(session) { sessionStore.readingPositions()[id] }
-            val at = System.currentTimeMillis()
-            if (networkMonitor.online.value && cached?.pending != true) {
-                try {
-                    val response = articleRemote.position(id, null, session)
-                    account.commit(session) { sessionStore.storePosition(id, response.position, pending = false) }
-                    return@safeCall response
-                } catch (_: IOException) {
-                    // Preserve the open even if this article is never scrolled.
-                } catch (error: HttpException) {
-                    if (error.code() == 401) throw error
-                }
+    override suspend fun recordArticleOpen(id: String) = safeCall { session ->
+        val at = System.currentTimeMillis()
+        if (networkMonitor.online.value) {
+            try {
+                return@safeCall articleRemote.recordOpen(id, at, session)
+            } catch (_: IOException) {
+                // Queue the open if connectivity changed during the request.
+            } catch (error: HttpException) {
+                if (error.code() !in setOf(408, 425, 429) && error.code() < 500) throw error
             }
-            account.commit(session) { sessionStore.recordOpen(id, at) }
-            scheduleArticleStateDelivery(positions = true)
-            PositionResult(cached?.position)
         }
+        account.commit(session) { sessionStore.recordOpen(id, at) }
+        scheduleArticleStateDelivery(opens = true)
     }
 
     private fun HttpException.deletedArticle(): Boolean = code() == 404 && runCatching {
@@ -1178,26 +1165,9 @@ class RssRepository @Inject constructor(
             .optJSONObject("error")?.optString("code") == "ARTICLE_NOT_FOUND"
     }.getOrDefault(false)
 
-    suspend fun flushReadingActivity() = safeCall { session -> drainPositions(session) } is AppResult.Success
+    suspend fun flushReadingActivity() = safeCall { session -> drainOpens(session) } is AppResult.Success
 
-    private suspend fun drainPositions(session: ApiSession) {
-        val rows = account.commit(session) { sessionStore.readingPositions() }
-        for ((id, entry) in rows) {
-            if (!entry.pending) continue
-            val latest = try {
-                articleRemote.position(id, entry.position, session).position
-            } catch (error: HttpException) {
-                when {
-                    error.deletedArticle() -> null
-                    error.code() == 404 -> continue // An older server may not have this route.
-                    error.code() in setOf(401, 408, 425, 429) || error.code() >= 500 -> throw error
-                    else -> entry.position // A rejected entry must not block independent articles.
-                }
-            }
-            account.commit(session) {
-                sessionStore.storePosition(id, latest, pending = false, expected = entry.position.recordedAt)
-            }
-        }
+    private suspend fun drainOpens(session: ApiSession) {
         for ((id, at) in account.commit(session) { sessionStore.pendingOpens() }) {
             try {
                 articleRemote.recordOpen(id, at, session)
@@ -1216,15 +1186,11 @@ class RssRepository @Inject constructor(
     }
 
     override suspend fun readingHistory() = safeReadCall { session ->
-        val remote = if (networkMonitor.online.value) articleRemote.readingHistory(session) else null
+        if (!networkMonitor.online.value) return@safeReadCall account.commit(session) { historyCache }
+        val entries = articleRemote.readingHistory(session)
         account.commit(session) {
-            // A refresh can finish before the background worker delivers a completion.
-            val positions = sessionStore.readingPositions()
-            historyCache = (remote ?: historyCache).map { entry ->
-                val local = positions[entry.id]
-                if (local?.pending == true) entry.copy(position = local.position) else entry
-            }
-            historyCache
+            historyCache = entries
+            entries
         }
     }
 
@@ -1791,12 +1757,12 @@ class RssRepository @Inject constructor(
         }
     }
 
-    private fun scheduleArticleStateDelivery(downloadSaved: Boolean = false, retryFailed: Boolean = false, positions: Boolean = false) {
+    private fun scheduleArticleStateDelivery(downloadSaved: Boolean = false, retryFailed: Boolean = false, opens: Boolean = false) {
         // The application owns scheduling after Room accepts the edit. A slow
         // WorkManager query must not hold the caller's durable receipt.
         refreshScope.launch {
             try {
-                ArticleStateSyncWorker.kickOnce(imageRequestContext, positions = positions)
+                ArticleStateSyncWorker.kickOnce(imageRequestContext, opens = opens)
                 if (downloadSaved) ArticleStateSyncWorker.kickOnce(imageRequestContext, downloadSaved = true, retryFailed = retryFailed)
             } catch (error: CancellationException) {
                 throw error

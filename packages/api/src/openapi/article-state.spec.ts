@@ -8,7 +8,7 @@ import { apiDataArrayRef, apiDataRef, bearerSecurity, json } from './helpers';
 export const articleStateSchemas = {
 	ReadingHistoryEntry: {
 		type: 'object',
-		required: ['id', 'title', 'feedTitle', 'position', 'openedAt'],
+		required: ['id', 'title', 'feedTitle', 'openedAt'],
 		properties: {
 			id: { type: 'string', format: 'uuid' },
 			title: { type: 'string' },
@@ -16,7 +16,6 @@ export const articleStateSchemas = {
 			author: { type: ['string', 'null'] },
 			excerpt: { type: ['string', 'null'] },
 			openedAt: { type: 'integer', format: 'int64' },
-			position: { oneOf: [{ $ref: '#/components/schemas/ReadingPosition' }, { type: 'null' }] },
 		},
 	},
 	UndoReadResult: {
@@ -25,27 +24,6 @@ export const articleStateSchemas = {
 		properties: {
 			count: { type: 'integer' },
 			feedIds: { type: 'array', items: { type: 'string', format: 'uuid' } },
-		},
-	},
-	ReadingPosition: {
-		type: 'object',
-		required: ['fraction', 'device'],
-		properties: {
-			fraction: { type: 'number', minimum: 0, maximum: 1 },
-			recordedAt: {
-				type: 'integer',
-				description:
-					'Time of the scroll in Unix milliseconds. Older deliveries cannot rewind a newer position.',
-			},
-			paragraph: { type: 'integer', minimum: 0, maximum: 100000 },
-			device: { type: 'string', enum: ['web', 'android'] },
-		},
-	},
-	ReadingPositionResult: {
-		type: 'object',
-		required: ['position'],
-		properties: {
-			position: { oneOf: [{ $ref: '#/components/schemas/ReadingPosition' }, { type: 'null' }] },
 		},
 	},
 	OlderReadResult: {
@@ -175,14 +153,6 @@ const clientTime = {
 	description: 'Device time at dispatch in Unix milliseconds for correcting clock skew.',
 	schema: { type: 'integer', format: 'int64' },
 };
-const positionOperation = {
-	tags: ['Articles'],
-	security: bearerSecurity,
-	parameters: [
-		{ in: 'path', name: 'articleId', required: true, schema: { type: 'string', format: 'uuid' } },
-	],
-	responses: { '200': json(apiDataRef('#/components/schemas/ReadingPositionResult')) },
-};
 export const articleStatePaths = {
 	'/articles/history': {
 		get: {
@@ -194,9 +164,16 @@ export const articleStatePaths = {
 	},
 	'/articles/open': {
 		post: {
-			...positionOperation,
+			tags: ['Articles'],
+			security: bearerSecurity,
 			parameters: [clientTime],
-			summary: 'Record an explicit open and return the reading position',
+			summary: 'Record an article open in reading history',
+			responses: {
+				'200': json({
+					type: 'object',
+					properties: { data: { type: 'object', properties: { success: { type: 'boolean' } } } },
+				}),
+			},
 			requestBody: {
 				required: true,
 				...json({
@@ -224,15 +201,6 @@ export const articleStatePaths = {
 				}),
 			},
 			responses: { '200': json(apiDataRef('#/components/schemas/UndoReadResult')) },
-		},
-	},
-	'/articles/{articleId}/position': {
-		get: { ...positionOperation, summary: 'Get the reader position for this account' },
-		patch: {
-			...positionOperation,
-			parameters: [...positionOperation.parameters, clientTime],
-			summary: 'Save the reader position',
-			requestBody: { required: true, ...json({ $ref: '#/components/schemas/ReadingPosition' }) },
 		},
 	},
 	'/articles/read-older': {
