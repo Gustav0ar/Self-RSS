@@ -806,13 +806,7 @@ class RssRepository @Inject constructor(
             }
         }
 
-        // Fast path: lock-free in-memory hit. ArticleDetail is immutable and MemoryCache is thread-safe.
-        runtime.getCached<ArticleDetail>("article:$articleId")?.let { cached ->
-            if (sessionStore.isCurrentSession(session)) {
-                runtime.recordCacheHit()
-                return@safeReadCall cached
-            }
-        }
+        cachedArticleDetail(articleId, session)?.let { return@safeReadCall it }
 
         // Return durable content immediately without blocking on background sync writes;
         // SQLite WAL serves concurrent readers while writes hold articleStateProjectionMutex.
@@ -864,9 +858,8 @@ class RssRepository @Inject constructor(
             return@safeReadCall cachedDetail
         }
 
-        // Cold path: nothing in memory or durable storage. Hit the network.
         try {
-            fetchAndStoreArticle(articleId, session)
+            fetchAndStoreArticle(articleId, session, recheckCache = true)
         } catch (e: Exception) {
             requireSessionForCachedRead(session, e)
             account.commit(session) { offlineReadStore.readArticleDetail(articleId) } ?: throw e
@@ -995,10 +988,26 @@ class RssRepository @Inject constructor(
             fetchAndStoreArticle(articleId, session)
         }
 
-    private suspend fun fetchAndStoreArticle(articleId: String, session: ApiSession): ArticleDetail {
+    private fun cachedArticleDetail(articleId: String, session: ApiSession): ArticleDetail? {
+        val cached = runtime.getCached<ArticleDetail>("article:$articleId") ?: return null
+        if (!sessionStore.isCurrentSession(session)) return null
+        runtime.recordCacheHit()
+        return cached
+    }
+
+    private suspend fun fetchAndStoreArticle(
+        articleId: String,
+        session: ApiSession,
+        recheckCache: Boolean = false,
+    ): ArticleDetail {
         val key = session to articleId
         val load = synchronized(articleLoadsLock) {
             articleLoads.getOrPut(key) {
+                // A prefetch can finish and leave articleLoads while Room returns a miss.
+                // Only ordinary reads may reuse that result. Refreshes still need the network.
+                if (recheckCache && articleId !in staleArticleDetails) {
+                    cachedArticleDetail(articleId, session)?.let { return it }
+                }
                 ArticleLoad(refreshScope.async(start = CoroutineStart.LAZY) {
                     account.withSession(session) { fetchArticleDetail(articleId, session) }
                 })
