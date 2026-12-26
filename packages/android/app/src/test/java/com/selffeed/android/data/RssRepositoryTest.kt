@@ -2,11 +2,13 @@ package com.selffeed.android.data
 
 import android.content.Context
 import androidx.lifecycle.SavedStateHandle
+import androidx.paging.PagingSource
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.WorkerParameters
 import coil3.ImageLoader
 import com.selffeed.android.data.local.LocalStore
+import com.selffeed.android.data.local.LocalTables
 import com.selffeed.android.data.local.OfflineReadStore
 import com.selffeed.android.data.remote.ArticleRemoteDataSource
 import com.selffeed.android.data.remote.AuthRemoteDataSource
@@ -330,16 +332,9 @@ class RssRepositoryTest {
             started.await()
             assertTrue(repository.deleteFeed("f-local") is AppResult.Success)
             release.complete(Unit)
-            withContext(Dispatchers.Default) {
-                withTimeout(5_000) {
-                    presenter.loadStateFlow.first { it?.mediator?.refresh is androidx.paging.LoadState.NotLoading }
-                }
-            }
+            val articles = awaitStoredArticlePage(query)
             assertEquals(2, calls)
-            val page = localStore.articlePagingSource(query.remoteKey(), sessionStore.loadedSession()!!.ownerId).load(
-                androidx.paging.PagingSource.LoadParams.Refresh<Int>(null, 30, false),
-            ) as androidx.paging.PagingSource.LoadResult.Page<Int, ArticleListItem>
-            assertTrue(page.data.isEmpty())
+            assertTrue(articles.isEmpty())
         } finally {
             release.complete(Unit)
             collection.cancelAndJoin()
@@ -2168,6 +2163,20 @@ class RssRepositoryTest {
         assertEquals(false, localStore.discardSavedStateMutation(localStore.readPendingSavedStateMutations().single())?.effectiveState)
     }
 
+    private suspend fun awaitStoredArticlePage(query: ArticlePageQuery): List<ArticleListItem> {
+        val key = query.remoteKey()
+        // Paging can be idle before refresh. Room commits the key and rows together, even for an empty page.
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) {
+                database.invalidationTracker.createFlow(LocalTables.ARTICLE_REMOTE_KEYS)
+                    .first { localStore.readArticleRemoteKey(key) != null }
+            }
+        }
+        val source = localStore.articlePagingSource(key, sessionStore.loadedSession()!!.ownerId)
+        val page = source.load(PagingSource.LoadParams.Refresh(null, 30, false))
+        return (page as PagingSource.LoadResult.Page).data
+    }
+
     @Test
     fun `offline feed query uses cached articles from other lists without fetching`() = runTest {
         repository.prepareSession()
@@ -2182,15 +2191,7 @@ class RssRepositoryTest {
         }
         val collection = launch { repository.articlePagingData(query).collect { presenter.collectFrom(it) } }
         try {
-            withContext(Dispatchers.Default) {
-                withTimeout(5_000) {
-                    while (localStore.readArticleRemoteKey(query.remoteKey()) == null) kotlinx.coroutines.delay(10)
-                }
-            }
-            val page = localStore.articlePagingSource(query.remoteKey(), sessionStore.loadedSession()!!.ownerId).load(
-                androidx.paging.PagingSource.LoadParams.Refresh<Int>(null, 30, false),
-            ) as androidx.paging.PagingSource.LoadResult.Page<Int, ArticleListItem>
-            assertEquals(listOf("cached-feed"), page.data.map { it.id })
+            assertEquals(listOf("cached-feed"), awaitStoredArticlePage(query).map { it.id })
             coVerify(exactly = 0) { api.articles(any(), any(), any(), any(), any(), any(), any(), any()) }
             assertEquals(0L, localStore.readArticleRemoteKey(query.remoteKey())?.updatedAt)
         } finally { collection.cancelAndJoin() }
