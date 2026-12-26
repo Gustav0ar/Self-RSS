@@ -22,30 +22,32 @@ function articleListItemFromValue(value: unknown, articleId: string): ArticleLis
 	return null;
 }
 
+export function articleListItemFromDetail(detail: ArticleDetail): ArticleListItem {
+	return {
+		id: detail.id,
+		feedId: detail.feedId,
+		feedTitle: detail.feedTitle,
+		feedFaviconUrl: detail.feedFaviconUrl,
+		canonicalUrl: detail.canonicalUrl,
+		title: detail.title,
+		author: detail.author,
+		excerpt: detail.excerpt,
+		heroImageUrl: detail.heroImageUrl,
+		publishedAt: detail.publishedAt,
+		displayedAt: detail.publishedAt ?? detail.fetchedAt,
+		isRead: detail.isRead,
+		isSaved: detail.isSaved,
+		contentStatus: detail.contentStatus,
+		contentVersion: detail.contentVersion,
+	};
+}
+
 export function findCachedArticleListItem(
 	qc: QueryClient,
 	articleId: string,
 ): ArticleListItem | null {
 	const detail = qc.getQueryData<ArticleDetail>(articleQueryKey(articleId));
-	if (detail) {
-		return {
-			id: detail.id,
-			feedId: detail.feedId,
-			feedTitle: detail.feedTitle,
-			feedFaviconUrl: detail.feedFaviconUrl,
-			canonicalUrl: detail.canonicalUrl,
-			title: detail.title,
-			author: detail.author,
-			excerpt: detail.excerpt,
-			heroImageUrl: detail.heroImageUrl,
-			publishedAt: detail.publishedAt,
-			displayedAt: detail.publishedAt ?? detail.fetchedAt,
-			isRead: detail.isRead,
-			isSaved: detail.isSaved,
-			contentStatus: detail.contentStatus,
-			contentVersion: detail.contentVersion,
-		};
-	}
+	if (detail) return articleListItemFromDetail(detail);
 	const listQueries = (['articles', 'search'] as const)
 		.flatMap((root) => qc.getQueryCache().findAll({ queryKey: [root] }))
 		.sort((left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt);

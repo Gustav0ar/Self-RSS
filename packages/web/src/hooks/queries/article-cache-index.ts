@@ -102,10 +102,6 @@ export function getInfiniteArticleIndex(container: { pages: unknown[] }): Map<st
 	return map;
 }
 
-export function setInfiniteArticleIndex(target: object, index: Map<string, number>): void {
-	infiniteArticleIndex.set(target, index);
-}
-
 /** Fast O(1) read-state patch for an infinite-query pages container; returns `undefined` if a full scan is needed. */
 export function patchInfiniteArticleReadState(
 	value: { pages: unknown[] },
