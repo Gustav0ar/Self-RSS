@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ARTICLE_MUTATION_BATCH_LIMIT } from '../contracts/api.js';
+import { ARTICLE_DETAIL_BATCH_LIMIT, ARTICLE_MUTATION_BATCH_LIMIT } from '../contracts/api.js';
 
 export const markReadSchema = z.object({
 	read: z.boolean(),
@@ -96,8 +96,6 @@ export const ARTICLE_STATE_LOOKUP_LIMIT = 100;
 export const articleStateLookupSchema = z.object({
 	articleIds: z.array(z.string().uuid()).min(1).max(ARTICLE_STATE_LOOKUP_LIMIT),
 });
-
-export const ARTICLE_DETAIL_BATCH_LIMIT = 20;
 
 export const articleDetailBatchSchema = z.object({
 	articleIds: z.array(z.string().uuid()).min(1).max(ARTICLE_DETAIL_BATCH_LIMIT),

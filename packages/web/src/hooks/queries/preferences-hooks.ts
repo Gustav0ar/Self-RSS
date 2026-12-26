@@ -5,7 +5,7 @@ import type {
 	ReadingSettings,
 } from '@self-feed/shared';
 import { defaultReadingSettings } from '@self-feed/shared';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
 import { normalizeAutoMarkReadPreference, writeArticleListPrefHint } from '@/lib/preferences';
@@ -41,15 +41,17 @@ function normalizePreferences(prefs: Preferences): Preferences {
 	};
 }
 
+export const preferencesQuery = queryOptions({
+	queryKey: ['preferences'],
+	queryFn: ({ signal }) =>
+		apiFetch<ApiResponse<Preferences>>('/preferences', { signal }).then((r) => {
+			writeArticleListPrefHint(r.data);
+			return r.data;
+		}),
+});
+
 export function usePreferences() {
-	return useQuery({
-		queryKey: ['preferences'],
-		queryFn: ({ signal }) =>
-			apiFetch<ApiResponse<Preferences>>('/preferences', { signal }).then((r) => {
-				writeArticleListPrefHint(r.data);
-				return r.data;
-			}),
-	});
+	return useQuery(preferencesQuery);
 }
 
 export function useUpdatePreferences() {

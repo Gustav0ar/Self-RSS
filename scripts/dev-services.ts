@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
-import { spawnService, stopService } from './service-process.js';
+import { spawnService, stopService, waitForHttp } from './service-process.js';
 
 const children = new Set<ChildProcess>();
 let shutdown: Promise<void> | undefined;
@@ -17,30 +17,6 @@ function run(name: string, args: string[]) {
 function stopAll(signal: NodeJS.Signals = 'SIGTERM') {
 	shutdown ??= Promise.all([...children].map((child) => stopService(child, signal))).then(() => {});
 	return shutdown;
-}
-
-function sleep(ms: number) {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitForHttp(url: string, child: ChildProcess, timeoutMs = 60_000) {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		if (child.exitCode !== null || child.signalCode !== null) {
-			throw new Error(`API exited before becoming healthy (${url})`);
-		}
-
-		try {
-			const response = await fetch(url);
-			if (response.ok) return;
-		} catch {
-			// The server is still starting.
-		}
-
-		await sleep(500);
-	}
-
-	throw new Error(`Timed out waiting for ${url}`);
 }
 
 async function main() {

@@ -11,10 +11,10 @@ function parseEnvFile(path: string): Record<string, string> {
 		const env: Record<string, string> = {};
 		for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
 			const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)?\s*$/);
-			if (!match) continue;
+			if (!match?.[1]) continue;
 
-			const [, key, rawValue = ''] = match;
-			let value = rawValue.trim();
+			const key = match[1];
+			let value = match[2]?.trim() ?? '';
 			if (
 				(value.startsWith('"') && value.endsWith('"')) ||
 				(value.startsWith("'") && value.endsWith("'"))
@@ -42,7 +42,7 @@ function buildComposeEnv(): NodeJS.ProcessEnv {
 	return env;
 }
 
-function getComposeCommand(): string[] {
+function getComposeCommand(): [string, ...string[]] {
 	if (commandExists('podman')) {
 		return ['podman', 'compose', '-f', 'compose.yaml'];
 	}
@@ -56,12 +56,11 @@ function getComposeCommand(): string[] {
 }
 
 try {
-	const args = process.argv.slice(2);
-	const composeCmd = getComposeCommand();
-	const binary = composeCmd[0];
-	const fullArgs = [...composeCmd.slice(1), ...args];
-
-	const result = spawnSync(binary, fullArgs, { env: buildComposeEnv(), stdio: 'inherit' });
+	const [binary, ...prefix] = getComposeCommand();
+	const result = spawnSync(binary, [...prefix, ...process.argv.slice(2)], {
+		env: buildComposeEnv(),
+		stdio: 'inherit',
+	});
 	process.exit(result.status ?? 0);
 } catch (error) {
 	console.error(error instanceof Error ? error.message : String(error));

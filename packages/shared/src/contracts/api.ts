@@ -176,6 +176,7 @@ export type ArticleStateSnapshot = Required<
 	Pick<ArticleListItem, 'id' | 'isRead' | 'isSaved' | 'readRevision' | 'savedRevision'>
 >;
 
+export const ARTICLE_DETAIL_BATCH_LIMIT = 20;
 export const ARTICLE_MUTATION_BATCH_LIMIT = 20;
 
 export interface ArticleStateMutationResponse {

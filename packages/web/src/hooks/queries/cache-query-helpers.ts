@@ -9,7 +9,6 @@ export interface ArticleQueryParams {
 	savedOnly?: boolean;
 	sort?: 'latest' | 'oldest';
 	limit?: number;
-	cursor?: string;
 }
 
 export function infiniteArticleQueryKey(params: ArticleQueryParams) {

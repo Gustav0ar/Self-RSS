@@ -3,6 +3,8 @@ node_modules
 dist
 **/dist
 coverage
+packages/web/test-results
+packages/web/playwright-report
 .git
 .claude
 .env

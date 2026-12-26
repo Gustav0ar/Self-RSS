@@ -1,29 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import { type APIRequestContext, expect, type Page, type TestInfo, test } from '@playwright/test';
+import { expect, type Page, type TestInfo, test } from '@playwright/test';
 
-const apiBaseUrl = process.env.PLAYWRIGHT_API_BASE_URL ?? 'http://127.0.0.1:3100/api/v1';
-
-async function loginThroughUi(page: Page, email = 'reader@example.com') {
-	await page.goto('/');
-	await page.getByLabel('Email').fill(email);
-	await page.getByLabel('Password').fill('password123');
-	await page.getByRole('button', { name: 'Sign In' }).click();
-	await expect(page.getByText('All Feeds')).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
-}
-
-async function ensureRegistrationUnlocked(request: APIRequestContext) {
-	const login = await request.post(`${apiBaseUrl}/auth/login`, {
-		data: { email: 'admin@example.com', password: 'password123' },
-	});
-	expect(login.ok()).toBeTruthy();
-	const body = await login.json();
-	const update = await request.patch(`${apiBaseUrl}/admin/settings`, {
-		headers: { Authorization: `Bearer ${body.data.tokens.accessToken}` },
-		data: { registrationLocked: false },
-	});
-	expect(update.ok()).toBeTruthy();
-}
+import { loginThroughUi, setRegistrationLocked } from './helpers';
 
 async function expectNoSeriousAccessibilityViolations(
 	page: Page,
@@ -75,7 +53,7 @@ test('empty onboarding has no serious or critical axe violations', async ({
 	page,
 	request,
 }, testInfo) => {
-	await ensureRegistrationUnlocked(request);
+	await setRegistrationLocked(request, false);
 	const email = `axe-empty-${Date.now()}@example.com`;
 	await page.goto('/');
 	await page.getByRole('button', { name: 'Register' }).click();

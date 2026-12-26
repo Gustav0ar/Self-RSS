@@ -356,36 +356,6 @@ export async function readBootstrapRecords(
 	});
 }
 
-export async function readOfflinePair<A, B>(
-	keyA: string,
-	keyB: string,
-): Promise<[A | null, B | null]> {
-	const database = await openOfflineDatabase();
-	if (!database) {
-		return [
-			(memoryFallbackStore.get(keyA) as A | undefined) ?? null,
-			(memoryFallbackStore.get(keyB) as B | undefined) ?? null,
-		];
-	}
-	return new Promise((resolve) => {
-		let transaction: IDBTransaction;
-		try {
-			transaction = database.transaction(OFFLINE_STORE_NAME, 'readonly');
-		} catch {
-			resetPooledDb(database);
-			resolve([null, null]);
-			return;
-		}
-		const store = transaction.objectStore(OFFLINE_STORE_NAME);
-		const reqA = store.get(keyA);
-		const reqB = store.get(keyB);
-		transaction.oncomplete = () =>
-			resolve([(reqA.result as A | undefined) ?? null, (reqB.result as B | undefined) ?? null]);
-		transaction.onerror = () => resolve([null, null]);
-		transaction.onabort = transaction.onerror;
-	});
-}
-
 export async function updateOfflineValue<T>(
 	key: string,
 	update: (current: T | null) => T | null,

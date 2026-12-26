@@ -43,8 +43,16 @@ describe('production service worker source', () => {
 		});
 		await new Promise<void>((waitUntil) => handleInstall({ waitUntil }));
 		expect(addAll).toHaveBeenCalledWith([
-			expect.objectContaining({ url: `${origin}/index.html`, integrity: 'sha256-index' }),
-			expect.objectContaining({ url: `${origin}/assets/one.js`, integrity: 'sha256-one' }),
+			expect.objectContaining({
+				url: `${origin}/index.html`,
+				integrity: 'sha256-index',
+				cache: 'reload',
+			}),
+			expect.objectContaining({
+				url: `${origin}/assets/one.js`,
+				integrity: 'sha256-one',
+				cache: 'default',
+			}),
 		]);
 		function load(path: string, mode: RequestMode) {
 			return new Promise<string>((respondWith) =>

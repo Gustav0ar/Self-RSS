@@ -7,16 +7,7 @@ import {
 	test,
 } from '@playwright/test';
 
-const apiBaseUrl = process.env.PLAYWRIGHT_API_BASE_URL ?? 'http://127.0.0.1:3100/api/v1';
-let cachedAdminAccessToken: string | null = null;
-
-async function loginThroughApi(request: APIRequestContext, email: string, password: string) {
-	const response = await request.post(`${apiBaseUrl}/auth/login`, {
-		data: { email, password },
-	});
-	expect(response.ok()).toBeTruthy();
-	return response.json();
-}
+import { apiBaseUrl, loginThroughApi, loginThroughUi, setRegistrationLocked } from './helpers';
 
 async function registerWithTransientRetry(
 	request: APIRequestContext,
@@ -38,57 +29,20 @@ async function registerWithTransientRetry(
 	return response;
 }
 
-async function setRegistrationLocked(request: APIRequestContext, locked: boolean) {
-	if (!cachedAdminAccessToken) {
-		const adminLogin = await loginThroughApi(request, 'admin@example.com', 'password123');
-		cachedAdminAccessToken = adminLogin.data.tokens.accessToken;
-	}
-
-	let response = await request.patch(`${apiBaseUrl}/admin/settings`, {
-		headers: {
-			Authorization: `Bearer ${cachedAdminAccessToken}`,
-		},
-		data: { registrationLocked: locked },
-	});
-
-	if (response.status() === 401) {
-		const adminLogin = await loginThroughApi(request, 'admin@example.com', 'password123');
-		cachedAdminAccessToken = adminLogin.data.tokens.accessToken;
-		response = await request.patch(`${apiBaseUrl}/admin/settings`, {
-			headers: {
-				Authorization: `Bearer ${cachedAdminAccessToken}`,
-			},
-			data: { registrationLocked: locked },
-		});
-	}
-
-	expect(response.ok()).toBeTruthy();
-}
-
 async function patchUserPreferences(
 	request: APIRequestContext,
 	email: string,
 	password: string,
 	preferences: Record<string, unknown>,
 ) {
-	const login = await loginThroughApi(request, email, password);
+	const token = await loginThroughApi(request, email, password);
 	const response = await request.patch(`${apiBaseUrl}/preferences`, {
 		headers: {
-			Authorization: `Bearer ${login.data.tokens.accessToken}`,
+			Authorization: `Bearer ${token}`,
 		},
 		data: preferences,
 	});
 	expect(response.ok()).toBeTruthy();
-}
-
-async function loginThroughUi(page: Page, email: string, password: string) {
-	await page.goto('/');
-	await page.getByLabel('Email').fill(email);
-	await page.getByLabel('Password').fill(password);
-	await page.getByRole('button', { name: 'Sign In' }).click();
-	// Wait for both the article list to load AND the authenticated UI to render
-	await expect(page.getByText('All Feeds')).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
 }
 
 interface DurableRefreshStatus {
@@ -262,7 +216,7 @@ test('all-feeds refresh shows its queue snapshot and follows it through completi
 		}
 	});
 
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	await expect.poll(() => latestReads).toBeGreaterThan(0);
 	const refreshButton = page.getByRole('button', { name: 'Refresh', exact: true });
 	await refreshButton.click();
@@ -304,7 +258,7 @@ test('an active backend refresh restores the loading state after page load', asy
 		});
 	});
 
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	await expect(page.getByText('Refresh queued')).toBeVisible();
 	const refreshButton = page.getByRole('button', { name: 'Refresh', exact: true });
@@ -410,7 +364,7 @@ test('selecting a failed feed does not retry it, while explicit refresh uses the
 		});
 	});
 
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	await page.getByRole('button', { name: 'Expand Failed sources' }).click();
 	await page.getByRole('button', { name: 'Failed Feed', exact: true }).click();
 	await expect(page.getByRole('heading', { name: 'Failed Feed' })).toBeVisible();
@@ -581,7 +535,7 @@ test('reader can toggle a read article back to unread', async ({ page, request }
 		hideRead: false,
 		defaultSort: 'latest',
 	});
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	// Open Alpha Launch — the seed auto-marks it read on open, so the
 	// button starts as "Mark unread".
@@ -730,7 +684,7 @@ test('rapid keyboard navigation keeps article reads and read-state writes availa
 });
 
 test('hide read toggle persists the user preference', async ({ page }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	// Toggle Unread on
 	const unreadToggle = page.getByRole('button', { name: 'Unread' });
@@ -749,7 +703,7 @@ test('sort toggle changes the order of articles in the list', async ({ page, req
 		hideRead: false,
 		defaultSort: 'latest',
 	});
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	// The toolbar starts on "Newest" sort.
 	const sortButton = page.getByRole('button', { name: 'Newest' });
@@ -768,7 +722,7 @@ test('sort toggle changes the order of articles in the list', async ({ page, req
 });
 
 test('user can sign out and the session is cleared', async ({ page }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	await page.getByRole('button', { name: 'Sign out' }).click();
 	await expect(page.getByText('Sign in to your account')).toBeVisible();
@@ -780,7 +734,7 @@ test('user can sign out and the session is cleared', async ({ page }) => {
 });
 
 test('failed server logout still clears the local offline session', async ({ page }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	await page.route('**/api/v1/auth/logout', async (route) => {
 		await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"down"}' });
 	});
@@ -795,7 +749,7 @@ test('failed server logout still clears the local offline session', async ({ pag
 });
 
 test('user can navigate to the stats panel from the top bar', async ({ page }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	const statsButton = page.getByRole('link', { name: 'Stats' });
 	await expect(statsButton).toBeVisible();
@@ -808,15 +762,11 @@ test('user can navigate to the stats panel from the top bar', async ({ page }) =
 test('article deep link renders the article even when not in the current scope', async ({
 	page,
 }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	// Fetch the article id from the API so we know it's a real id
 	const apiContext = page.context().request;
-	const me = await apiContext.post(`${apiBaseUrl}/auth/login`, {
-		data: { email: 'reader@example.com', password: 'password123' },
-	});
-	const { data: loginData } = await me.json();
-	const token = loginData.tokens.accessToken;
+	const token = await loginThroughApi(apiContext);
 	const articles = await apiContext.get(`${apiBaseUrl}/articles?limit=10`, {
 		headers: { Authorization: `Bearer ${token}` },
 	});
@@ -844,14 +794,14 @@ test('admin can lock and unlock registration via the API', async ({ request }) =
 });
 
 test('preferences panel shows the user email after sign in', async ({ page }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	// The top bar shows the username next to the sign-out button
 	await expect(page.getByText('reader@example.com')).toBeVisible();
 });
 
 test('preferences panel can be opened and closed', async ({ page }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	await page.getByRole('button', { name: 'Preferences' }).click();
 	await expect(page.getByRole('heading', { name: 'Preferences' })).toBeVisible();
@@ -906,8 +856,8 @@ test('reader read-state survives another tab upgrading the offline database', as
 	page,
 	request,
 }) => {
-	const { data } = await loginThroughApi(request, 'reader@example.com', 'password123');
-	const headers = { Authorization: `Bearer ${data.tokens.accessToken}` };
+	const token = await loginThroughApi(request);
+	const headers = { Authorization: `Bearer ${token}` };
 	const prefs = await request.patch(`${apiBaseUrl}/preferences`, {
 		headers,
 		data: { hideRead: false, defaultSort: 'latest', autoMarkReadMode: 'on_navigate' },
@@ -924,7 +874,7 @@ test('reader read-state survives another tab upgrading the offline database', as
 	});
 	expect(reset.ok()).toBeTruthy();
 	try {
-		await loginThroughUi(page, 'reader@example.com', 'password123');
+		await loginThroughUi(page);
 
 		// An old tab loses its database connection when a new release upgrades the schema.
 		await page.evaluate(async () => {

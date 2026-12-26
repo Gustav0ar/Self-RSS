@@ -3,9 +3,11 @@ import {
 	adminCreateUserSchema,
 	articleQuerySchema,
 	createFeedSchema,
+	defaultReadingSettings,
 	markAllReadSchema,
 	markReadSchema,
 	parseRealtimeEvent,
+	readingSettingsSchema,
 	readStateSyncEventSchema,
 	realtimeEventSchema,
 	updateFeedSchema,
@@ -77,6 +79,16 @@ describe('shared validation contracts', () => {
 			feedUrl: 'https://example.com/new.xml',
 		});
 		expect(updateFeedSchema.safeParse({ feedUrl: 'not-a-url' }).success).toBe(false);
+	});
+
+	it('fills partial settings without sharing mutable defaults between readers', () => {
+		const reading = readingSettingsSchema.parse({ cacheLimitMb: 100 });
+		expect(reading).toEqual({ ...defaultReadingSettings, cacheLimitMb: 100 });
+		reading.mutedAuthors.push('Lee');
+		reading.muteUntil.news = 123;
+		expect(readingSettingsSchema.parse({})).toEqual(defaultReadingSettings);
+		expect(defaultReadingSettings.mutedAuthors).toEqual([]);
+		expect(defaultReadingSettings.muteUntil).toEqual({});
 	});
 
 	it('validates preference updates without requiring every setting', () => {

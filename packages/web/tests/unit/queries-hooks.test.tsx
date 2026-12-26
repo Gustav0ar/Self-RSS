@@ -19,7 +19,6 @@ import {
 	buildSavedArticlesFallback,
 	invalidateReaderQueries,
 	useArticle,
-	useArticles,
 	useCategories,
 	useFeeds,
 	useInfiniteArticles,
@@ -399,7 +398,6 @@ describe('read query cancellation', () => {
 
 		renderHook(
 			() => {
-				useArticles({ limit: 20 });
 				useInfiniteArticles({ limit: 20 });
 				useArticle('article-1');
 				useFeeds();
@@ -413,7 +411,7 @@ describe('read query cancellation', () => {
 		);
 
 		await waitFor(() => {
-			expect(apiFetchMock).toHaveBeenCalledTimes(9);
+			expect(apiFetchMock).toHaveBeenCalledTimes(8);
 		});
 		for (const [, options] of apiFetchMock.mock.calls) {
 			expect((options as RequestInit | undefined)?.signal).toBeInstanceOf(AbortSignal);

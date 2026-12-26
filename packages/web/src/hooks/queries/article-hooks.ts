@@ -8,6 +8,7 @@ import type {
 } from '@self-feed/shared';
 import {
 	type InfiniteData,
+	infiniteQueryOptions,
 	notifyManager,
 	type QueryClient,
 	useInfiniteQuery,
@@ -17,7 +18,7 @@ import {
 } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef } from 'react';
 import { ApiClientError, apiFetch } from '@/lib/api';
-import { ARTICLE_LIMITS, REFRESH_INTERVALS } from '@/lib/constants';
+import { ARTICLE_LIMITS } from '@/lib/constants';
 import {
 	flushOfflineArticleMutations,
 	getPendingArticleStateMutation,
@@ -38,7 +39,10 @@ import {
 	storeWarmedArticleDetail,
 	updateSavedMutationReadState,
 } from './article-mutation-rollback';
-import { findCachedArticleListItem } from './article-saved-cache-updates';
+import {
+	articleListItemFromDetail,
+	findCachedArticleListItem,
+} from './article-saved-cache-updates';
 import {
 	enqueueArticleHtmlPrewarm,
 	getWarmingArticleIds,
@@ -161,23 +165,7 @@ export function buildSavedArticlesFallback(
 	}
 	for (const [, value] of qc.getQueriesData<ArticleDetail>({ queryKey: ['article'] })) {
 		if (!value?.isSaved) continue;
-		byId.set(value.id, {
-			id: value.id,
-			feedId: value.feedId,
-			feedTitle: value.feedTitle,
-			feedFaviconUrl: value.feedFaviconUrl,
-			canonicalUrl: value.canonicalUrl,
-			title: value.title,
-			author: value.author,
-			excerpt: value.excerpt,
-			heroImageUrl: value.heroImageUrl,
-			publishedAt: value.publishedAt,
-			displayedAt: value.publishedAt ?? value.fetchedAt,
-			isRead: value.isRead,
-			isSaved: true,
-			contentStatus: value.contentStatus,
-			contentVersion: value.contentVersion,
-		});
+		byId.set(value.id, articleListItemFromDetail(value));
 	}
 	const direction = params.sort === 'oldest' ? 1 : -1;
 	const data = [...byId.values()]
@@ -200,18 +188,16 @@ export function buildSavedArticlesFallback(
 	};
 }
 
-export function useArticles(params: ArticleQueryParams = {}) {
-	const qs = buildArticleSearchParams(params, params.cursor);
-	return useQuery({
-		queryKey: ['articles', params],
-		queryFn: ({ signal }) =>
-			apiFetch<ApiListResponse<ArticleListItem>>(`/articles${qs ? `?${qs}` : ''}`, {
-				signal,
-			}),
-		// Optimistic UI: show cached data immediately, refresh in background
-		placeholderData: (prev) => prev,
-		staleTime: REFRESH_INTERVALS.ARTICLE_STALE_MS, // Consider data fresh for 30s to avoid unnecessary refetches
-		gcTime: REFRESH_INTERVALS.CACHE_GC_MS, // Keep in cache for 5 minutes
+export function articleListQuery(params: ArticleQueryParams) {
+	const limit = params.limit ?? 30;
+	return infiniteQueryOptions({
+		queryKey: infiniteArticleQueryKey(params),
+		initialPageParam: null as string | null,
+		queryFn: ({ pageParam, signal }) => {
+			const qs = buildArticleSearchParams({ ...params, limit }, pageParam);
+			return apiFetch<ApiListResponse<ArticleListItem>>(`/articles?${qs}`, { signal });
+		},
+		getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.cursor : undefined),
 	});
 }
 
@@ -221,36 +207,14 @@ export function useInfiniteArticles(
 ) {
 	const qc = useQueryClient();
 	const handledCursorError = useRef<unknown>(null);
-	const limit = params.limit ?? 30;
-	const queryKey = useMemo(
-		() =>
-			infiniteArticleQueryKey({
-				feedId: params.feedId,
-				categoryId: params.categoryId,
-				unreadOnly: params.unreadOnly,
-				savedOnly: params.savedOnly,
-				sort: params.sort,
-				limit,
-			}),
-		[params.feedId, params.categoryId, params.unreadOnly, params.savedOnly, params.sort, limit],
+	const { feedId, categoryId, unreadOnly, savedOnly, sort, limit } = params;
+	const list = useMemo(
+		() => articleListQuery({ feedId, categoryId, unreadOnly, savedOnly, sort, limit }),
+		[feedId, categoryId, unreadOnly, savedOnly, sort, limit],
 	);
 	const query = useInfiniteQuery({
-		queryKey,
-		initialPageParam: null as string | null,
+		...list,
 		enabled: options.enabled ?? true,
-		queryFn: ({ pageParam, signal }) => {
-			const qs = buildArticleSearchParams(
-				{
-					...params,
-					limit,
-				},
-				pageParam,
-			);
-			return apiFetch<ApiListResponse<ArticleListItem>>(`/articles${qs ? `?${qs}` : ''}`, {
-				signal,
-			});
-		},
-		getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.cursor : undefined),
 		// Offline rows have no usable server cursor. Keep all retained matches in one page.
 		initialData: () =>
 			options.savedFallback === false ? undefined : buildSavedArticlesFallback(qc, params),
@@ -266,9 +230,9 @@ export function useInfiniteArticles(
 			error.code === 'CURSOR_RESET_REQUIRED'
 		) {
 			handledCursorError.current = error;
-			void qc.resetQueries({ queryKey, exact: true });
+			void qc.resetQueries({ queryKey: list.queryKey, exact: true });
 		}
-	}, [qc, query.error, queryKey]);
+	}, [qc, query.error, list.queryKey]);
 	return query;
 }
 
@@ -297,21 +261,21 @@ export function useArticle(articleId: string | null) {
 	});
 }
 
+export function prefetchArticle(qc: QueryClient, articleId: string) {
+	return qc.prefetchQuery({
+		queryKey: articleQueryKey(articleId),
+		queryFn: async ({ signal }) => {
+			const startSeq = getArticleMutationSeq(qc);
+			const detail = await fetchArticle(articleId, signal);
+			return projectArticleDetailWithLocalState(qc, detail, startSeq);
+		},
+		staleTime: ARTICLE_LIMITS.DETAIL_WARM_STALE_MS,
+	});
+}
+
 export function usePrefetchArticle() {
 	const qc = useQueryClient();
-	return useCallback(
-		(articleId: string) =>
-			qc.prefetchQuery({
-				queryKey: articleQueryKey(articleId),
-				queryFn: async ({ signal }) => {
-					const startSeq = getArticleMutationSeq(qc);
-					const detail = await fetchArticle(articleId, signal);
-					return projectArticleDetailWithLocalState(qc, detail, startSeq);
-				},
-				staleTime: 1000 * 60,
-			}),
-		[qc],
-	);
+	return useCallback((articleId: string) => prefetchArticle(qc, articleId), [qc]);
 }
 
 export function useEnrichArticle() {

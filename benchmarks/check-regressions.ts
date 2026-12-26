@@ -37,7 +37,7 @@ budget('browser.startup.settledRequests', 'count', 10);
 if (median('browser.startup.savedPages', 'count') !== 1)
 	throw new Error('Expected one background Saved page per startup.');
 budget('browser.scroll.warmDetailRequests', 'count', 0);
-budget('bundle.initialGzipBytes', 'bytes', 205 * 1024);
+budget('bundle.initialGzipBytes', 'bytes', 175 * 1024);
 // Compare hot and cold work on the same runner so CPU speed doesn't set the threshold.
 budget(
 	'micro.sanitizeArticleHtml.repeat20',

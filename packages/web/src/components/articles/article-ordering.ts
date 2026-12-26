@@ -1,24 +1,10 @@
 import type { ArticleListItem, SortOrder } from '@self-feed/shared';
 
-export function articleSortTime(article: ArticleListItem) {
+function articleSortTime(article: ArticleListItem) {
 	const raw = article.displayedAt || article.publishedAt;
 	if (!raw) return 0;
 	const timestamp = Date.parse(raw);
 	return Number.isFinite(timestamp) ? timestamp : 0;
-}
-
-export function compareArticlesBySortOrder(
-	a: ArticleListItem,
-	b: ArticleListItem,
-	sort: SortOrder,
-) {
-	const timeDelta = articleSortTime(a) - articleSortTime(b);
-	if (timeDelta !== 0) {
-		return sort === 'oldest' ? timeDelta : -timeDelta;
-	}
-
-	const idDelta = a.id.localeCompare(b.id);
-	return sort === 'oldest' ? idDelta : -idDelta;
 }
 
 /**

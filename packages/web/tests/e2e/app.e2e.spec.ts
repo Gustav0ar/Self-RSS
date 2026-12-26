@@ -1,7 +1,12 @@
-import { type APIRequestContext, expect, type Page, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 
-const apiBaseUrl = process.env.PLAYWRIGHT_API_BASE_URL ?? 'http://127.0.0.1:3100/api/v1';
-let cachedAdminAccessToken: string | null = null;
+import {
+	apiBaseUrl,
+	loginThroughApi,
+	loginThroughUi,
+	setRegistrationLocked,
+	unreadBadgeName,
+} from './helpers';
 
 async function sidebarAction(page: Page, name: string, action: 'Edit' | 'Delete') {
 	await page.getByRole('button', { name: `Actions for ${name}`, exact: true }).click();
@@ -11,59 +16,9 @@ async function sidebarAction(page: Page, name: string, action: 'Edit' | 'Delete'
 		.click();
 }
 
-function unreadBadgeName(name: string) {
-	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	return new RegExp(`^${escaped}(?: \\d+ feeds?)?(?: \\d+)?$`);
-}
-
 function articleTitleName(title: string) {
 	const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	return new RegExp(`\\b${escaped}\\b`);
-}
-
-async function loginThroughApi(request: APIRequestContext, email: string, password: string) {
-	const response = await request.post(`${apiBaseUrl}/auth/login`, {
-		data: { email, password },
-	});
-	expect(response.ok()).toBeTruthy();
-	return response.json();
-}
-
-async function setRegistrationLocked(request: APIRequestContext, locked: boolean) {
-	if (!cachedAdminAccessToken) {
-		const adminLogin = await loginThroughApi(request, 'admin@example.com', 'password123');
-		cachedAdminAccessToken = adminLogin.data.tokens.accessToken;
-	}
-
-	let response = await request.patch(`${apiBaseUrl}/admin/settings`, {
-		headers: {
-			Authorization: `Bearer ${cachedAdminAccessToken}`,
-		},
-		data: { registrationLocked: locked },
-	});
-
-	if (response.status() === 401) {
-		const adminLogin = await loginThroughApi(request, 'admin@example.com', 'password123');
-		cachedAdminAccessToken = adminLogin.data.tokens.accessToken;
-		response = await request.patch(`${apiBaseUrl}/admin/settings`, {
-			headers: {
-				Authorization: `Bearer ${cachedAdminAccessToken}`,
-			},
-			data: { registrationLocked: locked },
-		});
-	}
-
-	expect(response.ok()).toBeTruthy();
-}
-
-async function loginThroughUi(page: Page, email: string, password: string) {
-	await page.goto('/');
-	await page.getByLabel('Email').fill(email);
-	await page.getByLabel('Password').fill(password);
-	await page.getByRole('button', { name: 'Sign In' }).click();
-	// Wait for both the article list to load AND the authenticated UI to render
-	await expect(page.getByText('All Feeds')).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
 }
 
 async function submitQueuedFeed(page: Page, expectedLifecycle?: 'pending' | 'active') {
@@ -127,13 +82,13 @@ test('seeded user can browse articles, search, use keyboard navigation, and pers
 	request,
 }) => {
 	// A serial retry reuses the account and its saved filters. Beta starts out read.
-	const login = await loginThroughApi(request, 'reader@example.com', 'password123');
+	const token = await loginThroughApi(request);
 	const reset = await request.patch(`${apiBaseUrl}/preferences`, {
-		headers: { Authorization: `Bearer ${login.data.tokens.accessToken}` },
+		headers: { Authorization: `Bearer ${token}` },
 		data: { hideRead: false, theme: 'system', fontFamily: 'Inter' },
 	});
 	expect(reset.ok()).toBeTruthy();
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 
 	await expect(page.getByRole('button', { name: unreadBadgeName('Tech') })).toBeVisible();
 	await page.getByRole('button', { name: unreadBadgeName('Tech') }).click();
@@ -216,7 +171,7 @@ test('seeded user can browse articles, search, use keyboard navigation, and pers
 
 test('reader can manage categories and feeds from the sidebar', async ({ page }) => {
 	test.setTimeout(90_000);
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	const appOrigin = new URL(page.url()).origin;
 	const categoryName = `Daily ${Date.now()}`;
 	const renamedCategory = `${categoryName} Updated`;
@@ -288,7 +243,7 @@ test('reader can manage categories and feeds from the sidebar', async ({ page })
 });
 
 test('pending feed creation reports queued validation honestly', async ({ page }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	await page.route('**/api/v1/feeds', async (route) => {
 		if (route.request().method() !== 'POST') {
 			await route.continue();
@@ -405,7 +360,7 @@ test('feed health stays compact, dismissible, and actionable', async ({ page }) 
 		});
 	});
 
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	await page.setViewportSize({ width: 390, height: 844 });
 	await page.getByRole('button', { name: 'Open menu' }).click();
 	const healthStatus = page.getByRole('status', { name: '1 feed is not updating' });
@@ -446,7 +401,7 @@ test('reader can add and read a feed through the authenticated fallback relay', 
 		!blockedFeedUrl,
 		'Relay fallback server is available only in the repository E2E harness',
 	);
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	const categoryName = `Relay ${Date.now()}`;
 
 	await page.getByRole('button', { name: 'Add Category' }).click();
@@ -524,7 +479,7 @@ test('user sees unread badges, respects publisher cooldown, and loads older arti
 test('reader sees the category delete warning for linked feeds and can import OPML files', async ({
 	page,
 }) => {
-	await loginThroughUi(page, 'reader@example.com', 'password123');
+	await loginThroughUi(page);
 	const appOrigin = new URL(page.url()).origin;
 	const categoryName = `Linked ${Date.now()}`;
 
