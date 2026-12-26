@@ -115,7 +115,7 @@ We use **Biome** for fast formatting and linting:
 Tests are split into unit, integration, and E2E tiers. Make sure dependencies are built before testing.
 - **Run Unit Tests:** `bun run test:unit` (Runs Vitest unit tests for both React frontend and API logic).
 - **Run Integration Tests:** `bun run test:integration` (Spins up an isolated Redis container, creates a temporary SQLite file, and runs API integration tests).
-- **Run End-to-End Tests:** `bun run test:e2e` (Installs Playwright dependencies, seeds the database, and runs full visual flow tests against headless Chromium).
+- Run `bun run test:e2e` for the [browser and accessibility tests](packages/web/tests/e2e/README.md) against a freshly seeded database.
 - **Run All Suites:** Run unit, integration, and E2E tests together with `bun run test:all`.
 - **Run the production gate:** Trust and install the pinned toolchain with
   `mise trust && mise install`, then run

@@ -73,21 +73,22 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Run Android lint
-        run: ./packages/android/gradlew -p packages/android :app:lintDebug
-      - name: Assemble Android debug
-        run: ./packages/android/gradlew -p packages/android :app:assembleDebug
-      - name: Assemble and verify Android release version
-        env:
-          SELF_FEED_API_BASE_URL: https://example.invalid/api/v1/
-        run: |
-          ./packages/android/gradlew -p packages/android \
-            :app:verifyAndroidReleaseVersion \
-            :app:printAndroidVersionMetadata
+      - name: Lint and assemble Android debug
+        run: ./packages/android/gradlew -p packages/android :app:lintDebug :app:assembleDebug
 
   android-instrumentation:
-    name: Android Instrumentation Tests
+    name: Android ${{ matrix.suite }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: Instrumentation Tests
+            script: ./packages/android/gradlew -p packages/android :app:connectedDeviceTestAndroidTest || { adb logcat -d > android-ci-logcat.txt; exit 1; }
+          - suite: Release
+            script: SELF_FEED_API_BASE_URL=https://example.invalid/api/v1/ ./scripts/verify-android-release-startup.sh
+          - suite: Process Recovery
+            script: ANDROID_REVIEW_SERIAL=$(adb get-serialno) bash scripts/android-review-process.sh com.selffeed.android.macrobenchmark.AndroidProcessHarnessTest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
@@ -95,26 +96,32 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
+      # Keep the release build and startup check on one runner so Gradle reuses the minified APK.
+      - name: Assemble and verify Android release version
+        if: matrix.suite == 'Release'
+        env:
+          SELF_FEED_API_BASE_URL: https://example.invalid/api/v1/
+        run: |
+          ./packages/android/gradlew -p packages/android \
+            :app:verifyAndroidReleaseVersion \
+            :app:printAndroidVersionMetadata
       - name: Enable KVM for the Android emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Run Compose behavior tests on an emulator
+      - name: Run ${{ matrix.suite }} on an emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           arch: x86_64
           disable-animations: true
-          script: |
-            ./packages/android/gradlew -p packages/android :app:connectedDeviceTestAndroidTest || { adb logcat -d > android-ci-logcat.txt; exit 1; }
-            SELF_FEED_API_BASE_URL=https://example.invalid/api/v1/ ./scripts/verify-android-release-startup.sh
-            ANDROID_REVIEW_SERIAL=$(adb get-serialno) bash scripts/android-review-process.sh com.selffeed.android.macrobenchmark.AndroidProcessHarnessTest
+          script: ${{ matrix.script }}
       - name: Preserve failed device evidence
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: android-device-failure
+          name: android-device-failure-${{ matrix.suite }}
           retention-days: 7
           path: |
             android-ci-logcat.txt

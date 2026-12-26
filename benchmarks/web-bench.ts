@@ -31,13 +31,11 @@ function measureInitialBundleBytes(): BenchmarkMetric[] {
 
 	let totalRaw = 0;
 	let totalGzip = 0;
-	const breakdown: Record<string, number> = {};
 	for (const rel of uniqueAssets) {
 		const buf = readFileSync(resolve(distDir, rel.slice(1)));
 		const gz = gzipSync(buf, { level: 9 }).byteLength;
 		totalRaw += buf.byteLength;
 		totalGzip += gz;
-		breakdown[rel.split('/').pop() ?? rel] = gz;
 	}
 
 	return [
@@ -90,7 +88,7 @@ async function run() {
 	const browserTmp = resolve(rootDir, `benchmarks/results/.tmp-web-browser-${Date.now()}.json`);
 	let browserMetrics: BenchmarkMetric[] = [];
 	try {
-		await waitForHttp(baseUrl, 30_000);
+		await waitForHttp(baseUrl, preview, 30_000);
 		console.log('[web-bench] Running Playwright real-browser benchmarks...');
 		const pwRes = spawnSync(
 			'bun',

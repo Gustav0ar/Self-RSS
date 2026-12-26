@@ -5,6 +5,7 @@ import type {
 	CategoryWithCounts,
 	FeedWithCounts,
 } from '@self-feed/shared';
+import { unreadBadgeName } from './helpers';
 
 const techCategoryId = '11111111-1111-4111-8111-111111111111';
 const bunFeedId = '22222222-2222-4222-8222-222222222222';
@@ -212,11 +213,6 @@ async function installStableReaderFixture(page: Page) {
 
 		await route.continue();
 	});
-}
-
-function unreadBadgeName(name: string) {
-	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	return new RegExp(`^${escaped}(?: \\d+ feeds?)?(?: \\d+)?$`);
 }
 
 async function loginThroughUi(page: Page, email = 'reader@example.com', password = 'password123') {

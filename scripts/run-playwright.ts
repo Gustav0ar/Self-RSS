@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -27,6 +27,7 @@ if (!playwrightVersion) {
 const needsContainerizedWebKit =
 	process.platform === 'linux' &&
 	/\b(?:arch|cachyos)\b/i.test(readFileSync('/etc/os-release', 'utf8'));
+const playwrightArgs = Bun.argv.slice(2);
 const services = await startTestServices('rss-playwright');
 const relayToken = 'playwright-relay-token-that-is-long-enough';
 const blockedFeedPort = await getFreePort();
@@ -38,11 +39,15 @@ let apiProcess: ChildProcess | undefined;
 let workerProcess: ChildProcess | undefined;
 let webProcess: ChildProcess | undefined;
 let shutdown: Promise<void> | undefined;
+let viteCache: string | undefined;
 
 function stopTestStack() {
 	shutdown ??= Promise.all(
 		[webProcess, workerProcess, apiProcess, relayProcess].map((child) => stopProcess(child)),
-	).then(() => services.stop());
+	).then(async () => {
+		await services.stop();
+		if (viteCache) rmSync(viteCache, { recursive: true, force: true });
+	});
 	return shutdown;
 }
 
@@ -73,7 +78,7 @@ try {
 		cwd: rootDir,
 		env,
 	});
-	await waitForHttp(`http://127.0.0.1:${relayPort}/health`);
+	await waitForHttp(`http://127.0.0.1:${relayPort}/health`, relayProcess);
 
 	runBun(['run', '--filter', '@self-feed/api', 'db:migrate'], { env });
 	runBun(['scripts/seed-e2e.ts'], { env });
@@ -82,7 +87,7 @@ try {
 		cwd: rootDir,
 		env,
 	});
-	await waitForHttp(`http://127.0.0.1:${apiPort}/health`);
+	await waitForHttp(`http://127.0.0.1:${apiPort}/health`, apiProcess);
 	const readiness = await fetch(`http://127.0.0.1:${apiPort}/ready`);
 	const readinessBody = (await readiness.json()) as { feedPipelineMode?: string };
 	if (!readiness.ok || readinessBody.feedPipelineMode !== env.FEED_PIPELINE_MODE) {
@@ -96,6 +101,8 @@ try {
 		env,
 	});
 
+	// Vite keeps its project lock and optimized dependencies under cacheDir.
+	viteCache = mkdtempSync(resolve(rootDir, 'packages/web/node_modules/.vite-e2e-'));
 	webProcess = spawnBackground(
 		'bun',
 		[
@@ -112,10 +119,10 @@ try {
 		],
 		{
 			cwd: rootDir,
-			env,
+			env: { ...env, E2E_VITE_CACHE_DIR: viteCache },
 		},
 	);
-	await waitForHttp(`http://127.0.0.1:${webPort}`);
+	await waitForHttp(`http://127.0.0.1:${webPort}`, webProcess);
 
 	runBun(
 		[
@@ -126,6 +133,7 @@ try {
 			'--',
 			'--config',
 			'playwright.config.ts',
+			...playwrightArgs,
 		],
 		{
 			cwd: rootDir,
@@ -138,11 +146,13 @@ try {
 
 	if (needsContainerizedWebKit) {
 		const runtime = getRuntime();
-		const forwardedEnvironment = [
-			'PLAYWRIGHT_BASE_URL',
-			'PLAYWRIGHT_API_BASE_URL',
-			'PLAYWRIGHT_RELAY_BLOCKED_FEED_URL',
-		].flatMap((key) => ['--env', `${key}=${env[key]}`]);
+		const forwardedEnvironment = (
+			[
+				'PLAYWRIGHT_BASE_URL',
+				'PLAYWRIGHT_API_BASE_URL',
+				'PLAYWRIGHT_RELAY_BLOCKED_FEED_URL',
+			] as const
+		).flatMap((key) => ['--env', `${key}=${env[key]}`]);
 		runChecked(
 			runtime,
 			[
@@ -166,6 +176,7 @@ try {
 				'playwright.config.ts',
 				'--project',
 				'webkit',
+				...playwrightArgs,
 			],
 			{ cwd: rootDir, env },
 		);

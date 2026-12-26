@@ -210,6 +210,7 @@ self.addEventListener('fetch', (event) => {
 }
 
 export default defineConfig({
+	cacheDir: process.env.E2E_VITE_CACHE_DIR,
 	plugins: [react(), tailwindcss(), e2eTestFeedsPlugin(), offlineShellPlugin()],
 	resolve: {
 		alias: {

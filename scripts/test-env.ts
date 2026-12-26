@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { spawnService } from './service-process.js';
 
-export { stopService as stopProcess } from './service-process.js';
+export { stopService as stopProcess, waitForHttp } from './service-process.js';
 
 interface RunOptions {
 	cwd?: string;
@@ -82,20 +82,6 @@ async function waitForContainerCheck(
 		await sleep(1000);
 	}
 	throw new Error(`${label} did not become ready`);
-}
-
-export async function waitForHttp(url: string, timeoutMs = 60_000) {
-	const startedAt = Date.now();
-	while (Date.now() - startedAt < timeoutMs) {
-		try {
-			const response = await fetch(url);
-			if (response.ok) return;
-		} catch {
-			// keep waiting
-		}
-		await sleep(500);
-	}
-	throw new Error(`Timed out waiting for ${url}`);
 }
 
 export function spawnBackground(command: string, args: string[], options: RunOptions = {}) {

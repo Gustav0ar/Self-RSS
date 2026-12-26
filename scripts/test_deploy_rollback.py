@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -11,6 +10,10 @@ import unittest
 
 
 DEPLOY_SCRIPT = Path(__file__).with_name("deploy-vps.sh")
+# Resolve project-local version managers before the fake container changes directory.
+BUN_BINARY = os.environ.get("BUN_BINARY") or subprocess.check_output(
+    ["bun", "-p", "process.execPath"], cwd=DEPLOY_SCRIPT.resolve().parents[1], text=True,
+).strip()
 PREVIOUS_API = "sha256:" + "a" * 64
 PREVIOUS_WEB = "sha256:" + "b" * 64
 TARGET_API = "sha256:" + "c" * 64
@@ -113,7 +116,7 @@ class DeployRollbackTest(unittest.TestCase):
             "GITHUB_REPOSITORY": "test/self-feed", "COMPOSE_CMD": f"{self.fake} compose",
             "FAKE_CONTAINER_STATE": str(self.state_file), "API_REFERENCE": self.api_reference,
             "WEB_REFERENCE": self.web_reference,
-            "BUN_BINARY": os.environ.get("BUN_BINARY", shutil.which("bun") or "bun"),
+            "BUN_BINARY": BUN_BINARY,
             "CONTAINER_HEALTH_ATTEMPTS": "1",
         }
         # Load the script's real functions, excluding its top-level deployment.

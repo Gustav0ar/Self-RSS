@@ -14,7 +14,7 @@
 		"lint": "biome check . && bun run lint:architecture",
 		"lint:architecture": "bun scripts/check-architecture.ts",
 		"lint:fix": "biome check --write .",
-		"typecheck": "bun run --filter '*' typecheck",
+		"typecheck": "bun run --filter '*' typecheck && tsc -p tsconfig.tools.json",
 		"test": "bun run --filter '*' test",
 		"test:unit": "bun run --filter '*' test:unit",
 		"test:integration": "bun scripts/run-api-integration.ts",
@@ -44,6 +44,7 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.10",
+		"@types/bun": "^1.4.5",
 		"typescript": "^7.0.2"
 	}
 }

@@ -37,7 +37,7 @@ jobs:
           bun-version: "1.3.14"
       - run: bun install --frozen-lockfile
       - run: bun run lint
-      - run: bash -n scripts/*.sh
+      - run: for script in scripts/*.sh; do bash -n "$script"; done
 
   typecheck:
     name: Type Check
@@ -68,19 +68,35 @@ jobs:
       - run: bun run test
       - name: Verify deployment rollback preserves persistent data
         run: python3 scripts/test_deploy_rollback.py
-      - name: Install pinned web Playwright browsers
-        run: bun run --filter '@self-feed/web' playwright:install
       - run: bun run test:integration
-      - run: bun run test:e2e
+      - name: Install Chromium for the reader benchmark
+        working-directory: packages/web
+        run: bun x playwright install --with-deps chromium
       - name: Check reader performance budgets
         run: |
           bun benchmarks/web-bench.ts --label ci --out "$RUNNER_TEMP/web.json"
           bun benchmarks/check-regressions.ts "$RUNNER_TEMP/web.json"
 
+  e2e:
+    name: Browser tests (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/3', '2/3', '3/3']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: "1.3.14"
+      - run: bun install --frozen-lockfile
+      - run: bun run --filter '@self-feed/web' playwright:install
+      - run: bun run test:e2e --shard=${{ matrix.shard }}
+
   build:
     name: Build
     runs-on: ubuntu-latest
-    needs: [lint, typecheck, test]
+    needs: [lint, typecheck, test, e2e]
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2.2.0
