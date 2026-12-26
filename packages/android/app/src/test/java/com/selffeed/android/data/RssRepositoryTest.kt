@@ -222,23 +222,31 @@ class RssRepositoryTest {
     }
 
     @Test
-    fun `opening an article joins its in-flight prefetch`() = runTest {
+    fun `opening an article reuses a prefetch completed during a disk miss`() = runTest {
         repository.prepareSession()
-        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val response = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        val response = CompletableDeferred<Unit>()
+        val detail = sampleArticleDetail("shared", false)
         coEvery { api.article("shared", session = any()) } coAnswers {
             entered.complete(Unit)
             response.await()
-            ApiEnvelope(sampleArticleDetail("shared", false))
+            ApiEnvelope(detail)
         }
         val warming = async { repository.prefetchArticle("shared") }
         entered.await()
-        val opened = async { repository.article("shared") }
-        runCurrent()
-        response.complete(Unit)
-        assertTrue(opened.await() is AppResult.Success)
-        assertTrue(warming.await() is AppResult.Success)
-        coVerify(exactly = 1) { api.article("shared", session = any()) }
+        mockkObject(localStore)
+        try {
+            // Room can return an earlier miss after the prefetch has populated memory.
+            coEvery { localStore.readArticleDetailWithFreshness("shared", any()) } coAnswers {
+                response.complete(Unit)
+                assertEquals(AppResult.Success(detail), warming.await())
+                null
+            }
+            assertEquals(AppResult.Success(detail), repository.article("shared"))
+            coVerify(exactly = 1) { api.article("shared", session = any()) }
+        } finally {
+            unmockkObject(localStore)
+        }
     }
 
     @Test
