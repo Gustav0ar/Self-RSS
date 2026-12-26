@@ -101,11 +101,15 @@ async function touchMediaCache(cache, request, response) {
 }
 
 self.addEventListener('install', (event) => {
-	// A deployment can change mid-install. Reject a mismatched file before committing the shell.
-    const requests = Object.entries(SHELL).map(([path, integrity]) =>
-        new Request(new URL(path, self.location.origin), { integrity, cache: 'reload' }),
-    );
-    event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(requests)));
+	// Reuse immutable Vite assets from the HTTP cache. Reload unversioned files
+	// and verify every response in case the deployment changes mid-install.
+	const requests = Object.entries(SHELL).map(([path, integrity]) =>
+		new Request(new URL(path, self.location.origin), {
+			integrity,
+			cache: path.startsWith('/assets/') ? 'default' : 'reload',
+		}),
+	);
+	event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(requests)));
 });
 
 // Only a safe, single-client handoff may replace an active release.
